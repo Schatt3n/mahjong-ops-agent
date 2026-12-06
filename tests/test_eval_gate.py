@@ -466,6 +466,16 @@ def active_revision_calibration_stub(fixture, evidence):
 
 
 def successful_stub_report(command, gate, *, repeat=1, review_config=None):
+    if "scripts/check_change_conflicts.py" in command:
+        return {
+            "status": "passed",
+            "verdict": "pass",
+            "skipped": False,
+            "summary": "离线门禁桩：无冲突。",
+            "reviewer_model": "stub:independent_conflict_auditor",
+            "changed_files": ["src/mahjong_agent_runtime/prompts/agent_runtime_system.md"],
+            "conflicts": [],
+        }
     if "scripts/run_reply_scope_calibration.py" in command:
         from tests.test_reply_scope_calibration import build_scope_stub
 

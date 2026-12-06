@@ -35,6 +35,7 @@ from eval_retry import BLOCKED_EXIT_CODE, SCOPE_ENV, WINDOW_ENV, is_inconclusive
 from eval_run_state import candidate_fingerprint, evidence_fingerprint, resume_directory, resume_report, run_lock  # noqa: E402
 
 
+CHANGE_CONFLICT_AUDIT_SCOPE = "change_conflict_audit"
 LIVE_SCOPES = (
     "real_owner_all_scenarios_with_reply_semantics",
     "real_group_all_scenarios",
@@ -108,6 +109,22 @@ def parse_args() -> argparse.Namespace:
         help="also replay semantic real-group cases through the configured model and main Agent",
     )
     parser.add_argument(
+        "--check-conflicts",
+        action="store_true",
+        help="also run independent model conflict audit against current git diff",
+    )
+    parser.add_argument(
+        "--conflict-reviewer",
+        default="deepseek",
+        choices=("deepseek", "antigravity", "codex"),
+        help="independent reviewer backend for conflict audit (default: deepseek)",
+    )
+    parser.add_argument(
+        "--decision-record",
+        default=None,
+        help="optional maintainer decision record file passed to conflict audit",
+    )
+    parser.add_argument(
         "--live-case-workers", type=int, choices=range(1, 5),
         help="independent case workers for owner chat and conversation topic live evals (default: 2)",
     )
@@ -120,13 +137,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", metavar="RUN_ID", help="open a new bounded window in the same blocked full run")
     args = parser.parse_args()
     if args.impact is not None and (args.full or args.collect_all or args.live_real_owner or args.live_concurrency
-                                   or args.live_real_group or args.scope is not None or args.case is not None
-                                   or args.resume is not None or args.live_case_workers is not None):
+                                   or args.live_real_group or args.check_conflicts or args.scope is not None
+                                   or args.case is not None or args.resume is not None or args.live_case_workers is not None):
         parser.error("--impact cannot be combined with evaluation or resume flags")
     if args.resume and (args.full or args.collect_all or args.live_real_owner or args.live_concurrency
-                        or args.live_real_group or args.scope or args.case or args.live_case_workers is not None):
+                        or args.live_real_group or args.check_conflicts or args.scope or args.case
+                        or args.live_case_workers is not None):
         parser.error("--resume inherits the original full-run plan and cannot be combined with mode flags")
-    if args.scope and (args.full or args.live_real_owner or args.live_concurrency or args.live_real_group):
+    if args.scope and (args.full or args.live_real_owner or args.live_concurrency or args.live_real_group or args.check_conflicts):
         parser.error("--scope cannot be combined with full or partial-live modes")
     if args.case and not args.scope:
         parser.error("--case requires --scope")
@@ -203,6 +221,22 @@ def build_eval_plan(args: argparse.Namespace, run_dir: Path) -> list[dict[str, A
     if complete_plan:
         add("chinese_docstrings", [sys.executable, "scripts/check_chinese_docstrings.py"])
         add("git_diff_check", ["git", "diff", "--check"])
+    if complete_plan or getattr(args, "check_conflicts", False):
+        conflict_report = run_dir / "change_conflict_audit_report.json"
+        conflict_cmd = [
+            sys.executable,
+            "scripts/check_change_conflicts.py",
+            "--strict",
+            "--reviewer",
+            str(getattr(args, "conflict_reviewer", "deepseek") or "deepseek"),
+            "--report-path",
+            str(conflict_report),
+        ]
+        decision_record = getattr(args, "decision_record", None)
+        if decision_record:
+            conflict_cmd.extend(["--decision-record", str(decision_record)])
+        add(CHANGE_CONFLICT_AUDIT_SCOPE, conflict_cmd, report_path=str(conflict_report))
+    if complete_plan:
         # 分来源直接运行原资产，不能依赖只含八条的默认数据集，也不拼接历史成绩。
         from run_group_topic_regression_eval import load_cases
         all_case_ids: set[str] = set()
@@ -1570,6 +1604,33 @@ def validate_recruitment_obligation_scope(payload: dict[str, Any], phase: dict[s
                               "executed_case_ids": [case["case_id"] for case in cases]}
 
 
+def validate_change_conflict_audit_scope(payload: dict[str, Any], phase: dict[str, Any]) -> None:
+    """复核独立模型变更冲突检查报告，防止存在未拍板冲突或离线降级被误判为通过。"""
+    if payload.get("status") != "passed" or payload.get("verdict") != "pass":
+        raise ValueError(
+            f"change conflict audit did not pass: status={payload.get('status')!r}, verdict={payload.get('verdict')!r}"
+        )
+    conflicts = payload.get("conflicts")
+    if not isinstance(conflicts, list):
+        raise ValueError("change conflict audit report missing conflicts list")
+    blocking = [
+        item for item in conflicts
+        if isinstance(item, dict) and str(item.get("severity") or "").lower() in {"blocking", "needs_decision"}
+    ]
+    if blocking:
+        raise ValueError(f"change conflict audit still contains {len(blocking)} blocking/needs_decision conflicts")
+    if not payload.get("skipped"):
+        reviewer = str(payload.get("reviewer_model") or "").strip()
+        if not reviewer or reviewer in {"offline_preflight_only", "unconfigured"} or reviewer.endswith(":error"):
+            raise ValueError(f"change conflict audit did not run a valid independent reviewer: {reviewer!r}")
+    phase["case_coverage"] = {
+        "total": len(payload.get("changed_files") or []),
+        "passed": len(payload.get("changed_files") or []),
+        "failed": len(blocking),
+        "skipped": 1 if payload.get("skipped") else 0,
+    }
+
+
 def validate_scope_report(phase: dict[str, Any]) -> None:
     """复核子报告，防止旧运行器以零退出码跳过模型或产生零案例而被门禁误判通过。"""
     if not phase.get("report_path"):
@@ -1582,6 +1643,9 @@ def validate_scope_report(phase: dict[str, Any]) -> None:
     if "quality_status" in payload and payload["quality_status"] != "passed":
         raise ValueError(f"scope quality_status is {payload['quality_status']!r}, not passed")
     scope = phase["scope"]
+    if scope == CHANGE_CONFLICT_AUDIT_SCOPE:
+        validate_change_conflict_audit_scope(payload, phase)
+        return
     if phase.get("scope_family") == LIVE_SCOPES[7]:
         validate_group_topic_scope(payload, phase)
     if scope == LIVE_SCOPES[8]:
