@@ -1129,6 +1129,28 @@ JSONL，包含全部对话、执行证据和人工检验。对应接口为受鉴
 
 “重跑确定性并发测试”和“重跑聚焦单元测试”完全在本地执行；“调用真实 DeepSeek 回放”会明确二次确认，并产生少量模型费用。页面只允许执行三个固定测试套件，不接受任意命令。原始 JSON 证据仍保存在 `runtime_data/`，便于 CI、审计和离线分析。
 
+### Trace 人工排查与多模型独立分析工作台
+
+面向维护者和开发者的只读排错界面，用于把 `runtime_data/` 中几十上百条底层 trace 事件（`.trace.json`、`trace.jsonl`、`agent_trace.log`）整理为按轮次排列的四栏因果视图：
+
+1. **给模型看了什么（Context）**：提炼关键事实卡片、提示词字数与估算 token，默认折叠大段系统提示词。
+2. **模型做了什么决策（Decision & Tools）**：将每次工具调用与返回配对展示，仅在出现工具拒绝、参数一致性报错或动作合同告警时显眼标红。
+3. **模型为什么这么做（Reasoning）**：直接突出 `reasoning_summary`、`objective_state` 与计划变更理由。
+4. **审查依据与结论（Review）**：展示独立内容审查通过/打回结论、违规项、建议改写以及审查模型实际看到的输入。
+
+```bash
+# 启动本地交互式工作台（仅监听 127.0.0.1，默认读取 .env）
+PYTHONPATH=src .venv/bin/python scripts/run_trace_inspector.py --port 8765
+
+# 导出包含失败案例的离线单文件 HTML 快照
+PYTHONPATH=src .venv/bin/python scripts/run_trace_inspector.py --export-html runtime_data/trace_inspector_snapshot.html
+```
+
+辅助分析所用模型完全由开发者自己的环境配置决定，不绑定特定厂商或本机路径：
+
+- **配置模型（OpenAI 兼容 API）**：优先读取 `MAHJONG_TRACE_ANALYZER_API_KEY`、`MAHJONG_TRACE_ANALYZER_MODEL`（可选 `MAHJONG_TRACE_ANALYZER_PROVIDER`、`MAHJONG_TRACE_ANALYZER_BASE_URL`）；未单独配置时自动回退复用 `.env` 中的 `MAHJONG_LLM_*`。前端绝不暴露 API Key。
+- **多视角独立分析与并排对比**：支持按本机已安装环境调用 `agy`（Antigravity）、`codex` 或任意自定义只读命令行（通过 `MAHJONG_TRACE_ANALYZER_CLI_CMD` 从 stdin 接收标准诊断包、stdout 输出 Markdown），也可一键复制标准诊断包发给任意外部 AI 后粘贴保存，同屏并排对比。分析缓存保存在 `runtime_data/trace_inspector_analyses/`，不修改任何原始评测资产。
+
 ### 并发测试
 
 并发测试不能只用 `ab` 或 `wrk` 同时打 HTTP 接口，因为那只能证明服务能收请求，不能证明业务状态正确。本项目将并发验证拆为两层。

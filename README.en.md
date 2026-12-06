@@ -977,6 +977,28 @@ After starting the service, open <http://127.0.0.1:8790/tests> to inspect and re
 
 **重跑确定性并发测试** (Rerun deterministic concurrency tests) and **重跑聚焦单元测试** (Rerun focused unit tests) run entirely locally. **调用真实 DeepSeek 回放** (Replay with live DeepSeek) asks for explicit confirmation and incurs a small model charge. The page supports these three fixed test suites. Original JSON evidence is stored in `runtime_data/` for CI, audit, and offline analysis.
 
+### Human-readable Trace Inspector & Multi-Model Audit Workbench
+
+A read-only diagnostic workbench for maintainers and contributors that turns verbose raw traces under `runtime_data/` (`.trace.json`, `trace.jsonl`, `agent_trace.log`) into a per-step four-quadrant view:
+
+1. **What the model saw (Context)**: High-signal fact cards, prompt sizes, and token estimates, with large system prompts collapsed by default.
+2. **What the model decided (Decision & Tools)**: Paired tool calls and results, highlighting tool rejections, schema/parameter consistency errors, and action contract alerts.
+3. **Why the model decided so (Reasoning)**: Surfaces `reasoning_summary`, `objective_state`, and plan revision reasons.
+4. **Review basis and verdict (Review)**: Shows customer-visible content review verdicts, violations, suggested rewrites, and the exact prompt seen by the reviewer.
+
+```bash
+# Start the local interactive workbench (bound to 127.0.0.1, reads .env by default)
+PYTHONPATH=src .venv/bin/python scripts/run_trace_inspector.py --port 8765
+
+# Export a self-contained offline HTML snapshot of failed cases
+PYTHONPATH=src .venv/bin/python scripts/run_trace_inspector.py --export-html runtime_data/trace_inspector_snapshot.html
+```
+
+The AI model used for trace analysis is controlled entirely by each developer's own configuration with no vendor or machine lock-in:
+
+- **Configured OpenAI-compatible API model**: Reads `MAHJONG_TRACE_ANALYZER_API_KEY` and `MAHJONG_TRACE_ANALYZER_MODEL` (plus optional `MAHJONG_TRACE_ANALYZER_PROVIDER` and `MAHJONG_TRACE_ANALYZER_BASE_URL`) first, falling back to `MAHJONG_LLM_*` in `.env` when unset. API keys are never exposed to the browser.
+- **Multi-perspective independent comparison**: Optionally invokes local read-only CLIs (`agy` for Antigravity, `codex`, or any custom command via `MAHJONG_TRACE_ANALYZER_CLI_CMD` reading the diagnostic bundle from stdin and writing Markdown to stdout), or lets you copy the standard diagnostic bundle to any external AI and save the result for side-by-side comparison. Saved analyses live under `runtime_data/trace_inspector_analyses/` without modifying original eval artifacts.
+
 ### Concurrency testing
 
 Tools such as `ab` and `wrk` can show that the HTTP server handles simultaneous requests. The project checks concurrency at two levels to verify that business state also stays correct.
