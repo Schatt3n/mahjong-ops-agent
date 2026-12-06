@@ -655,6 +655,7 @@
 <body>
   <header>
     <div class="brand">
+      <a id="backToDevLink" class="btn" href="/developer" style="display:none;text-decoration:none;">← 开发者工具</a>
       <span>麻将馆 Agent · Trace 排查工作台</span>
       <span class="brand-badge">四栏因果视图 + 多 AI 独立分析</span>
     </div>
@@ -713,7 +714,15 @@
 
   <script>
     const BOOTSTRAP = window.__TRACE_INSPECTOR_BOOTSTRAP__ || null;
+    const INSPECTOR_CONFIG = window.__TRACE_INSPECTOR_CONFIG__ || {};
+    const API_PREFIX = (typeof INSPECTOR_CONFIG.api_prefix === "string" && INSPECTOR_CONFIG.api_prefix)
+      ? INSPECTOR_CONFIG.api_prefix.replace(/\/+$/, "")
+      : "/api";
     const STATIC_MODE = Boolean(BOOTSTRAP && BOOTSTRAP.static_mode);
+
+    function apiUrl(subpath) {
+      return `${API_PREFIX}${subpath}`;
+    }
 
     const state = {
       capabilities: (BOOTSTRAP && BOOTSTRAP.capabilities) || {},
@@ -814,7 +823,7 @@
     async function loadCapabilities() {
       if (STATIC_MODE) return;
       try {
-        const res = await apiGet("/api/capabilities");
+        const res = await apiGet(apiUrl("/capabilities"));
         state.capabilities = res.capabilities || {};
       } catch (e) {
         console.warn("capabilities error", e);
@@ -832,7 +841,7 @@
         return;
       }
       try {
-        const res = await apiGet(`/api/cases?only_failed=${onlyFailed ? "true" : "false"}&limit=200`);
+        const res = await apiGet(apiUrl(`/cases?only_failed=${onlyFailed ? "true" : "false"}&limit=200`));
         state.cases = res.cases || [];
         renderCaseList();
         if (!state.selectedCaseId && !state.selectedAdhocPath && state.cases.length) {
@@ -916,7 +925,7 @@
         return;
       }
       try {
-        const res = await apiGet(`/api/case?id=${encodeURIComponent(caseId)}`);
+        const res = await apiGet(apiUrl(`/case?id=${encodeURIComponent(caseId)}`));
         state.detail = res;
         renderDetail();
         renderAiPane();
@@ -925,22 +934,27 @@
       }
     }
 
-    async function loadAdhocTrace() {
-      const path = $("adhocPathInput").value.trim();
+    async function loadAdhocTrace(overridePath, overrideTraceId) {
+      const path = (overridePath ?? $("adhocPathInput").value).trim();
       if (!path) return;
+      if (overridePath) {
+        $("adhocPathInput").value = path;
+      }
       if (STATIC_MODE) {
         showToast("离线快照模式不支持动态加载新路径，请启动本地服务。");
         return;
       }
       try {
-        const res = await apiGet(`/api/adhoc?path=${encodeURIComponent(path)}`);
+        const qs = new URLSearchParams({ path });
+        if (overrideTraceId) qs.set("trace_id", overrideTraceId);
+        const res = await apiGet(apiUrl(`/adhoc?${qs.toString()}`));
         state.selectedCaseId = null;
         state.selectedAdhocPath = path;
         state.detail = res;
         renderCaseList();
         renderDetail();
         renderAiPane();
-        showToast("已加载自定义 Trace 文件");
+        showToast("已加载指定 Trace 文件");
       } catch (e) {
         showToast("加载失败：" + e.message);
       }
@@ -1408,7 +1422,7 @@
         const payload = state.selectedAdhocPath
           ? { provider, adhoc_path: state.selectedAdhocPath }
           : { provider, case_id: state.detail.case.id };
-        const res = await apiPost("/api/analyze", payload);
+        const res = await apiPost(apiUrl("/analyze"), payload);
         state.detail.analyses = state.detail.analyses || {};
         state.detail.analyses[provider] = res.analysis;
         // 同步更新左侧案例的徽标
@@ -1434,7 +1448,7 @@
         return;
       }
       try {
-        const res = await apiPost("/api/analyses/save", {
+        const res = await apiPost(apiUrl("/analyses/save"), {
           case_id: state.detail.case.id,
           provider,
           markdown: text,
@@ -1489,7 +1503,7 @@
     $("searchInput").addEventListener("input", renderCaseList);
     $("onlyFailedCheckbox").addEventListener("change", loadCases);
     $("refreshBtn").addEventListener("click", loadCases);
-    $("loadAdhocBtn").addEventListener("click", loadAdhocTrace);
+    $("loadAdhocBtn").addEventListener("click", () => loadAdhocTrace());
     $("copyBundleBtn").addEventListener("click", copyDiagnosticBundle);
     $("toggleCompareBtn").addEventListener("click", () => {
       state.compareMode = !state.compareMode;
@@ -1505,8 +1519,19 @@
     });
 
     (async function init() {
+      if (INSPECTOR_CONFIG.back_url) {
+        const link = $("backToDevLink");
+        link.href = INSPECTOR_CONFIG.back_url;
+        link.style.display = "inline-flex";
+      }
       await loadCapabilities();
+      const params = new URLSearchParams(window.location.search);
+      const queryPath = (params.get("path") || "").trim();
+      const queryTraceId = (params.get("trace_id") || "").trim();
       await loadCases();
+      if (queryPath) {
+        await loadAdhocTrace(queryPath, queryTraceId || undefined);
+      }
     })();
   </script>
 </body>

@@ -1562,11 +1562,21 @@ def load_adhoc_trace_detail(
     }
 
 
-def render_dashboard_html(embedded_bootstrap: dict[str, Any] | None = None) -> str:
-    """读取前端工作台 HTML；支持注入离线快照数据用于 `--export-html` 独立分享。"""
+def render_dashboard_html(
+    embedded_bootstrap: dict[str, Any] | None = None,
+    *,
+    api_prefix: str = "/api",
+    back_url: str = "",
+) -> str:
+    """读取前端工作台 HTML；支持配置挂载路径、返回链接以及离线快照数据注入。"""
     page = STATIC_HTML_PATH.read_text(encoding="utf-8")
-    if embedded_bootstrap is None:
-        return page
-    payload_json = json.dumps(embedded_bootstrap, ensure_ascii=False).replace("</", "<\\/")
-    injection = f"<script>window.__TRACE_INSPECTOR_BOOTSTRAP__ = {payload_json};</script>"
-    return page.replace("<!-- __BOOTSTRAP_DATA__ -->", injection)
+    scripts: list[str] = []
+    config_json = json.dumps(
+        {"api_prefix": api_prefix.rstrip("/"), "back_url": back_url},
+        ensure_ascii=False,
+    ).replace("</", "<\\/")
+    scripts.append(f"<script>window.__TRACE_INSPECTOR_CONFIG__ = {config_json};</script>")
+    if embedded_bootstrap is not None:
+        payload_json = json.dumps(embedded_bootstrap, ensure_ascii=False).replace("</", "<\\/")
+        scripts.append(f"<script>window.__TRACE_INSPECTOR_BOOTSTRAP__ = {payload_json};</script>")
+    return page.replace("<!-- __BOOTSTRAP_DATA__ -->", "\n  ".join(scripts))

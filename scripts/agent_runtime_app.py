@@ -133,6 +133,16 @@ from simulation_observability import (  # noqa: E402
     save_simulation_review,
     update_simulation_control,
 )
+from trace_inspector import (  # noqa: E402
+    detect_analyzer_capabilities as trace_inspector_capabilities,
+    load_adhoc_trace_detail as trace_inspector_adhoc_detail,
+    load_case_detail as trace_inspector_case_detail,
+    render_dashboard_html as trace_inspector_dashboard_html,
+    run_cli_analysis as trace_inspector_cli_analysis,
+    run_configured_llm_analysis as trace_inspector_llm_analysis,
+    save_analysis_entry as trace_inspector_save_analysis,
+    scan_cases as trace_inspector_scan_cases,
+)
 
 
 # Compatibility globals for the request handler.  Process startup replaces these
@@ -507,6 +517,15 @@ def runtime_manifest(runtime: AgentRuntime) -> dict:
                 "/api/simulations",
                 "/api/simulations/control",
                 "/api/simulations/manual",
+            ],
+            "trace_inspector": [
+                "/trace-inspector",
+                "/api/trace-inspector/capabilities",
+                "/api/trace-inspector/cases",
+                "/api/trace-inspector/case",
+                "/api/trace-inspector/adhoc",
+                "/api/trace-inspector/analyze",
+                "/api/trace-inspector/analyses/save",
             ],
             "workspaces": ["/", "/developer"],
             "runtime": ["/api/runtime"],
@@ -5589,6 +5608,17 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
         if parsed.path == "/simulation":
             self._html(simulation_dashboard_html(), set_auth_cookie=True)
             return
+        if parsed.path == "/traces":
+            self.send_response(302)
+            self.send_header("Location", "/trace-inspector")
+            self.end_headers()
+            return
+        if parsed.path == "/trace-inspector":
+            self._html(
+                trace_inspector_dashboard_html(api_prefix="/api/trace-inspector", back_url="/developer"),
+                set_auth_cookie=True,
+            )
+            return
         if parsed.path == "/api/health":
             self._json({"ok": True, "runtime": "mahjong_agent_runtime"})
             return
@@ -5766,6 +5796,43 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/test-observability":
             self._json(observability_payload())
+            return
+        if parsed.path == "/api/trace-inspector/capabilities":
+            self._json({"ok": True, "capabilities": trace_inspector_capabilities()})
+            return
+        if parsed.path == "/api/trace-inspector/cases":
+            query = parse_qs(parsed.query)
+            only_failed = (query.get("only_failed", ["false"])[0].lower() in {"1", "true", "yes"})
+            try:
+                limit = min(max(int(query.get("limit", ["150"])[0]), 1), 400)
+            except ValueError:
+                limit = 150
+            self._json({"ok": True, "cases": trace_inspector_scan_cases(only_failed=only_failed, limit=limit)})
+            return
+        if parsed.path == "/api/trace-inspector/case":
+            case_id = (parse_qs(parsed.query).get("id") or [""])[0].strip()
+            if not case_id:
+                self._json({"ok": False, "error": "缺少参数 id"}, status=400)
+                return
+            detail = trace_inspector_case_detail(case_id)
+            if detail is None:
+                self._json({"ok": False, "error": f"未找到案例：{case_id}"}, status=404)
+                return
+            self._json({"ok": True, **detail})
+            return
+        if parsed.path == "/api/trace-inspector/adhoc":
+            query = parse_qs(parsed.query)
+            raw_path = (query.get("path") or [""])[0].strip()
+            trace_id = (query.get("trace_id") or [None])[0]
+            if not raw_path:
+                self._json({"ok": False, "error": "缺少 trace 文件路径 path"}, status=400)
+                return
+            try:
+                detail = trace_inspector_adhoc_detail(raw_path, trace_id=trace_id)
+            except (FileNotFoundError, PermissionError) as exc:
+                self._json({"ok": False, "error": str(exc)}, status=400)
+                return
+            self._json({"ok": True, **detail})
             return
         if parsed.path == "/api/simulations":
             run_id = (parse_qs(parsed.query).get("run_id") or [""])[0]
@@ -6137,6 +6204,49 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(exc)}, status=400)
                 return
             self._json(result)
+            return
+        if parsed.path == "/api/trace-inspector/analyze":
+            payload = self._read_json()
+            provider = str(payload.get("provider") or "configured_llm").strip().lower()
+            case_id = str(payload.get("case_id") or "").strip()
+            adhoc_path = str(payload.get("adhoc_path") or "").strip()
+            try:
+                if adhoc_path:
+                    detail = trace_inspector_adhoc_detail(adhoc_path)
+                    case_id = detail["case"]["id"]
+                else:
+                    detail = trace_inspector_case_detail(case_id)
+                if detail is None:
+                    self._json({"ok": False, "error": f"未找到案例：{case_id}"}, status=404)
+                    return
+                if provider in {"configured_llm", "deepseek"}:
+                    entry = trace_inspector_llm_analysis(case_id, detail["trace"])
+                elif provider in {"antigravity", "codex", "external"}:
+                    entry = trace_inspector_cli_analysis(provider, case_id, detail["trace"])
+                else:
+                    self._json({"ok": False, "error": f"不支持的分析来源：{provider}"}, status=400)
+                    return
+                self._json({"ok": True, "analysis": entry})
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, status=500)
+            return
+        if parsed.path == "/api/trace-inspector/analyses/save":
+            payload = self._read_json()
+            case_id = str(payload.get("case_id") or "").strip()
+            provider = str(payload.get("provider") or "").strip().lower()
+            markdown = str(payload.get("markdown") or "").strip()
+            model_label = str(payload.get("model_label") or provider).strip()
+            if not case_id or not provider or not markdown:
+                self._json({"ok": False, "error": "case_id、provider、markdown 均不能为空"}, status=400)
+                return
+            try:
+                entry = trace_inspector_save_analysis(
+                    case_id, provider, markdown=markdown, model_label=model_label, mode="manual_import"
+                )
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, status=400)
+                return
+            self._json({"ok": True, "analysis": entry})
             return
         self.send_error(404)
 

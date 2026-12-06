@@ -1139,10 +1139,13 @@ JSONL，包含全部对话、执行证据和人工检验。对应接口为受鉴
 4. **审查依据与结论（Review）**：展示独立内容审查通过/打回结论、违规项、建议改写以及审查模型实际看到的输入。
 
 ```bash
-# 启动本地交互式工作台（仅监听 127.0.0.1，默认读取 .env）
+# 方式 1（推荐）：启动主项目时自动同时提供，直接打开 http://127.0.0.1:8790/trace-inspector（或在 /developer 顶栏点击「Trace 排查工作台」）
+PYTHONPATH=src .venv/bin/python scripts/run_agent_app.py
+
+# 方式 2：无需启动主运营进程时，可独立启动只读工作台（仅监听 127.0.0.1，默认读取 .env）
 PYTHONPATH=src .venv/bin/python scripts/run_trace_inspector.py --port 8765
 
-# 导出包含失败案例的离线单文件 HTML 快照
+# 方式 3：导出包含失败案例的离线单文件 HTML 快照
 PYTHONPATH=src .venv/bin/python scripts/run_trace_inspector.py --export-html runtime_data/trace_inspector_snapshot.html
 ```
 

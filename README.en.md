@@ -987,10 +987,13 @@ A read-only diagnostic workbench for maintainers and contributors that turns ver
 4. **Review basis and verdict (Review)**: Shows customer-visible content review verdicts, violations, suggested rewrites, and the exact prompt seen by the reviewer.
 
 ```bash
-# Start the local interactive workbench (bound to 127.0.0.1, reads .env by default)
+# Option 1 (recommended): Automatically served with the main app at http://127.0.0.1:8790/trace-inspector (also linked from /developer)
+PYTHONPATH=src .venv/bin/python scripts/run_agent_app.py
+
+# Option 2: Run standalone read-only workbench without starting the main ops app (bound to 127.0.0.1, reads .env by default)
 PYTHONPATH=src .venv/bin/python scripts/run_trace_inspector.py --port 8765
 
-# Export a self-contained offline HTML snapshot of failed cases
+# Option 3: Export a self-contained offline HTML snapshot of failed cases
 PYTHONPATH=src .venv/bin/python scripts/run_trace_inspector.py --export-html runtime_data/trace_inspector_snapshot.html
 ```
 

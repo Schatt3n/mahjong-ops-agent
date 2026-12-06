@@ -3653,3 +3653,42 @@ def test_agent_wechat_group_management_and_auto_reply_take_effect_independently(
     assert classified == ["manage-only", "both", "explicit-reply-only", "explicit-manage-only"]
     assert reviewed == ["both", "explicit-reply-only"]
     assert context.app.AGENT_WECHAT_RAW_LOG_PATH.read_text(encoding="utf-8").count("\n") == 7
+
+
+def test_trace_inspector_mounted_in_main_agent_app(local_agent_http):
+    """主应用启动后应同时提供 /trace-inspector 排查工作台与受鉴权的排查 API。"""
+    import json
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    context = local_agent_http
+    # 1. 开发者后台应提供进入 Trace 排查工作台的导航入口
+    with urlopen(context.base + "/developer", timeout=5) as resp:
+        dev_html = resp.read().decode("utf-8")
+    assert 'href="/trace-inspector"' in dev_html
+
+    # 2. /trace-inspector 页面应正常渲染并注入主应用 API 前缀与返回链接
+    with urlopen(context.base + "/trace-inspector", timeout=5) as resp:
+        page_html = resp.read().decode("utf-8")
+    assert resp.status == 200
+    assert '"/api/trace-inspector"' in page_html
+    assert '"/developer"' in page_html
+
+    # 3. API 必须走主应用鉴权，未授权返回 401，授权后返回完整能力与案例列表
+    with pytest.raises(HTTPError) as unauth:
+        urlopen(context.base + "/api/trace-inspector/capabilities", timeout=5)
+    assert unauth.value.code == 401
+
+    with urlopen(Request(context.base + "/api/trace-inspector/capabilities", headers=context.headers), timeout=5) as resp:
+        caps = json.loads(resp.read().decode("utf-8"))
+    assert caps["ok"] is True
+    assert {"configured_llm", "antigravity", "codex", "external"} <= set(caps["capabilities"].keys())
+
+    with urlopen(Request(context.base + "/api/trace-inspector/cases?only_failed=true&limit=5", headers=context.headers), timeout=5) as resp:
+        cases = json.loads(resp.read().decode("utf-8"))
+    assert cases["ok"] is True
+    assert isinstance(cases["cases"], list)
+
+    with urlopen(Request(context.base + "/api/runtime", headers=context.headers), timeout=5) as resp:
+        runtime_info = json.loads(resp.read().decode("utf-8"))
+    assert "/trace-inspector" in runtime_info["endpoints"]["trace_inspector"]
