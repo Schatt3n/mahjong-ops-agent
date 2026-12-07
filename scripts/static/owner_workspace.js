@@ -840,6 +840,14 @@ function updateWechatSendControl(){
   wechatSendButton.disabled = wechatSendBusy || !selectionMatches || (!image && !wechatText.value.trim());
 }
 
+// 回车复用人工发送确认。选字和换行交给浏览器，按住回车只触发一次确认。
+function handleWechatComposerKeydown(event){
+  if(event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
+      event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  if(!event.repeat) void sendWechatMessage();
+}
+
 // 每个图片草稿只绑定粘贴时已确认的会话，切换会话只切换可见的预览。
 function renderWechatImageDraft(){
   const draft = wechatImageDrafts.get(wechatRecipientKey(selectedWechatRecipient));
@@ -1071,6 +1079,7 @@ function initOwnerWorkspace(){
   // Chromium 的中文选字完成事件通过事件监听触发，保留精确候选确认。
   wechatTarget.addEventListener('input', queueWechatRecipientSearch);
   wechatTarget.addEventListener('compositionend', () => queueWechatRecipientSearch());
+  wechatText.addEventListener('keydown', handleWechatComposerKeydown);
   wechatText.addEventListener('paste', pasteWechatImage);
   restoreTrialDraft();
   void loadWechatChannelStatus();

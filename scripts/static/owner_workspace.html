@@ -93,6 +93,7 @@
   .wechat-recipient-status:empty{display:none}
   .owner-message{margin:0 0 10px}
   #wechatText{min-height:112px;resize:vertical}
+  .wechat-composer-shortcuts{display:block;margin-top:4px;font-size:12px}
   .wechat-image-draft{display:flex;align-items:center;gap:12px;margin:0 0 10px}
   .wechat-image-draft[hidden],.wechat-image-draft-status:empty{display:none}
   .wechat-image-draft img{display:block;max-width:min(180px,60%);max-height:120px;object-fit:contain;border-radius:6px}
@@ -191,7 +192,9 @@
             <button id="wechatRecipientRefreshButton" class="secondary" type="button" onclick="refreshWechatRecipient()" hidden disabled>刷新联系人资料</button>
           </div>
           <p class="owner-message"><label class="wechat-label" for="wechatText">消息正文</label>
-            <textarea id="wechatText" placeholder="输入消息或粘贴图片" oninput="updateWechatSendControl()"></textarea></p>
+            <textarea id="wechatText" placeholder="输入消息或粘贴图片" aria-describedby="wechatComposerShortcuts" oninput="updateWechatSendControl()"></textarea>
+            <small id="wechatComposerShortcuts" class="status wechat-composer-shortcuts">Enter 确认发送 · Shift+Enter 换行</small>
+          </p>
           <div id="wechatImageDraft" class="wechat-image-draft" hidden>
             <img id="wechatImageDraftPreview" alt="待发送图片预览">
             <button id="wechatImageDraftRemove" class="secondary" type="button" onclick="removeCurrentWechatImageDraft()">移除图片</button>

@@ -500,6 +500,41 @@ assert.equal(wechatSendButton.disabled,true);
 """)
 
 
+def test_wechat_composer_enter_uses_manual_confirmation_and_respects_ime():
+    """回车走同一发送入口，换行、中文选字和按住回车不会触发额外请求。"""
+    _run_console_case(r"""
+function press(overrides={}){
+  return wechatText.dispatchEvent(Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter',...overrides}));
+}
+assert.equal(press(),false);
+assert.deepEqual(confirmations,[]);
+selectWechatRecipient(first);
+assert.equal(press(),false);
+assert.deepEqual(confirmations,[]);
+wechatText.value = '晚上好';
+assert.equal(press({shiftKey:true}),true);
+assert.equal(press({isComposing:true}),true);
+assert.equal(press({keyCode:229}),true);
+assert.equal(press({metaKey:true}),true);
+assert.equal(press({repeat:true}),false);
+assert.deepEqual(confirmations,[]);
+assert.equal(press(),false);
+assert.match(confirmations[0],/wxid_friend_1.*[\s\S]*晚上好/);
+assert.equal(requests.length,0);
+confirmed = true;
+assert.equal(press(),false);
+assert.equal(press(),false);
+assert.equal(confirmations.length,2);
+assert.equal(requests.length,1);
+assert.equal(requests[0].url,'/api/wechat/send');
+assert.equal(JSON.parse(requests[0].options.body).recipient_id,first.id);
+respond(requests[0],{ok:true,sent:true});
+await settle();
+assert.equal(wechatText.value,'');
+assert.match(wechatSendOutput.textContent,/已发送给/);
+""")
+
+
 def test_wechat_image_paste_previews_isolated_draft_and_reuses_request_on_retry():
     """覆盖真实粘贴监听、收件人隔离、显式确认、失败保留和文字草稿。"""
     _run_console_case(r"""
