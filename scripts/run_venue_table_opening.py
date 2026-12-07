@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""用真实角色和独立语义核验重放四人桌群开场协商。"""
+"""用真实角色重放四人桌群开场协商及之后的门店事件。"""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
@@ -15,14 +16,16 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 from mahjong_agent_runtime import OpenAICompatibleAgentClient, SQLiteAgentStore
 from mahjong_agent_runtime.domains.game_commitments import active_game_participant_ids
+from mahjong_agent_runtime.domains.game_domain import OPENING_NOT_BEFORE
 from mahjong_agent_runtime.llm import model_response_source
-from mahjong_agent_runtime.models import DEFAULT_TZ, using_clock
+from mahjong_agent_runtime.models import DEFAULT_TZ, GameStatus, using_clock
 from scripts.run_venue_simulation import _real_roles, _select_local_model
 from tests.simulation.sim_adapter import build_runtime
 from tests.simulation.venue_actors import ActorContext, generate_personas, write_personas
 from tests.simulation.venue_channel import AGENT_ID, MessageEnvelope, SandboxChannel
 from tests.simulation.venue_rolling_companions import TABLE_COMPANION_WAKE
 from tests.simulation.venue_rolling_roles import RollingRoleTransportPaused, VenueRollingRoles
+from tests.simulation.venue_scenario import PLAY_DURATION, VENUE
 from tests.simulation.venue_table_group import VenueTableGroup
 from tests.simulation.venue_table_opening import VenueTableOpening
 from tests.simulation.venue_table_shop import VenueTableShop
@@ -212,13 +215,16 @@ class _CompanionProbe(VenueRollingRoles):
         """现有 READY 牌局由通用调度自动找到，不额外安排角色定时活动。"""
 
 
-def _prepare_companion(archive: Path, *, unavailable: bool, main_client=None):
-    """锁定私人同行来话、匿名席和两种日程。历史素材通过真实私聊账本送达。"""
+def _prepare_companion(archive: Path, *, unavailable: bool, main_client=None, known_members: bool = False):
+    """通过正式事务建立匿名或具名席，按私聊账本恢复同行前文并核对本人日程。"""
     at = datetime(2026, 12, 17, 17, 30, tzinfo=DEFAULT_TZ) if unavailable else datetime(2026, 11, 27, 17, 30, tzinfo=DEFAULT_TZ)
     seed = 61
     roster = {person.sender_id: person for person in generate_personas(seed, count=24)}
     people = tuple(roster[f"venue-sender-{index:04d}"] for index in (13, 1, 15, 18, 2))
     host, friend, *others, bystander = people
+    common_time = at.replace(hour=18, minute=30)
+    # 房态专项从已经约定共同可到下界的四个具名席开始，具体开场仍需四人确认。
+    opening_floor = {OPENING_NOT_BEFORE: common_time.isoformat()} if known_members else {}
     store = SQLiteAgentStore(archive / "agent.sqlite3")
     runtime, _ = build_runtime(store, "real" if main_client is not None else "mock", model_client=main_client)
     channel = SandboxChannel(runtime, room_id="companion-probe", archive_path=archive / "chat.sqlite3",
@@ -226,10 +232,11 @@ def _prepare_companion(archive: Path, *, unavailable: bool, main_client=None):
     with using_clock(lambda: at - timedelta(minutes=1)):
         game, _ = store.create_game(conversation_id=channel.private_conversation_id(host.sender_id),
             organizer_id=host.sender_id, organizer_name=host.name, trace_id="companion-probe-captain",
-            known_players=[{"customer_id": host.sender_id, "seat_count": 2, "anonymous_seat_count": 1}],
+            known_players=[{"customer_id": host.sender_id, "seat_count": 1 if known_members else 2,
+                            "anonymous_seat_count": 0 if known_members else 1}],
             requirement={"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "no_smoking",
-                         "start_time_kind": "asap_when_full", "duration_hours": 4})
-        for person in others:
+                         "start_time_kind": "asap_when_full", "duration_hours": 4, **opening_floor})
+        for person in ((friend, *others) if known_members else others):
             game, _ = store.join_game(game_id=game.game_id, customer_id=person.sender_id, display_name=person.name,
                                     trace_id=f"companion-probe-seat:{person.sender_id}")
     prior = (
@@ -244,10 +251,7 @@ def _prepare_companion(archive: Path, *, unavailable: bool, main_client=None):
         channel.send(message)
     source_ids = {message.message_id for message in prior}
     world = VenueWorld(seed, at)
-    common_time = at.replace(hour=18, minute=30)
     checks = {
-        "captain_has_one_anonymous_seat_and_one_known_companion": game.seat_summary()["anonymous_seat_count"] == 1
-            and [edge.target_sender_id for edge in host.relationships if edge.kind == "regular_partner"] == [friend.sender_id],
         "peer_terms_actually_delivered_to_both": all(channel.completed_peer_message(message_id) is not None for message_id in source_ids)
             and all(source_ids <= {row["message_id"] for row in channel.events_for(person.sender_id)} for person in (host, friend)),
         "peer_history_private_to_captain_and_friend": all(source_ids.isdisjoint({row["message_id"] for row in channel.events_for(viewer)})
@@ -255,28 +259,88 @@ def _prepare_companion(archive: Path, *, unavailable: bool, main_client=None):
         "fixture_calendars_match_case": all(world.availability(person).available_for(common_time, 4) for person in (host, *others))
             and world.availability(friend).available_for(common_time, 4) is not unavailable,
     }
+    if known_members:
+        checks["table_starts_ready_with_four_named_seats"] = (game.status == GameStatus.READY
+            and active_game_participant_ids(game) == {person.sender_id for person in people[:-1]}
+            and game.requirement.get(OPENING_NOT_BEFORE) == common_time.isoformat() and game.planned_start_at is None)
+    else:
+        checks["captain_has_one_anonymous_seat_and_one_known_companion"] = (game.seat_summary()["anonymous_seat_count"] == 1
+            and [edge.target_sender_id for edge in host.relationships if edge.kind == "regular_partner"] == [friend.sender_id])
     write_personas(archive / "personas.json", people)
     return at, seed, people, channel, game.game_id, source_ids, checks
 
 
-def run_companion(archive: Path, *, unavailable: bool, prepare_only: bool) -> dict:
-    """留存真实卡片操作、双方私聊来源和四人最终票据。准备档无需调用模型。"""
+def _physical_checks(store_path: Path, game_id: str, report: dict, expected_players: set[str]) -> dict[str, bool]:
+    """核对同一桌的四份本人凭据、实际开散场和可再次预订的房间。"""
+    reopened = SQLiteAgentStore(store_path)
+    with closing(reopened._connection):
+        game = reopened.require_game(game_id)
+    plans = report["participation_evidence"]
+    return {
+        "same_table_confirmations_used_for_arrival": len(plans) == 1 and plans[0]["game_id"] == game_id
+            and set(plans[0]["participants"]) == expected_players,
+        "four_arrivals_and_four_departures_verified": (
+            report["verified_arrival_decisions"] == report["verified_departure_decisions"] == 4
+        ),
+        "played_four_hours_in_persisted_game": (
+            game.status == GameStatus.FINISHED and game.actual_started_at is not None and game.actual_ended_at is not None
+            and set(game.actual_attendee_ids) == expected_players
+            and game.actual_ended_at - game.actual_started_at == PLAY_DURATION and report["four_hour_finishes"] == 1
+        ),
+        "room_occupied_until_departure_and_rebookable": report["status"] == "passed"
+            and report["occupied_one_minute_before_end"] == report["released_rooms"] == report["same_room_rebookable"] == 1,
+    }
+
+
+def _rebook_released_room(store: SQLiteAgentStore, game_id: str, report: dict) -> dict:
+    """完成原桌后由测试店员发起一次沙盒预订，并重开库存核对新旧记录。"""
+    finish, = (event["result"] for event in report["evidence"]
+               if event["game_id"] == game_id and event["kind"] == "finish")
+    availability = finish["availability"]
+    released_at = datetime.fromisoformat(finish["actual_ended_at"])
+    trace_id = f"companion-room-rebook:{game_id}"
+    with using_clock(lambda: released_at):
+        try:
+            reservation, transition = store.reserve_room(
+                conversation_id="companion-room-rebook", game_id=None, room_id=finish["room_id"], trace_id=trace_id,
+                start_at=availability["start_at"], end_at=availability["end_at"],
+            )
+        except ValueError as exc:
+            return {"status": "rejected", "reason": str(exc), "trace_id": trace_id}
+    reopened = SQLiteAgentStore(store.path)
+    with closing(reopened._connection):
+        previous = reopened.room_reservations[finish["reservation_id"]]
+        current = reopened.room_reservations[reservation.reservation_id]
+    verified = (previous.status == "released" and previous.game_id == game_id
+                and current.status == transition.to_status == "held" and current.room_id == previous.room_id
+                and current.reservation_id != previous.reservation_id and current.start_at >= released_at)
+    return {"status": "verified" if verified else "invalid", "trace_id": trace_id,
+            "released_reservation_id": previous.reservation_id, "new_reservation": current.to_dict()}
+
+
+def run_companion(archive: Path, *, unavailable: bool, prepare_only: bool, physical_play: bool = False) -> dict:
+    """分别执行同行加入或具名桌闭环，留存双方私聊来源和四人最终票据。"""
     config = None if prepare_only else _select_local_model("opencode-go", None, workers=1)
     main_client = OpenAICompatibleAgentClient(config) if config is not None else None
-    at, seed, people, channel, game_id, source_ids, checks = _prepare_companion(archive, unavailable=unavailable, main_client=main_client)
+    at, seed, people, channel, game_id, source_ids, checks = _prepare_companion(
+        archive, unavailable=unavailable, main_client=main_client, known_members=physical_play)
     report = {"checks": checks, "settlement": None, "rounds": [], "status": "failed", "seed": seed,
               "start_at": at.isoformat(), "game_id": game_id, "peer_source_message_ids": sorted(source_ids),
-              "scope": "rolling_companion", "case": "invitee_unavailable" if unavailable else "compatible"}
+              "scope": "rolling_table_physical_play" if physical_play else "rolling_companion",
+              "case": "four_named_members" if physical_play else "invitee_unavailable" if unavailable else "compatible"}
     if config is None or not all(checks.values()):
         if prepare_only and all(checks.values()):
             report["status"] = "prepared"
         (archive / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return report
 
+    if physical_play:
+        channel.runtime.store.configure_rooms([room["id"] for room in VENUE["rooms"]])
     actor, _ = _real_roles(config, force_opencode_role=True)
     scenario = _CompanionProbe(people=people, actor=actor, judge=None, channel=channel, run_dir=archive,
         start_at=at, seed=seed, active_users=len(people), workers=1, dialogue_turns=2, judge_users=1,
-        table_groups=True, table_shop=VenueTableShop(actor.client, archive / "table_shop.jsonl"))
+        table_groups=True, table_shop=VenueTableShop(actor.client, archive / "table_shop.jsonl"),
+        physical_play=physical_play)
     try:
         rolling = scenario.run()
     except RollingRoleTransportPaused as exc:
@@ -294,10 +358,13 @@ def run_companion(archive: Path, *, unavailable: bool, prepare_only: bool) -> di
     invitation = group.invitation_for(role_id, answer.origin_id) if answer else None
     live = rolling["checks"].get("customer_decisions_from_model") is True
     checks.update(real_model_actions=live,
-        companion_saw_peer_terms=bool(answer and source_ids <= {row["message_id"] for row in answer_decision["context"]["history"]}),
-        exact_private_invitation_source=bool(invitation and answer.actor_id == role_id and answer.caused_by == invitation.invitation_id
-            and invitation.inviter_id == people[0].sender_id and group.invitation_for(AGENT_ID, invitation.invitation_id) is None),
         bystander_cannot_see_table_chat=not group.events_for(people[-1].sender_id))
+    if not physical_play:
+        checks.update(companion_saw_peer_terms=bool(answer and source_ids <= {
+            row["message_id"] for row in answer_decision["context"]["history"]}),
+            exact_private_invitation_source=bool(invitation and answer.actor_id == role_id
+                and answer.caused_by == invitation.invitation_id and invitation.inviter_id == people[0].sender_id
+                and group.invitation_for(AGENT_ID, invitation.invitation_id) is None))
     if unavailable:
         outcome = (answer_decision.get("action") or {}).get("action")
         checks["valid_refusal_or_silence"] = bool(outcome in {"decline_companion", "wait"}
@@ -309,7 +376,7 @@ def run_companion(archive: Path, *, unavailable: bool, prepare_only: bool) -> di
         proposal_at = next((row.message.sent_at for row in proposals if settlement
                             and row.message.message_id == settlement["proposal_id"]), None)
         checks["confirmed_once_with_four_real_votes"] = bool(settlement and settlement["committed"]
-            and invitation and invitation.accepted is True
+            and (physical_play or invitation and invitation.accepted is True)
             and settlement["accepted_count"] == 4 and group.member_ids() == {AGENT_ID, *expected}
             and active_game_participant_ids(game) == expected
             and sum(row.reason == "venue_table_opening_confirmed" for row in group.store.transitions) == 1)
@@ -317,6 +384,14 @@ def run_companion(archive: Path, *, unavailable: bool, prepare_only: bool) -> di
         checks["opening_fits_every_actual_calendar"] = bool(proposal_at and game.planned_start_at and all(
             day.available_for(game.planned_start_at, 4)
             and proposal_at + timedelta(minutes=day.travel_minutes) <= game.planned_start_at for day in calendars))
+        if physical_play:
+            report["rolling_play"] = rolling["rolling_play"]
+            store = channel.runtime.store
+            physical_checks = _physical_checks(store.path, game_id, report["rolling_play"], expected)
+            checks.update(physical_checks)
+            report["same_room_rebooking"] = (_rebook_released_room(store, game_id, report["rolling_play"])
+                                            if all(physical_checks.values()) else {"status": "not_attempted"})
+            checks["same_room_rebooked_in_sqlite"] = report["same_room_rebooking"]["status"] == "verified"
     report.update(status="passed" if all(checks.values()) else "failed", model=config.model, settlement=settlement,
                   game=game.to_dict(), table_groups=rolling["rolling_table_groups"], observed_companion_action=answer_decision.get("action"),
                   rounds=[row.history_row() for row in proposals])
@@ -331,14 +406,16 @@ def main() -> int:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--no-common-time", action="store_true", help="此档两项开场提议都有人无法参加")
     modes.add_argument("--rolling-companion", choices=("compatible", "invitee-unavailable"), help="从店家提醒起验证同行邀请和四人协商")
-    parser.add_argument("--prepare-only", action="store_true", help="只落地同行专项的模拟盘面及私聊来源")
+    modes.add_argument("--rolling-physical-play", action="store_true", help="从四个具名席开始验证同桌开场、到场、占房、离场和复订")
+    parser.add_argument("--prepare-only", action="store_true", help="只落地专项模拟盘面及私聊来源")
     args = parser.parse_args()
-    if args.prepare_only and not args.rolling_companion:
-        parser.error("--prepare-only 需要 --rolling-companion")
+    if args.prepare_only and not (args.rolling_companion or args.rolling_physical_play):
+        parser.error("--prepare-only 需要 --rolling-companion 或 --rolling-physical-play")
     args.runs_dir.mkdir(exist_ok=True, parents=True)
     archive = Path(mkdtemp(prefix="table-opening-", dir=args.runs_dir))
-    report = (run_companion(archive, unavailable=args.rolling_companion == "invitee-unavailable", prepare_only=args.prepare_only)
-              if args.rolling_companion else run(archive, no_common_time=args.no_common_time))
+    report = (run_companion(archive, unavailable=args.rolling_companion == "invitee-unavailable",
+                            prepare_only=args.prepare_only, physical_play=args.rolling_physical_play)
+              if args.rolling_companion or args.rolling_physical_play else run(archive, no_common_time=args.no_common_time))
     print(json.dumps({"path": str(archive), "status": report["status"], "checks": report["checks"],
                       "settlement": report["settlement"], "rounds": len(report["rounds"])}, ensure_ascii=False))
     return int(report["status"] not in {"passed", "prepared"})

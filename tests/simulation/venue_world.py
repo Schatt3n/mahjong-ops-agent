@@ -11,7 +11,7 @@ from typing import Any, Literal, Sequence
 from .venue_actors import Persona
 
 
-WorldEventKind = Literal["session_open", "rain", "traffic", "long_commute", "out_of_town", "repeat_visit"]
+WorldEventKind = Literal["session_open", "rain", "traffic", "traffic_conditions", "long_commute", "out_of_town", "repeat_visit"]
 
 _GAMES = ("杭州麻将", "四川麻将", "红中麻将")
 _WORK_STATUSES = ("day_shift", "evening_shift", "flexible", "leave", "rest_day")
@@ -103,6 +103,32 @@ class VenueWorld:
                 revised.pop("delay_minutes", None)
         return revised
 
+    def arrival_after_receipt(self, persona: Persona, *, at: datetime, receipt_at: datetime,
+                              travel_change: dict[str, Any] | None) -> dict[str, Any]:
+        """用已送达确认和本人日程推算可达下界，不记录已启程、已到店或已签到。"""
+        at, receipt = self._local_time(at), self._local_time(receipt_at)
+        if receipt > at:
+            raise ValueError("签到唤醒不能使用未来收件")
+        facts = (dict(travel_change) if travel_change is not None
+                 else self.role_event(persona, "session_open", at)["details"])
+        facts["participation_receipt_at"] = receipt.isoformat()
+        # 同日真实出行变化保留原有效下界。没有变化时，确认送达后已有的可用时间不重置为本次唤醒。
+        previous_earliest = facts.pop("earliest_arrival", None)
+        blocked = facts.get("location") == "outside_city" or (travel_change is not None and not facts["can_arrive"])
+        # 车况事件中的原约钟点不代表这张已确认牌桌的开场。
+        facts.pop("scheduled_start", None)
+        facts.pop("delay_minutes", None)
+        facts["can_arrive"] = False
+        if blocked:
+            return facts
+        departure = max(receipt, datetime.fromisoformat(facts["free_from"]))
+        earliest = departure + timedelta(minutes=facts["travel_minutes"])
+        if travel_change is not None and previous_earliest is not None:
+            earliest = max(earliest, datetime.fromisoformat(previous_earliest))
+        if max(earliest, at) < datetime.fromisoformat(facts["free_until"]):
+            facts.update(can_arrive=True, earliest_arrival=earliest.isoformat())
+        return facts
+
     def _local_time(self, at: datetime | None) -> datetime:
         """店家和顾客的日历统一以开店时区为准，拒绝无法判断工作日的无时区时间。"""
         at = self.base_at if at is None else at
@@ -125,7 +151,7 @@ class VenueWorld:
         earliest = None
         delay = None
         previous_end = None
-        if kind in {"rain", "traffic", "long_commute"} and blocked:
+        if kind in {"rain", "traffic", "traffic_conditions", "long_commute"} and blocked:
             raise ValueError("本地行程事件要求顾客当天在本地")
         if kind == "out_of_town":
             location, travel, blocked, condition = "outside_city", 0, True, "cannot_travel_today"
@@ -137,6 +163,12 @@ class VenueWorld:
             delay_in_traffic = rng.randint(8, 18)
             earliest = max(start, day.free_from, at) + timedelta(minutes=delay_in_traffic)
             condition = "en_route_with_traffic_delay"
+        elif kind == "traffic_conditions":
+            if start is not None:
+                raise ValueError("路况变化只调整通勤估计，不包含原定开局")
+            # 滚动日程只模拟如果此刻出门要走多久，不产生赴约、已出发或晚到的事实。
+            travel += rng.randint(8, 18)
+            condition = "local_traffic_slower"
         elif kind == "long_commute":
             location, travel, condition = "across_town", rng.randint(27, 39), "still_far_from_shop"
         elif kind == "repeat_visit":

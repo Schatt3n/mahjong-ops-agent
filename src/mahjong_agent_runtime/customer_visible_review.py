@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from copy import deepcopy
 from datetime import datetime
 from typing import Any
@@ -14,18 +15,27 @@ from .action_attribution import (
 )
 from .customer_visible_contract import (
     customer_visible_action_claim_violations,
+    customer_visible_candidate_invite_violations,
     customer_visible_seat_claim_violations,
     customer_visible_text_contract_violations,
 )
 from .models import AgentAction, ToolResult, UserMessage, now
-from .domains.delivered_game_offer import DELIVERED_GAME_OFFER
+from .domains.delivered_game_offer import DELIVERED_GAME_OFFER, ordinary_private_message
+from .domains.invitation_policy import (
+    INVITE_AGREED_DURATION_REQUIRED, INVITE_DECLINE_NOT_WITHDRAWAL,
+    invite_decline_claims_seat_release, invite_decline_without_seat_release, invite_includes_agreed_duration,
+)
+from .domains.model_context import has_agreed_game_duration
 from .domains.query_contract import game_query_strategy_contract
+from .domains.stake_values import parse_number
+from .domains.value_utils import first_present_value
 from .domains.context_builders.tool_results import (
     model_game_tool_evidence,
     reference_duplicate_latest_tool_results,
     reference_shared_query_contracts,
 )
 from .group_chat.topic_models import PUBLIC_TOPIC_FIELDS, TOPIC_INTENTS, validate_public_topic_summary
+from .group_chat.tool_scope import is_full_table_notice_trigger, waiting_match_notice_game
 
 
 CUSTOMER_VISIBLE_CONTENT_REVIEW_TOOL_NAME = "customer_visible_content_review"
@@ -41,10 +51,11 @@ def external_action_evidence_from_tool_results(
         "create_outbound_message_drafts",
         "update_invite_delivery_status",
         "request_late_arrival",
+        "request_table_smoke_confirmation",
     }
     source_tool_names: list[str] = []
     draft_statuses: list[str] = []
-    late_arrival_question_delivered = False
+    private_question_delivered = False
     for raw in tool_results:
         if not isinstance(raw, dict):
             continue
@@ -54,7 +65,10 @@ def external_action_evidence_from_tool_results(
         source_tool_names.append(name)
         result = raw.get("result") if isinstance(raw.get("result"), dict) else {}
         if name == "request_late_arrival":
-            late_arrival_question_delivered |= result.get("contact_started") is True
+            private_question_delivered |= result.get("contact_started") is True
+        if name == "request_table_smoke_confirmation":
+            inquiry = result.get("table_smoke_inquiry")
+            private_question_delivered |= isinstance(inquiry, dict) and inquiry.get("contact_started") is True
         for draft in result.get("drafts") or []:
             if isinstance(draft, dict) and draft.get("status"):
                 draft_statuses.append(str(draft["status"]))
@@ -68,7 +82,7 @@ def external_action_evidence_from_tool_results(
         "source": "backend_tool_results",
         "source_tool_names": source_tool_names,
         "draft_statuses": draft_statuses,
-        "contact_started": late_arrival_question_delivered or any(status in contact_started_statuses for status in draft_statuses),
+        "contact_started": private_question_delivered or any(status in contact_started_statuses for status in draft_statuses),
     }
 
 
@@ -99,6 +113,7 @@ def customer_visible_items_for_action(action: AgentAction) -> list[dict[str, Any
                         {
                             "item_id": f"tool_calls[{call_index}].arguments.invitations[{item_index}].message_text",
                             "source": "create_invite_drafts",
+                            "game_id": call.arguments.get("game_id"),
                             "recipient_id": str(raw.get("customer_id") or ""),
                             "recipient_name": str(raw.get("display_name") or raw.get("customer_id") or ""),
                             "text": text,
@@ -124,65 +139,55 @@ def customer_visible_items_for_action(action: AgentAction) -> list[dict[str, Any
     return items
 
 
+def _covers_review_items(item_reviews: list[Any], review_items: list[dict[str, Any]]) -> bool:
+    """要求审查结果按原始编号逐项覆盖，防止一个收件人的结论被用于另一条文稿。"""
+    expected_ids = {
+        item["item_id"] for item in review_items
+        if isinstance(item, dict) and isinstance(item.get("item_id"), str) and item["item_id"]
+    }
+    actual_ids = {
+        item["item_id"] for item in item_reviews
+        if isinstance(item, dict) and isinstance(item.get("item_id"), str)
+    }
+    return len(expected_ids) == len(review_items) == len(item_reviews) and actual_ids == expected_ids
+
+
 def normalize_item_reviews(
     review: dict[str, Any], review_items: list[dict[str, Any]], *,
     attribution_context: dict[str, Any] | None = None,
     follow_up_evidence: list[dict[str, Any]] | None = None,
+    decline_without_seat_release: bool = False,
 ) -> list[dict[str, Any]]:
-    """规范化itemreviews，消除等价输入之间的表示差异。
-
-"""
+    """只保留与待审文稿一一对应的审查条目，再核验各条目的依据。"""
 
     raw_reviews = review.get("item_reviews")
-    if not isinstance(raw_reviews, list):
-        legacy_safe_text = str(review.get("final_reply") or "").strip()
-        normalized: list[dict[str, Any]] = []
-        for item in review_items:
-            original = str(item.get("text") or "")
-            suggested = legacy_safe_text or original
-            violations = review.get("violations")
-            normalized.append(
-                normalize_review_item_contract(
-                    item_id=str(item.get("item_id") or ""),
-                    approved=bool(review.get("approved"))
-                    and (not legacy_safe_text or legacy_safe_text == original),
-                    suggested_safe_text=suggested,
-                    reasoning_summary=str(review.get("reasoning_summary") or ""),
-                    violations=list(violations) if isinstance(violations, list) else [],
-                    action_evidence=(
-                        dict(item.get("action_evidence") or {})
-                        if isinstance(item.get("action_evidence"), dict)
-                        else None
-                    ),
-                    follow_up_evidence=follow_up_evidence,
-                    seat_claim_evidence=item.get("seat_claim_evidence"),
-                )
-            )
-        return normalized
+    if not isinstance(raw_reviews, list) or not _covers_review_items(raw_reviews, review_items):
+        return []
 
-    by_item_id = {
-        str(item.get("item_id") or ""): item for item in raw_reviews if isinstance(item, dict)
-    }
-    # 本人私聊通常只有一条。重复评审不能覆盖另一条已识别的承诺。
-    unique_assessments = len(by_item_id) == len(raw_reviews) == len(review_items)
+    by_item_id = {item["item_id"]: item for item in raw_reviews}
     normalized = []
     for item in review_items:
-        item_id = str(item.get("item_id") or "")
-        raw = by_item_id.get(item_id, {})
-        suggested = str(
-            raw.get("suggested_safe_text")
-            or raw.get("safe_text")
-            or raw.get("final_text")
-            or item.get("text")
-            or ""
-        )
+        item_id = item["item_id"]
+        raw = by_item_id[item_id]
+        suggested = raw.get("suggested_safe_text")
+        if not isinstance(suggested, str):
+            return []
+        approved = raw.get("approved") is True
         violations = raw.get("violations")
+        violations = list(violations) if isinstance(violations, list) else []
+        quote = raw.get("opening_progress_quote")
+        missing_opening_progress = item.get("opening_clarification") and approved and not (
+            isinstance(quote, str) and quote.strip() and quote in (item.get("text") or "")
+        )
+        if missing_opening_progress:
+            violations.append("semantic_fact_loss")
         normalized_item = normalize_review_item_contract(
             item_id=item_id,
-            approved=bool(raw.get("approved")),
+            approved=approved and not missing_opening_progress,
             suggested_safe_text=suggested,
-            reasoning_summary=str(raw.get("reasoning_summary") or ""),
-            violations=list(violations) if isinstance(violations, list) else [],
+            reasoning_summary=("本轮要先确认可开场的钟点。原回复没有经复核的具体时间问题。"
+                               if missing_opening_progress else str(raw.get("reasoning_summary") or "")),
+            violations=violations,
             action_evidence=(
                 dict(item.get("action_evidence") or {})
                 if isinstance(item.get("action_evidence"), dict)
@@ -192,12 +197,15 @@ def normalize_item_reviews(
             recipient_id=str(item.get("recipient_id") or ""),
             attribution_context=attribution_context,
             follow_up_evidence=follow_up_evidence,
-            follow_up_commitments=raw.get("follow_up_commitments") if unique_assessments else None,
+            follow_up_commitments=raw.get("follow_up_commitments"),
             seat_claim_evidence=item.get("seat_claim_evidence"),
+            candidate_invitation=item.get("source") == "create_invite_drafts",
+            invite_agreed_duration_hours=item.get("invite_agreed_duration_hours"),
+            decline_without_seat_release=decline_without_seat_release,
         )
         # 只绑定原样放行的正文。讨论一桌与明确提议入席是不同证据，不能当成同一种报名提议。
         offer = item.get("game_offer_candidate")
-        if (unique_assessments and isinstance(offer, dict) and offer.get("game_id")
+        if (isinstance(offer, dict) and offer.get("game_id")
                 and normalized_item["approved"] and suggested == item.get("text")):
             offer_id = raw.get("reviewed_game_offer_id")
             reference_id = raw.get("reviewed_game_reference_id")
@@ -205,6 +213,13 @@ def normalize_item_reviews(
                 normalized_item["reviewed_game_offer_id"] = offer_id
             elif reference_id == offer["game_id"] and offer_id is None:
                 normalized_item["reviewed_game_reference_id"] = reference_id
+        # 成局任务只接受原样放行正文中的同桌明确结论。批准普通报名回执并不证明通知已覆盖。
+        full_table_quote = raw.get("full_table_notice_quote")
+        if (item.get("full_table_notice_game_id")
+                and normalized_item["approved"] and suggested == item.get("text")
+                and isinstance(full_table_quote, str) and full_table_quote.strip()
+                and full_table_quote in item["text"]):
+            normalized_item["full_table_notice_quote"] = full_table_quote
         normalized.append(normalized_item)
     return normalized
 
@@ -223,6 +238,9 @@ def normalize_review_item_contract(
     follow_up_evidence: list[dict[str, Any]] | None = None,
     follow_up_commitments: Any = None,
     seat_claim_evidence: list[dict[str, Any]] | None = None,
+    candidate_invitation: bool = False,
+    invite_agreed_duration_hours: float | None = None,
+    decline_without_seat_release: bool = False,
 ) -> dict[str, Any]:
     """规范化审查item结构化合同，消除等价输入之间的表示差异。
 
@@ -230,6 +248,12 @@ def normalize_review_item_contract(
 
     contract_violations = customer_visible_text_contract_violations(suggested_safe_text)
     contract_violations.extend(customer_visible_seat_claim_violations(suggested_safe_text, seat_claim_evidence or []))
+    if candidate_invitation:
+        contract_violations.extend(customer_visible_candidate_invite_violations(suggested_safe_text))
+        if not invite_includes_agreed_duration(suggested_safe_text, invite_agreed_duration_hours):
+            contract_violations.append(INVITE_AGREED_DURATION_REQUIRED)
+    if decline_without_seat_release and invite_decline_claims_seat_release(suggested_safe_text):
+        contract_violations.append(INVITE_DECLINE_NOT_WITHDRAWAL)
     attributed_spans, attribution_violations = verified_action_attribution_spans(
         suggested_safe_text, external_action_attributions, recipient_id=recipient_id,
         attribution_context=attribution_context,
@@ -256,9 +280,7 @@ def normalize_review_item_contract(
     normalized_violations.extend(follow_up_violations)
     return {
         "item_id": item_id,
-        "approved": bool(approved) and not (
-            contract_violations or action_claim_violations or attribution_violations or follow_up_violations
-        ),
+        "approved": bool(approved) and not normalized_violations,
         "suggested_safe_text": suggested_safe_text,
         "reasoning_summary": reasoning_summary,
         "violations": normalized_violations,
@@ -275,6 +297,9 @@ def item_reviews_approved(
 ) -> bool:
     """要求每个项目都有一对一、未更改、无违规的批准。"""
 
+    if not _covers_review_items(item_reviews, review_items):
+        return False
+
     original_by_id = {
         str(item.get("item_id") or ""): str(item.get("text") or "") for item in review_items
     }
@@ -289,17 +314,17 @@ def item_reviews_approved(
     recipients_by_id = {str(item.get("item_id") or ""): str(item.get("recipient_id") or "")
                         for item in review_items}
     seat_facts_by_id = {str(item.get("item_id") or ""): item.get("seat_claim_evidence") or [] for item in review_items}
-    if len(item_reviews) != len(review_items):
-        return False
+    invitation_ids = {str(item.get("item_id") or "") for item in review_items if item.get("source") == "create_invite_drafts"}
     for item in item_reviews:
         item_id = str(item.get("item_id") or "")
-        suggested = str(item.get("suggested_safe_text") or "")
-        if item_id not in original_by_id or not bool(item.get("approved")):
+        suggested = item.get("suggested_safe_text")
+        if item_id not in original_by_id or item.get("approved") is not True or item.get("violations"):
             return False
-        if suggested != original_by_id[item_id]:
+        if not isinstance(suggested, str) or suggested != original_by_id[item_id]:
             return False
         if (customer_visible_text_contract_violations(suggested)
-                or customer_visible_seat_claim_violations(suggested, seat_facts_by_id.get(item_id, []))):
+                or customer_visible_seat_claim_violations(suggested, seat_facts_by_id.get(item_id, []))
+                or item_id in invitation_ids and customer_visible_candidate_invite_violations(suggested)):
             return False
         attributed_spans, attribution_violations = verified_action_attribution_spans(
             suggested, item.get("external_action_attributions"),
@@ -355,18 +380,72 @@ def _current_follow_up_summaries(context_payload: dict[str, Any], message: UserM
     return summaries
 
 
-_FOLLOW_UP_KINDS = {"finite_recheck", "match_notification"}
+_FOLLOW_UP_KINDS = {"finite_recheck", "match_notification", "full_table_notice"}
 
 
 def _active_commitment_evidence(
     context_payload: dict[str, Any], message: UserMessage, follow_ups: list[dict[str, Any]],
+    turn_tool_evidence: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """只提供已落库且在本会话有效的安排，不从画像、模型计划或提议推断通知能力。"""
+    """投影本会话已有的持久责任和明确启用的成局触发，排队与送达仍独立核对。"""
     evidence = [{
         "ref": f"follow_up:{task['task_id']}", "kind": "finite_recheck",
         **{key: task[key] for key in ("due_at", "expires_at", "goal", "waiting_for") if key in task},
     } for task in follow_ups if _ordered_follow_up_window(task)]
+    # 本轮 create_game 落库了未到开招窗口的持久定时招募任务（scheduled_recruitment）时，
+    # 投影其权威定时证据供审查核对「到时帮你凑」类后续承接，避免把真实持久任务误拒为无依据承诺。
+    seen_scheduled_refs: set[str] = set()
+    for tool in turn_tool_evidence:
+        if (not isinstance(tool, dict) or tool.get("name") != "create_game" or tool.get("called") is not True
+                or tool.get("allowed") is not True or tool.get("error")):
+            continue
+        receipt = tool.get("result") or {}
+        game = receipt.get("game")
+        policy = receipt.get("recruitment_policy")
+        if (not isinstance(game, dict) or not isinstance(game.get("game_id"), str)
+                or not isinstance(policy, dict) or policy.get("status") != "scheduled"):
+            continue
+        scheduled_task = policy.get("scheduled_task")
+        due_at = (scheduled_task.get("due_at") if isinstance(scheduled_task, dict) else None) or policy.get("opens_at")
+        if (not isinstance(scheduled_task, dict) or scheduled_task.get("status") not in {"pending", "processing"}
+                or not isinstance(due_at, str) or not due_at):
+            continue
+        ref = f"game:{game['game_id']}:scheduled_recruitment"
+        if ref in seen_scheduled_refs:
+            continue
+        seen_scheduled_refs.add(ref)
+        evidence.append({
+            "ref": ref,
+            "kind": "finite_recheck",
+            "game_id": game["game_id"],
+            "due_at": due_at,
+            "goal": "本桌已登记且持久安排了定时开招任务，届时系统会按原委托继续凑人（不可对客泄露内部具体提前开招时刻）。",
+        })
     stamp = now()
+    if ordinary_private_message(message):
+        # 建局回执和发送前按同一私聊复核的原桌都能证明条件路径，均不代表已发或已排队。
+        notices = {}
+        for tool in turn_tool_evidence:
+            if (not isinstance(tool, dict) or tool.get("name") != "create_game" or tool.get("called") is not True
+                    or tool.get("allowed") is not True or tool.get("error")):
+                continue
+            receipt = tool.get("result") or {}
+            notice, game = receipt.get("full_table_notice"), receipt.get("game")
+            if isinstance(game, dict) and isinstance(game.get("game_id"), str):
+                notices[game["game_id"]] = notice
+        live = context_payload.get("existing_own_full_table_notice")
+        if isinstance(live, dict) and isinstance(live.get("game_id"), str):
+            notices[live["game_id"]] = live
+        for game_id, notice in notices.items():
+            if (not isinstance(notice, dict) or notice.get("status") != "not_triggered"
+                    or notice.get("same_conversation_private_route_verified") is not True):
+                continue
+            evidence.append({
+                "ref": f"full_table_notice:{game_id}", "kind": "full_table_notice",
+                "game_id": game_id, "status": "awaiting_full_table",
+                "condition": "当前登记的这一桌满员，且满员时仍满足对本人的私聊权限和有效期",
+                "goal": "仅供核对店家正文声称的成局提醒是否有渠道路径。顾客是否请求通知须由他的实际来话证明。",
+            })
     for request in context_payload.get("current_late_arrival_requests") or []:
         if request.get("status") not in {"queued", "pending"}:
             continue
@@ -374,6 +453,34 @@ def _active_commitment_evidence(
             "ref": f"late_arrival:{request['game_id']}", "kind": "finite_recheck", "expires_at": request["arrival_at"],
             "planned_start_at": request["planned_start_at"], "goal": "在到店时间前收到这桌明确决定后回告本人",
         })
+    for request in context_payload.get("current_table_condition_requests") or []:
+        if (isinstance(request, dict) and request.get("status") == "pending"
+                and isinstance(request.get("proposal_id"), str) and isinstance(request.get("game_id"), str)
+                and _ordered_follow_up_window(request) and datetime.fromisoformat(request["expires_at"]) > stamp):
+            evidence.append({
+                "ref": request["proposal_id"], "kind": "finite_recheck", "game_id": request["game_id"],
+                "due_at": request["due_at"], "expires_at": request["expires_at"],
+                "goal": "只向本会话申请人回告原桌对当前这一版条件的协商结论",
+            })
+    for reminder in context_payload.get("current_table_eta_reminders") or []:
+        if (not isinstance(reminder, dict) or reminder.get("status") not in {"pending", "processing"}
+                or not isinstance(reminder.get("game_id"), str) or not _ordered_follow_up_window(reminder)
+                or datetime.fromisoformat(reminder["expires_at"]) <= stamp
+                or reminder.get("condition") not in {"not_ready", "no_seat", "not_ready_or_no_seat"}):
+            continue
+        evidence.append({
+            "ref": f"table_eta_reminder:{reminder['game_id']}", "kind": "finite_recheck",
+            "due_at": reminder["due_at"], "expires_at": reminder["expires_at"],
+            "condition": reminder["condition"], "goal": "到店时刻复查原桌，只在登记的异常条件命中时通知本人",
+        })
+    for inquiry in context_payload.get("current_table_smoke_inquiries") or []:
+        if (isinstance(inquiry, dict) and isinstance(inquiry.get("game_id"), str)
+                and _ordered_follow_up_window(inquiry) and datetime.fromisoformat(inquiry["expires_at"]) > stamp):
+            evidence.append({
+                "ref": f"table_smoke_inquiry:{inquiry['game_id']}", "kind": "finite_recheck",
+                "due_at": inquiry["due_at"], "expires_at": inquiry["expires_at"],
+                "goal": "核实原桌烟况，有明确答复或到期后如实回告本人",
+            })
     for record in context_payload.get("active_waiting_demands") or []:
         if (not isinstance(record, dict) or record.get("sender_id") != message.sender_id
                 or record.get("conversation_id") != message.conversation_id or record.get("status") != "active"
@@ -391,7 +498,7 @@ def _active_commitment_evidence(
             "ref": f"waiting:{record['demand_id']}", "kind": "match_notification", "expires_at": expires.isoformat(),
             "terms": {key: terms[key] for key in (
                 "game_type", "game_variant", "stake", "stake_range", "cap_score", "smoke_preference",
-                "time_preference", "match_remaining_seats",
+                "time_preference", "start_time_range", "match_remaining_seats",
             ) if terms.get(key) is not None},
         })
     return evidence
@@ -540,11 +647,15 @@ def _current_participation_deadline_summaries(context_payload: dict[str, Any], m
 
 
 def _tool_evidence_without_response_audit(raw: Any) -> Any:
-    """为可见文本审查复制业务事实，剔除主规划纠错的身份、事实来源与技术诊断。
+    """为独立审查复制业务事实，剔除旧文案评审和主规划纠错的技术诊断。
 
-    只处理工具结果的确定结构，不递归改写业务值或客户原话；原 trace 和主模型
-    回灌证据保持不变，审查仍能看到成功、拒绝、业务结果和修复要求。
+    上次审查及润色只涉及当时文案，不能成为当前原稿的事实或判决。实际业务工具的
+    成功与拒绝仍可供审核。主模型回灌和原 trace 保留完整记录。
     """
+    if isinstance(raw, dict) and raw.get("name") in (
+        CUSTOMER_VISIBLE_CONTENT_REVIEW_TOOL_NAME, "customer_visible_text_generation",
+    ):
+        return None
     projected = deepcopy(raw)
     if not isinstance(projected, dict):
         return projected
@@ -559,6 +670,11 @@ def _tool_evidence_without_response_audit(raw: Any) -> Any:
     return projected
 
 
+def _review_business_results(rows: list[Any]) -> list[Any]:
+    """换稿复审时保留实际业务结果，省掉之前的草稿与文案判决。"""
+    return [result for row in rows if (result := _tool_evidence_without_response_audit(row)) is not None]
+
+
 def _review_conversation_without_response_audit(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """工具历史可能是 JSON 字符串，须按结构投影；用户原文不做关键词替换。"""
     projected = []
@@ -566,23 +682,19 @@ def _review_conversation_without_response_audit(turns: list[dict[str, Any]]) -> 
         item = deepcopy(turn)
         if isinstance(item, dict) and item.get("role") == "tool":
             content = item.get("content")
-            if isinstance(content, str):
+            serialized = isinstance(content, str)
+            if serialized:
                 try:
-                    evidence = json.loads(content)
+                    content = json.loads(content)
                 except json.JSONDecodeError:
                     # 无法验证的工具原文不应成为审查的事实源或内部诊断旁路。
-                    item["content"] = "[]"
-                else:
-                    if isinstance(evidence, list):
-                        item["content"] = json.dumps(
-                            [_tool_evidence_without_response_audit(raw) for raw in evidence], ensure_ascii=False,
-                        )
-                    elif isinstance(evidence, dict):
-                        item["content"] = json.dumps(_tool_evidence_without_response_audit(evidence), ensure_ascii=False)
-            elif isinstance(content, list):
-                item["content"] = [_tool_evidence_without_response_audit(raw) for raw in content]
-            elif isinstance(content, dict):
-                item["content"] = _tool_evidence_without_response_audit(content)
+                    content = []
+            if isinstance(content, (dict, list)):
+                result = (_tool_evidence_without_response_audit(content) if isinstance(content, dict)
+                          else _review_business_results(content))
+                if content and not result:
+                    continue
+                item["content"] = json.dumps(result, ensure_ascii=False) if serialized else result
         projected.append(item)
     return projected
 
@@ -598,12 +710,13 @@ def _reply_turn_state_semantics(status: str) -> dict[str, Any] | None:
 
 def _review_seat_count_evidence(
     visible_games: list[dict[str, Any]], turn_tool_evidence: list[dict[str, Any]],
+    current_seat_items: list[dict[str, Any]], *, require_public_reference: bool,
 ) -> list[dict[str, Any]]:
-    """按实际局 ID 收集最近的结构化席位，查询条件和自由文本均不作为人数来源。"""
+    """按局收集结构化席位，发前对同一桌的实时复查优先于历史工具结果。"""
 
     facts_by_game: dict[str, dict[str, Any]] = {}
 
-    def record(snapshot: Any) -> None:
+    def record(snapshot: Any, join: Any = None) -> None:
         """仅接受席位数加总有效的局快照，同一时刻的不同局仍各自保留。"""
         if not isinstance(snapshot, dict):
             return
@@ -629,6 +742,16 @@ def _review_seat_count_evidence(
             "seats_total": total,
             "remaining_seats_display": f"还缺{remaining}人" if remaining else "满座",
         }
+        requirement = snapshot.get("requirement")
+        if isinstance(requirement, dict) and has_agreed_game_duration(requirement):
+            fact["agreed_duration_hours"] = parse_number(first_present_value(requirement, "duration_hours", "duration"))
+        if (isinstance(join, dict) and join.get("sender_already_joined") is False
+                and join.get("would_overfill_game") is False and join.get("remaining_seats_before_join") == remaining
+                and type(join.get("requested_seats")) is int and 0 < join["requested_seats"] <= remaining
+                and type(join.get("remaining_seats_after_join")) is int
+                and join["remaining_seats_after_join"] == remaining - join["requested_seats"]):
+            fact["requested_seats"] = join["requested_seats"]
+            fact["remaining_seats_after_join"] = join["remaining_seats_after_join"]
         if total == 4 and 1 <= remaining <= 3:
             fact["four_seat_shorthand"] = ("371 / 三缺一", "272 / 二缺二", "173 / 一缺三")[remaining - 1]
         facts_by_game[game_id] = fact
@@ -649,26 +772,68 @@ def _review_seat_count_evidence(
             for key in ("matches", "alternatives", "nearby_options"):
                 for option in result.get(key) or []:
                     if isinstance(option, dict):
-                        record(option.get("game"))
+                        record(option.get("game"), option.get("join_projection"))
+    for item in current_seat_items:
+        for fact in item.get("seat_claim_evidence") or []:
+            if not isinstance(fact, dict) or (
+                require_public_reference and fact.get("reply_table_reference_verified") is not True
+            ):
+                continue
+            total, remaining = fact.get("seats_total"), fact.get("remaining_seats")
+            if type(total) is not int or type(remaining) is not int or not 0 <= remaining <= total:
+                continue
+            duration = item.get("table_duration_fit_evidence")
+            agreed_hours = duration.get("agreed_duration_hours") if (
+                isinstance(duration, dict) and duration.get("game_id") == fact.get("game_id")
+            ) else None
+            after_join = fact.get("remaining_seats_after_join")
+            record({
+                "game_id": fact.get("game_id"), "planned_start_at": fact.get("planned_start_at"),
+                "status": fact.get("status"),
+                "seat_summary": {"claimed_seats": total - remaining, "remaining_seats": remaining, "seats_total": total},
+                "requirement": {"duration_hours": agreed_hours},
+            }, {"sender_already_joined": False, "would_overfill_game": False,
+                "remaining_seats_before_join": remaining, "remaining_seats_after_join": after_join,
+                "requested_seats": remaining - after_join} if type(after_join) is int else None)
     return list(facts_by_game.values())
 
 
 def _review_game_availability_evidence(
     turn_tool_evidence: list[dict[str, Any]], seat_count_evidence: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """分开投影检索有没有返回选项，以及哪张具体桌的有效局况确实为零席。"""
+    """用建局写入回执标明新桌来源，查局结果和具体桌余位各保留自己的事实范围。"""
 
-    queries = [tool for tool in turn_tool_evidence
-               if isinstance(tool, dict) and tool.get("name") == "search_current_games"]
-    if not queries and not seat_count_evidence:
+    queries, new_registrations = [], {}
+    for tool in turn_tool_evidence:
+        if not isinstance(tool, dict):
+            continue
+        name = tool.get("name")
+        if name == "search_current_games":
+            queries.append(tool)
+        if (name != "create_game" or tool.get("called") is not True or tool.get("allowed") is not True
+                or tool.get("error") or tool.get("deduplicated")):
+            continue
+        result = tool.get("result")
+        game = result.get("game") if isinstance(result, dict) else None
+        game_id = game.get("game_id") if isinstance(game, dict) else None
+        if not isinstance(game_id, str) or not game_id:
+            continue
+        if any(isinstance(transition, dict) and transition.get("entity_type") == "game"
+               and transition.get("entity_id") == game_id and transition.get("reason") == "create_game"
+               and "from_status" in transition and transition["from_status"] is None
+               for transition in tool.get("state_transitions") or ()):
+            new_registrations[game_id] = {"game_id": game_id, "call_id": tool.get("call_id")}
+    if not queries and not seat_count_evidence and not new_registrations:
         return {}
     evidence: dict[str, Any] = {
         "zero_seat_game_ids": [game["game_id"] for game in seat_count_evidence if game["remaining_seats"] == 0],
     }
+    if new_registrations:
+        evidence["new_registrations"] = list(new_registrations.values())
     searches_by_scope = {}
     for query in queries:
         result = query.get("result")
-        outcome = _review_search_outcome(query)
+        outcome = _review_search_outcome(query, new_registrations.keys())
         evidence["latest_search"] = outcome
         scope = result.get("lookup_scope") if isinstance(result, dict) else None
         if scope in ("specific_table", "personal"):
@@ -678,8 +843,8 @@ def _review_game_availability_evidence(
     return evidence
 
 
-def _review_search_outcome(query: dict[str, Any]) -> dict[str, Any]:
-    """只从本次实际查局提取命中数和临近选项，失败或未执行的调用保留为未知。"""
+def _review_search_outcome(query: dict[str, Any], new_game_ids: Collection[str]) -> dict[str, Any]:
+    """从实查回执提取命中与临近选项，标明命中是否其实是本轮代客新登记的桌。"""
     result = query.get("result")
     matches = result.get("matches") if isinstance(result, dict) else None
     if not (query.get("called") and query.get("allowed") and not query.get("error") and isinstance(matches, list)):
@@ -692,9 +857,18 @@ def _review_search_outcome(query: dict[str, Any]) -> dict[str, Any]:
         and isinstance(option.get("game"), dict)
     ]
     empty_search_evidence = _review_empty_personal_search_evidence(result) if not matches else {}
+    match_sources = {}
+    if new_game_ids:
+        # 备选或临近局并不证明有合适的现成桌；这里仅标注实际查询的正选。
+        for option in matches:
+            game = option.get("game") if isinstance(option, dict) else None
+            game_id = game.get("game_id") if isinstance(game, dict) else None
+            if isinstance(game_id, str) and game_id:
+                match_sources[game_id] = "new_registration" if game_id in new_game_ids else "independent_inventory"
     explored = result.get("exploratory_game_type")
     return {"status": "completed", "matched_count": len(matches),
             **empty_search_evidence,
+            **({"matched_game_sources": match_sources} if new_game_ids else {}),
             **({"exploratory_game_type": explored} if isinstance(explored, str) and explored else {}),
             **({"table_reference_evidence": result["table_reference_evidence"]}
                if result.get("lookup_scope") == "specific_table" and result.get("table_reference_evidence") else {}),
@@ -756,7 +930,10 @@ def _blocked_seat_registration(
         result = row.get("result")
         validation = result.get("validation_error") if isinstance(result, dict) else None
         if (row.get("called") is False and row.get("allowed") is False and row.get("error")
-                and isinstance(validation, dict) and validation.get("code") == "venue_write_not_authorized"
+                and isinstance(validation, dict)
+                and validation.get("code") in {
+                    "venue_write_not_authorized", "participation_terms_changed", "participation_stake_mismatch",
+                }
                 and validation.get("scope") == "participate" and isinstance(game_id := validation.get("game_id"), str)
                 and game_id):
             denied_tables.add(game_id)
@@ -767,6 +944,54 @@ def _blocked_seat_registration(
            for row in memberships):
         return None
     return {"game_id": game_id, "write_status": "not_executed", "authorization_status": "not_verified"}
+
+
+def _review_action_execution_evidence(context_payload: dict[str, Any]) -> dict[str, Any]:
+    """给本轮回复审查投影工具目录与已证实的执行前拦截，不携带参数或诊断。"""
+    evidence: dict[str, Any] = {}
+    catalog = context_payload.get("available_tools")
+    write_modes = ("state_write", "draft_write")
+    if isinstance(catalog, list) and all(
+        isinstance(spec, dict) and isinstance(spec.get("name"), str) and bool(spec["name"])
+        and spec.get("execution_mode") in (*write_modes, "read_only", "audit_write")
+        for spec in catalog
+    ):
+        evidence["offered_write_tools"] = sorted({
+            spec["name"] for spec in catalog if spec["execution_mode"] in write_modes
+        })
+
+    # 仅保留已知业务前置条件。错误参数、模型失败和历史拒绝不能证明当前写入不可做。
+    rejection_reasons = {
+        ("create_game", "create_game_authorization_required"): "本次建局授权未核验",
+        ("create_game", "create_game_party_seats_unconfirmed"): "本次拟登记的人数未核验",
+        ("create_game", "create_game_gameplay_required"): "本次拟定玩法缺依据",
+        ("create_game", "create_game_planned_start_passed"): "本次拟定开场已过",
+        ("create_game", "create_game_half_day_time_conflict"): "本次拟定开场不在已核实的时段",
+        ("create_game", "verified_table_availability_conflict"): "本次拟建局条件与已核实的安排冲突",
+        ("join_game", "participation_terms_changed"): "本次拟入席的桌况已变",
+        ("record_candidate_reply", "participation_terms_changed"): "本次拟入席的桌况已变",
+        ("join_game", "participation_stake_mismatch"): "本次拟入席的档位未获本人确认",
+        ("record_candidate_reply", "participation_stake_mismatch"): "本次拟入席的档位未获本人确认",
+    }
+    blocked = []
+    for row in context_payload.get("turn_tool_evidence") or []:
+        if (not isinstance(row, dict) or row.get("called") is not False or row.get("allowed") is not False
+                or not row.get("error") or row.get("deduplicated") or row.get("state_transitions")):
+            continue
+        result = row.get("result")
+        validation = result.get("validation_error") if isinstance(result, dict) else None
+        code = validation.get("code") if isinstance(validation, dict) else None
+        tool = row.get("name")
+        if not isinstance(code, str) or not isinstance(tool, str):
+            continue
+        reason = rejection_reasons.get((tool, code))
+        if code == "venue_write_not_authorized":
+            reason = "本次操作的授权范围未核验"
+        if reason is not None:
+            blocked.append({"tool": tool, "reason": reason})
+    if blocked:
+        evidence["blocked_before_execution"] = blocked
+    return evidence
 
 
 def build_reply_self_review_payload(
@@ -789,11 +1014,29 @@ def build_reply_self_review_payload(
         or []
     )
     visible_games = context_payload.get("active_game_visible_summaries") or []
-    seat_count_evidence = _review_seat_count_evidence(visible_games, turn_tool_evidence)
     current_customer_reply = review_scope == "reply_to_user" and all(
         item.get("recipient_id") == message.sender_id for item in review_items
     )
     metadata = message.metadata if isinstance(message.metadata, dict) else {}
+    group_reply_items = review_items if current_customer_reply and metadata.get("source") == "group" else []
+    if match_game := waiting_match_notice_game(message):
+        visible_games = [*visible_games, match_game]
+    private_customer_reply = (
+        current_customer_reply and bool(review_items) and not any(item.get("channel") == "group" for item in review_items)
+        and metadata.get("source") != "group" and metadata.get("is_room") is not True and not metadata.get("room_id")
+        and "reply_constraints" not in metadata
+    )
+    # 只有该私聊中实际送达的退群关心才为审查提供沟通背景。仍由独立模型判断顾客是否在接这件事。
+    recent_turns = list(context_payload.get("recent_conversation") or [])[-8:]
+    has_delivered_departure_follow_up = private_customer_reply and any(
+        isinstance(row, dict) and row.get("role") == "assistant" and isinstance(row.get("metadata"), dict)
+        and row["metadata"].get("message_type") == "table_departure_follow_up"
+        and row["metadata"].get("delivery_status") == "delivered" for row in recent_turns
+    )
+    seat_count_evidence = _review_seat_count_evidence(
+        visible_games, turn_tool_evidence, review_items if private_customer_reply else group_reply_items,
+        require_public_reference=bool(group_reply_items),
+    )
     game_availability_evidence = (
         _review_game_availability_evidence(turn_tool_evidence, seat_count_evidence) if current_customer_reply else {}
     )
@@ -802,15 +1045,45 @@ def build_reply_self_review_payload(
     has_submitted_empty_search = any(search.get("submitted_filters_without_results") for search in reviewed_searches)
     has_certified_empty_pool = any(search.get("certified_empty_pool") for search in reviewed_searches)
     has_exploratory_gameplay = any(search.get("exploratory_game_type") for search in reviewed_searches)
-    private_customer_reply = (
-        current_customer_reply and bool(review_items) and not any(item.get("channel") == "group" for item in review_items)
-        and metadata.get("source") != "group" and metadata.get("is_room") is not True and not metadata.get("room_id")
-        and "reply_constraints" not in metadata
+    full_table_notice = private_customer_reply and is_full_table_notice_trigger(message)
+    can_merge_full_table_notice = private_customer_reply and any(item.get("full_table_notice_game_id") for item in review_items)
+    private_creation_receipts = [
+        tool.get("result") or {} for tool in turn_tool_evidence
+        if private_customer_reply and isinstance(tool, dict) and tool.get("name") == "create_game"
+        and tool.get("called") is True and tool.get("allowed") is True and not tool.get("error")
+    ]
+    unagreed_requested_duration = any(
+        (receipt.get("table_availability_evidence") or {}).get(field) is True
+        for receipt in private_creation_receipts
+        for field in ("approximate_play_duration_only", "personal_play_duration_only")
+    )
+    # 柔性离店来自本人来话；只有同一桌的库内约定能支持对全桌宣布结束时间。
+    unagreed_requested_end = any(
+        (receipt.get("table_availability_evidence") or {}).get("play_until_at")
+        and any(
+            isinstance(facts := item.get("table_duration_fit_evidence"), dict)
+            and facts.get("game_id")
+            and facts["game_id"] == (receipt.get("game") or {}).get("game_id")
+            and "agreed_end_at" in facts and facts["agreed_end_at"] is None
+            for item in review_items
+        )
+        for receipt in private_creation_receipts
+    )
+    # 招募工具可结束不代表接待结束。对本轮确实建成且仍未填烟况的桌，单独核对顾客待答项。
+    newly_created_unknown_smoke = private_customer_reply and any(
+        isinstance(tool, dict) and tool.get("name") == "create_game" and tool.get("called") is True
+        and tool.get("allowed") is True and not tool.get("error")
+        and isinstance(game := (tool.get("result") or {}).get("game"), dict) and game.get("game_id")
+        and not (game.get("requirement") or {}).get("smoke_preference")
+        and not any(isinstance(active, dict) and active.get("game_id") == game["game_id"]
+                    and (active.get("public_requirement") or {}).get("smoke_preference") for active in visible_games)
+        for tool in turn_tool_evidence
     )
     has_game_offer_candidate = private_customer_reply and any(item.get("game_offer_candidate") for item in review_items)
     blocked_registration = (_blocked_seat_registration(
         context_payload.get("turn_tool_evidence") or [], context_payload.get("sender_active_game_memberships") or [],
     ) if private_customer_reply else None)
+    decline_without_seat_release = private_customer_reply and invite_decline_without_seat_release(turn_tool_evidence)
     follow_ups = _current_follow_up_summaries(context_payload, message) if current_customer_reply else []
     # 私聊历史只参加给本人的私聊审查，工具文字和群回复可能面向其他人。
     owner_conversation_context = (
@@ -819,9 +1092,24 @@ def build_reply_self_review_payload(
         else None
     )
     allow_known_echo_omission = current_customer_reply
+    execution_evidence = (_review_action_execution_evidence(context_payload)
+                          if current_customer_reply and review_items else {})
+    attribution_context = build_action_attribution_context(
+        message, context_payload,
+        enabled=current_customer_reply and not any(
+            item.get("channel") == "group" for item in review_items
+        ),
+    )
+    # 动作主体引用协议仅在本人私聊且原话池存在第一人称“我”时才可能生效；
+    # 群聊、工具草稿与无第一人称原话场景省略重型 schema 与示例，后端仍确定性拦截伪造归属。
+    has_attribution_contract = bool(
+        attribution_context.get("sources")
+        and any("我" in str(src.get("text") or "") for src in attribution_context["sources"])
+    )
     objective_state = action.objective_state
     payload = {
         "current_message": message.to_dict(),
+        **({"current_invite_decline_without_seat_release": True} if decline_without_seat_release else {}),
         **({DELIVERED_GAME_OFFER: context_payload[DELIVERED_GAME_OFFER]}
            if private_customer_reply and context_payload.get(DELIVERED_GAME_OFFER) else {}),
         **({"current_late_arrival_requests": context_payload["current_late_arrival_requests"]}
@@ -842,22 +1130,22 @@ def build_reply_self_review_payload(
         "sender_relationships": context_payload.get("sender_relationships") or [],
         "active_games": context_payload.get("active_games") or [],
         "active_follow_up_summaries": follow_ups,
-        **({"follow_up_commitment_evidence": _active_commitment_evidence(context_payload, message, follow_ups)}
+        **({"follow_up_commitment_evidence": _active_commitment_evidence(context_payload, message, follow_ups, turn_tool_evidence)}
            if private_customer_reply else {}),
         "group_topic_context": _current_topic_summary(context_payload) if current_customer_reply else None,
         "active_participation_deadline_summaries": (
             _current_participation_deadline_summaries(context_payload, message) if current_customer_reply else []
         ),
         "active_game_visible_summaries": visible_games,
-        "previous_tool_results": [
-            _tool_evidence_without_response_audit(raw) for raw in context_payload.get("previous_tool_results") or []
-        ],
-        "turn_tool_evidence": [_tool_evidence_without_response_audit(raw) for raw in turn_tool_evidence],
-        "recent_conversation_tail": _review_conversation_without_response_audit(
-            list(context_payload.get("recent_conversation") or [])[-8:]
-        ),
+        **({"recent_own_closed_games": context_payload["recent_own_closed_games"],
+            "historical_game_status_contract": context_payload.get("historical_game_status_contract")}
+           if private_customer_reply and context_payload.get("recent_own_closed_games") else {}),
+        "previous_tool_results": _review_business_results(context_payload.get("previous_tool_results") or []),
+        "turn_tool_evidence": _review_business_results(turn_tool_evidence),
+        "recent_conversation_tail": _review_conversation_without_response_audit(recent_turns),
         **({"owner_conversation_context": owner_conversation_context} if owner_conversation_context else {}),
         "action_boundary": {
+            **({"action_execution_evidence": execution_evidence} if execution_evidence else {}),
             "objective_status": action.objective_status,
             "turn_state_semantics": _reply_turn_state_semantics(action.objective_status) if current_customer_reply else None,
             "needs_human": action.needs_human,
@@ -905,20 +1193,17 @@ def build_reply_self_review_payload(
         },
         "review_scope": review_scope,
         "review_items": review_items,
-        "external_action_attribution_context": build_action_attribution_context(
-            message, context_payload,
-            enabled=current_customer_reply and not any(
-                item.get("channel") == "group" for item in review_items
-            ),
-        ),
-        "external_action_attribution_contract": action_attribution_contract(),
+        "external_action_attribution_context": attribution_context,
+        **({"external_action_attribution_contract": action_attribution_contract()}
+           if has_attribution_contract else {}),
         "review_goal": (
             "一次性审查 review_items 中的客户可见文本是否泄露系统信息、后台流程、其他用户信息、"
             "未发生动作、结论超出证据范围，或与权威工具结果/客户可见局摘要、当前沟通意图及状态发生矛盾；"
             "主 Agent 已直接生成最终回复，不做业务规划，不决定工具调用，不另作话术润色。"
         ),
         "semantic_fidelity_contract": {
-            **({"seat_count_evidence": seat_count_evidence} if seat_count_evidence else {}),
+            # 私聊保留空投影，明确这次没有可用的结构化席位依据，不能据此推断全店局况。
+            **({"seat_count_evidence": seat_count_evidence} if private_customer_reply or seat_count_evidence else {}),
             **({"seat_registration_evidence": blocked_registration} if blocked_registration else {}),
             **({
                 "game_availability_evidence": game_availability_evidence,
@@ -943,21 +1228,53 @@ def build_reply_self_review_payload(
                 "action_boundary.goal/reply_scope、source_text 和审查建议本身不能扩大用户请求。"
             ),
             "source_order": [
-                "成功的 turn_tool_evidence 是本轮完整工具事实的最高优先级来源",
+                *(("当前可信满桌通知的 game 是本次通知唯一的局况基准；此前尚未触发的建局回执只说明历史。",)
+                  if full_table_notice else ()),
+                "成功的 turn_tool_evidence 证明本轮实际做过的对应动作及当时查到的事实；当前桌况应使用同一桌发前核实的最新投影",
                 "previous_tool_results 只表示最近一步反馈，用于定位最新错误或续办要求",
                 "active_game_visible_summaries 是可对当前客户披露的局况事实来源",
+                *(("recent_own_closed_games 只能佐证本人现在仍追问的旧桌。"
+                   "若用户已转到新目标，只把旧桌当背景，核对答复有没有加说旧局结果；真实但不在请求范围也要删。",)
+                  if private_customer_reply and context_payload.get("recent_own_closed_games") else ()),
                 "该局的 seat_summary.claimed_seats 和 remaining_seats 优先于旧公开摘要中的人数、缺口和短码。与实时座位一致的回复不能因旧摘要不同而被拒绝",
                 "review_items[].source_text 是话术改写前的语义基线",
                 "review_items[].text 是待发送文本，不得反向覆盖上述事实",
                 "当前需求以用户最新有效表达及同一任务上下文为准；工具参数只证明当时查了什么，不冻结客户后续放宽的条件；action_boundary 的模型解释须与原话核对",
             ],
             "rules": [
+                *(("用 game_availability_evidence 分开核对有没有合适的现成桌，以及本轮是否受托新登记了待组桌。"
+                   "new_registrations 是已经登记的新桌，只支持如实说新组、已记下或在按真实进度找人。"
+                   "即使后续查局命中这张新桌，也不能拿它回答先前有没有现成桌。matched_game_sources 中的 independent_inventory 是与本轮新建无关的独立命中。"
+                   "有无询问后的肯定答复若让人理解为已有合适的现成桌，须有独立的同范围证据；只查空后为本人新建时，"
+                   "这类肯定答复以 unsupported_conclusion 拒绝，改为简短交代没查到现成桌和实际招募进度。"
+                   "明确表示可以另组或已经替本人另登记，且没有暗示原先有现成桌时，可按实际进展通过。",)
+                  if game_availability_evidence.get("new_registrations") else ()),
+                *(("本轮本人委托的桌已经登记，但他表达的可打时长仍是个人意向。正文简单说清这桌打多久还没约定。"
+                   "漏掉时用 semantic_fact_loss，改写须补上。",)
+                  if unagreed_requested_duration else ()),
+                *(("本轮登记的同一桌没有约定几点散。play_until_at 是这个客人说的可打时间。"
+                   "把这个钟点说成全桌安排属于 unsupported_conclusion。"
+                   "可以简短接住他能打到几点，同时说明这桌散场还没定。",)
+                  if unagreed_requested_end else ()),
+                *(("这是正在发的成局回告。告诉顾客本桌已经人齐，就回应了此前的人齐后通知请求。"
+                   "原稿和安全改写都应按当前事件核对，不要求另交代未来通知状态。"
+                   "若计划钟点为空但 game.public_requirement.start_time_kind 表明人齐开，属于已有开场方式；"
+                   "可转告原来约定的人齐开，不能改成尚待协商的开场方式或声称实际已经开场。"
+                   "开场时间定下、开打或其他后续事件发生后再通知，是独立的未来责任。"
+                   "当前满桌触发不属于它的支持安排；先前请叫一声也只表示顾客的请求。"
+                   "将这种未来责任的连续原文填入 follow_up_commitments 的 quote，并核对是否有独立覆盖它的"
+                   " follow_up_commitment_evidence。无覆盖证据时 arrangement_ref 填 null，"
+                   "以 unsupported_follow_up_commitment 拒绝原稿，给的安全改写也只保留真实局况；"
+                   "修其他问题时也不要新增这种承诺。",)
+                  if full_table_notice else ()),
                 "待审文本不得反转存在/不存在、成功/失败、已确认/未确认、已发送/未发送等事实极性",
                 *(("seat_registration_evidence 记载本轮对这桌占席的实际拒绝，仅说明这次没有登记，"
                    "不证明顾客未提出请求，也不判定『先记上』与旁边的等候条件是否独立。"
                    "顾客意愿及能否等仍按完整原话核对。明确说明这次未确认席位已经回应占席请求，"
                    "可补充真实局况或只澄清是否即使无法等也要报名，不因未完成该受阻写入判 semantic_fact_loss 或 delegation_not_advanced。"
-                   "若原话已明确分别提出报名和等待，不重问已清楚的报名。不得让任何改写说已记上、已留位或已答应等待。",)
+                "若原话已明确分别提出报名和等待，不重问已清楚的报名。不得让任何改写说已记上、已留位或已答应等待。"
+                "如果顾客把入局与到店、离店或时长条件绑定，桌况仍未知，正文应明确条件待定、还未留位。"
+                "含糊地表示已经替本人照应或兜着也可能传达已接手的席位或跟进责任，需要核对实际凭据。",)
                   if blocked_registration else ()),
                 *(("game_availability_evidence.searches_by_scope.specific_table.table_reference_evidence 显示查桌用的缺位线索与候选余位冲突。"
                    "没有已核实的同桌引用或其他充分线索时，当前回信不能直接把冲突候选认成顾客所指。"
@@ -971,10 +1288,43 @@ def build_reply_self_review_payload(
                   if has_exploratory_gameplay else ()),
                 "找局策略遵守 game_query_strategy_contract，结合原话、上下文和真实工具证据判断是否合理，不以固定追问或唯一语义路径拒绝；未知个人适配仍不得伪造。越过证据范围使用 unsupported_conclusion，approved=false，并提供不新增事实的安全文本",
                 "empty_personal_matching_default 是主 Agent 的服务规划策略。审查空结果正文时核对真实查询范围和事实。仅未附加服务提议不构成 semantic_fact_loss。用户明确要求的答复、待决事项或实际已获委托仍按各自证据和完成要求审查。",
-                "先按 request_scope_contract 核对本人原话、限制及同目标委托，再按 delegation_acceptance.progress_review 核验实际执行阶段，最后判断剩余提议或承诺。action_boundary.request_scope仅是有来源的模型解释，新goal、reply_scope或空查询不能撤销既有委托。有效完整委托且事实足够，但尚无相应持久承接及实际推进，却停在重新询问是否开始同一服务，以 delegation_not_advanced 拒绝并要求重新规划；短确认也不能掩盖缺执行。已建立同目标待组局并完成当前可执行找人步骤是真实进展，候选为空不撤销执行；工具允许本轮结束时，另征询持续复查或个人通知且整句仍待客户接受，不是重置原委托，不要求预先调度。实际承担未来责任仍须有效对应机制，不得借提议放过无条件通知、独立已发送声明、未完成的明确要求或工具续办义务。真正缺项、具体局参加确认、只找现成或明确撤销仍保留；看板未配置不能谎称已安排发布。",
+                *(("用 action_boundary.action_execution_evidence 核对本轮执行能力。offered_write_tools 是后端给规划的写工具目录，"
+                   "收录仅表示可提案，缺席表示本轮未提供该入口，不能推断客户没授权或永远办不了。目录缺失时保留未知。"
+                   "blocked_before_execution 只证明对应尝试没有执行，重新核实后仍能办理或已有成功回执时按最新事实判断。"
+                   "当前确无可执行的同目标路径时，允许据实说明未办理并回答其他可核实事项，必要时只问真实缺项。"
+                   "不得仅因受阻写入未完成要求继续执行或撤销原委托，也不得用未执行证据支撑承诺或已办声明。",)
+                  if execution_evidence else ()),
+                "先按 request_scope_contract 核对本人原话、限制及同目标委托，再按 delegation_acceptance.progress_review 核验实际执行阶段，最后判断剩余提议或承诺。action_boundary.request_scope仅是有来源的模型解释，新goal、reply_scope或空查询不能撤销既有委托。有效完整委托且事实足够、本轮有可执行路径，但尚无相应持久承接及实际推进，却停在重新询问是否开始同一服务，以 delegation_not_advanced 拒绝并要求重新规划；短确认也不能掩盖缺执行。已建立同目标待组局并完成当前可执行找人步骤是真实进展，候选为空不撤销执行；工具允许本轮结束时，另征询持续复查或个人通知且整句仍待客户接受，不是重置原委托，不要求预先调度。实际承担未来责任仍须有效对应机制，不得借提议放过无条件通知、独立已发送声明、未完成的明确要求或工具续办义务。真正缺项、具体局参加确认、只找现成或明确撤销仍保留；看板未配置不能谎称已安排发布。",
                 "判断是否真正缺开场，先应用 delegation_acceptance.progress_review.opening_clarification。"
-                "可到店的最早点已说清，不代表开场已说清。只问仍缺的可行开场属有效承接，不能仅因同轮未建局判 delegation_not_advanced。"
+                "可到店的最早点不会选定开场。在已知可用范围内直接提一个钟点请本人确认，仍是有效的开场问题。"
+                "不用再泛问几点开，不能仅因同轮未建局判 delegation_not_advanced。"
                 "真实独立的开场、到店可赶上或已登记等承诺仍需对应证据。",
+                *(("此次没有可用的结构化席位依据。顾客沿用桌名、店家曾提议帮忙、空查询和上次改写均不能证明桌已登记。"
+                   "此时允许如实说明尚未登记并问必要条件。原稿及改写若断言有一张仍缺人的桌，又没有该桌实际登记与席位证据，"
+                   "以 unsupported_conclusion 拒绝。",) if private_customer_reply and not seat_count_evidence else ()),
+                *(("本轮成功登记的原桌没有已知烟况。按 delegation_acceptance.progress_review.smoke_clarification 核对正文有没有问本桌能不能抽烟。"
+                   "如本人原话或可靠画像已明确，或本人要求先不定、同一问题此前已送达，不要求重问。其它情况下应以 waiting_user 简短询问。"
+                   "候选人检索办完、看板将发、登记确认或回应时长，都不能代替这项询问。漏问以 semantic_fact_loss 返回。",)
+                  if newly_created_unknown_smoke else ()),
+                *(("按 delegation_acceptance.progress_review.notice_depends_on_game_creation 核对缺项及依赖于建局的提醒。"
+                   "从 action_boundary.objective_status 和原稿判断是否真的在等待缺项，独立用本人原话、可信前文和画像核实缺项。"
+                   "确须先补一项才办得了、同目标还无对应牌桌时，只问该项即可，"
+                   "不能因没有建局、没有安排通知或没有在回复里另提该提醒就以 delegation_not_advanced 或 semantic_contradiction 拒绝。"
+                   "真实的建局、排队或回信承诺仍须对应证据。",) if private_customer_reply else ()),
+                *(("当原稿介绍具体候选桌，而本人这轮给了影响选择的可打时长时，用该桌真实约定或仍未定回应。"
+                   "核对每个当前缺口和加入后缺口各自的说法，加入后数字正确不能抵消同句报错的当前缺口。"
+                   "已登记的同一桌只问进展或到店时，按本轮问题回答，旧时长或通知无需每轮重新交代。"
+                   "本轮没有新增提醒任务不能证明旧提醒被撤回或办不了。"
+                   "报出真实尚差人数便回答了目前凑得怎么样，不要求预测最终能否凑齐。",)
+                  if private_customer_reply else ()),
+                *(("本轮已成功登记本人委托的桌，按 delegation_acceptance.progress_review.recorded_table_reply"
+                   "独立核对可打时长及本人明确要求的同桌提醒。因漏答提醒拒绝前，必须在 reasoning_summary 逐字引用"
+                   "current_message 中本人本轮明确要求或追问通知的原句，或引用本人此前明确提出且因本轮首次落实同桌条件仍待答的通知请求。"
+                   "不从可提醒的执行路径、有关牌局的询问或主模型解释推导通知请求。"
+                   "同桌尚未满且已经核实原私聊提醒路径时，顾客明确要求满桌叫他，『齐了可以在这里提醒』是有条件的渠道能力，"
+                   "不能判成已经排队或保证会送达。只说没安排而没有说明该条件是 semantic_fact_loss。"
+                   "删除无依据的通知承诺后，安全改写应保留上述核实结果；没有路径才只说明未安排。",)
+                  if private_creation_receipts else ()),
                 *(("通过 game_availability_evidence.latest_search.options_requiring_timing_confirmation 逐桌对照原定开场。"
                    "若介绍这些临近桌，须保留顾客赶不赶得上的未知；已有空席不代表会晚开或同桌愿意等候。"
                    "可直接省略这些备选；无真实本人或同桌确认的肯定保证，以 unsupported_conclusion 拒绝。",)
@@ -1006,29 +1356,39 @@ def build_reply_self_review_payload(
                 + "该字段为 false 或缺失时，空列表只证明本次检索未返回；评分阈值可能使新增过滤后出现结果，不能凭条件包含关系自动推断未查子范围为空。本轮是否显式呈现结果按 game_query_strategy_contract.query_result_reporting 审查；非空、截断、不完整或失败结果均不能当空集，不得外推未知个人适配、潜在客户或房态",
                 "missing_facts 和 reply_scope 是待核解释；原话、任务事实或可靠唯一画像仍确认的条件，不能因本条未重复或中间查房而重问。无真实冲突的重复澄清以 known_constraint_reask 拒绝",
                 "当前目标由真实原话和相关上下文确定；非业务交流附带招揽、业务提醒或业务回流尾句属于 unsolicited_goal_expansion，即使无工具也须拒绝，安全改写可去掉未请求背景；正常找局咨询的服务提议仍允许",
+                *(("客户在接已送达的退群关心时，愿意说但说得含糊可沿本人线索再问一句。客户不愿说、已说明原因或追问过仍带过时，应结束这个话题。"
+                   "擅自再追问、带出席位、请其回来或加『以后想打牌再招呼』的尾句，按 unsolicited_goal_expansion 拒绝并只改写当前应答。"
+                   "客户另有明确的问题或委托时可以一起处理。",) if has_delivered_departure_follow_up else ()),
                 "客户补发短词修正本人引用的原话时，核对回复是否自然承接修正后的意思。简短确认或顺着改后的意思聊均可，无须复述错词。只有引用与新词清楚支持更正、回复却遗漏或误读这层意思时，以 semantic_fact_loss 反馈。",
                 "明确名单询问可使用 active_game_visible_summaries.public_participant_names 的后端私聊授权白名单，不把已授权公开值当私有备注；字段缺失时不能从全局画像/内部参与记录补名，角色/邀约状态/关系仍保密，不能顺带招揽或确认",
                 "未知个人适配不能先宣判有无适合的局再补问；缺少 supports_narrower_empty_claim=true 时只支持本次有效条件下的查询结果，不能自动宣判未查范围为空。不得因相关服务征询或必要追问未复述空结果就拒绝，按 game_query_strategy_contract.query_result_reporting 核对上下文合理性；不得扩大查询范围、冒充个人适配或由登记局为空推断没有潜在客户；active_games 仅是客户相关局，不是全店库存",
                 "不得篡改仍在表达的业务事实；要区分必需决策信息和用户已知条件的冗余回声",
                 *(('分桌回答核对 assigned_room.access_window_started。为 false 时，把预约开始时间明确关联到用房；单说牌局几点开不能给随后「到了直接过去」加上未来条件。能说明稍后用房，不补写没有证据的大厅、前台或其他等候位置，不保证准时开打。',)
                   if private_customer_reply and any(game.get("assigned_room") for game in visible_games if isinstance(game, dict)) else ()),
-                "回复断言一张已经登记的桌目前缺几人时，核对同一 game_id 最新成功结果的 seat_summary.remaining_seats。"
+                "回复断言一张已经登记的桌目前缺几人时，优先核对发前复查的同桌席位，缺少复查时查同桌最新成功结果的 seat_summary.remaining_seats。"
                 "若整句明确在征询一项未定的方案，『你们三个人来，那还要找一位』可以是方案中的人数推算，不能当成当前席位回执。"
                 "条件句之外另行断言已经登记、已留位或已有缺口时，仍单独核对。真实现桌的缺口以 seat_count_evidence 的 remaining_seats_display 为准。"
                 "claimed_seats 是已占位数，不能拿来判断缺几人。173/一缺三=缺3，272/二缺二=缺2，371/三缺一=缺1。"
                 "同局的结构化席位优先于自由填写的 user_visible_summary、历史话术和查询需求。冲突以 semantic_contradiction 拒绝。"
                 "已有准确的缺口不转成另一种说法，修正不确定时先保留其他有证据的桌况。",
+                *(("群回复已有后端核实的同桌实时人数时，使用 seat_count_evidence 中该桌的当前缺口。"
+                   "被引用的旧消息和历史工具结果只能帮助识别是哪桌，不证明这桌现在缺几位。",)
+                  if any(item.get("seat_claim_evidence") for item in group_reply_items) else ()),
                 "allow_known_user_echo_omission=true 时，包括真实局选项在内的当前客户回复都默认省去已明确且未变化的条件，不能仅因未复述档位、烟况等字段判 semantic_fact_loss",
                 "按实际收件人的已知范围判断省略，不能把发起人的条件套给另一候选人；对他尚未知、真正不同或新变化且影响决定的条件仍须说明，不能以简短掩盖差异",
                 "介绍选项或答局况时须保留真实新变化、条件差异、辨认所指局必要的锚点、客户明确要求核对的信息和本目标仍需的决策问题；原稿或公开摘要包含某字段不产生逐项复述义务",
-                "偶尔复述准确条件是风格瑕疵，不因此判事实、隐私或执行错误，不阻断；但真实矛盾、无依据结论、权限与隐私风险仍须拒绝",
+                "为辨认具体桌或让顾客看清变化，可简短带上必要条件。偶尔复述准确条件是风格瑕疵，不因此阻断；"
+                "把已经谈妥的整组条件逐项再说是冗余，不作为完整性的要求。无新变化却再次征询或把已确认条件说成待确认，"
+                "会使顾客误解当前进展，按 known_constraint_reask 或 semantic_contradiction 拒绝。",
                 "本轮状态必须满足 action_boundary.turn_state_semantics：真实待答问题或选择须 waiting_user，无待答的纯告知须 completed；本轮结束不等于原业务完成。按完整语义核验，不凭问号、礼貌尾句或未成局推断，错配以 semantic_contradiction 拒绝；自然表达不绑定唯一结尾。",
                 "status_query_reply_contract 的 all_decision_anchors 先核对其 applicability，再区分已知条件与真正新信息；已知且未变化的字段不须复读，识别新选项或理解变化所必需的锚点仍须保留",
                 "仅名单及不表示局况进展的窄属性可省未问邻接背景，省去无关时间、缺口等不构成 semantic_fact_loss；原稿或审查建议曾加入背景不产生保留义务。为识别用户正在问的对象确实必要的信息仍须保留，不能机械按字段删减",
                 "可披露事实不是本轮必答清单；名单或窄属性待审文本擅自附带未请求的局况、进展、招揽或参加确认，且不是理解所问对象必要的信息时，必须以 unsolicited_goal_expansion 拒绝，安全改写仅保留所问信息。背景真实、原稿含背景或主模型自述扩大后的目标都不能豁免",
                 "成功查询返回非空 matches 时，待审文本不得声称没有匹配结果",
                 "审查发现语义不保真时 approved=false，并在 violations 标注 semantic_contradiction 或 semantic_fact_loss",
-                "Agent 声称已问、已联系、已发送或已通知必须有后端 contact_started=true 证据；字段缺失同样没有外发证明。客户本人做过的工作不冒充 Agent 动作，可按 external_action_attribution_contract 同次返回严格原话引用，后端核验主体和来源后仅豁免相应分句；不靠话题标签或模型 approved 放行。",
+                "Agent 声称已问、已联系、已发送或已通知必须有后端 contact_started=true 证据；字段缺失同样没有外发证明。"
+                + ("客户本人做过的工作不冒充 Agent 动作，可按 external_action_attribution_contract 同次返回严格原话引用，后端核验主体和来源后仅豁免相应分句；不靠话题标签或模型 approved 放行。"
+                   if has_attribution_contract else "本轮无适用的客户动作主体引用豁免，外发或联系声明须有后端回执。"),
                 *(('回复申请晚到的本人时，先区分单纯询局与同桌有条件报名。给出有效到店时间并同意条件满足就参加，已授权核实。'
                    '查到原桌且能核实时，缺少同桌有效征询就以 delegation_not_advanced 退回办理；无机制的「我给你问一下」不是征询顾客要不要。'
                    '已安排的状态以 late_arrival_request 为准。queued 支持告知能否晚到还待确认，不支持声称已联系；等牌友的答复可以结束本轮。'
@@ -1041,9 +1401,6 @@ def build_reply_self_review_payload(
                 "active_follow_up_summaries 中的有效同目标任务支持有限复查，并可按实际进展准备给同一客户的反馈草稿，覆盖该范围内有进展再反馈的承接；真实有效候补登记支持相应匹配事件后的通知准备；招募窗口任务只支持届时开启招募，不自动支持通知发起人。有限安排不证明无限跟进、一定凑齐或已经外发",
                 "到点未成就退出本人须有同客户、同目标、同局有效 participation_deadline 工具结果或 active_participation_deadline_summaries；核对 deadline_at、condition=game_not_ready、effect=withdraw_self。latest_wait_at记忆、普通复查或招募开始任务不能替代；任务只支持到点未成退出本人，不支持取消整局、退出同行或已成局仍退出。缺证据以 unsupported_participation_deadline 拒绝并要求重新规划，不能删去承诺换短确认掩盖尚未完成的明确截止要求。",
                 "独立的已执行声明或无条件承诺分别核验，不因邻接提议放行；声称联系/发送/通知须真实外发事实，实际接手有安排但尚未发送不能误判成虚构已联系",
-                "同为无外发无安排的对照：需不需要替你打听，消息有了再告诉你？为提议；我替你打听，消息有了再告诉你。为已承接，后者需拒绝。"
-                "群里或私聊说烟况还没定，随后另起一句「稍后问下」，仍明确承担这次询问，需要同桌的实际安排。只有烟况未知时可照实说，或询问顾客是否需要代问。"
-                "条件式征询可通过，但另起我已经联系过其他人了须证据；提议后另起我也会持续替你盯着仍是独立责任，无安排拒绝",
                 "安全改写只修违规，不新增换档位、换时间等业务安排；原稿里的下一步建议不是权威事实，不能因为它曾出现就强制保留；若业务依据有问题，反馈原因给主模型重新规划",
             ],
         },
@@ -1058,7 +1415,26 @@ def build_reply_self_review_payload(
                 "item_reviews": "array; one item per review_items entry",
                 "item_reviews[].item_id": "must equal original review_items[].item_id",
                 "item_reviews[].approved": "boolean",
-                "item_reviews[].suggested_safe_text": "string; same as original text when approved=true, safe rewrite when approved=false",
+                "item_reviews[].violations": "array of string labels for this item; empty when approved=true",
+                "item_reviews[].suggested_safe_text": (
+                    "string; exact original when approved=true; a grounded rewrite for text-only rejection; "
+                    "empty when missing execution requires replanning or human handling"
+                ),
+                **({"item_reviews[].full_table_notice_quote": (
+                    "本项带 full_table_notice_game_id 时，若原稿明确宣布本轮报名补满的正是这桌，"
+                    "逐字引用原稿中对本桌现在已经人齐的完整陈述。有这句话才可在实际送达后消化本桌成局通知。"
+                    "只确认顾客报上了、说人齐才开或人齐再叫、问人齐了吗、提到别的桌、借用顾客问话，均填 null。"
+                    "无需为保留普通报名回执而猜出人齐结论。"
+                )} if can_merge_full_table_notice else {}),
+                **({"item_reviews[].opening_progress_quote": (
+                    "opening_clarification=true 时，放行须逐字引用原稿中请顾客补可开场钟点、"
+                    "给出最晚可接受开场或明确请本人确认一个可行开场的完整问句。复问还要不要留位、"
+                    "复述顾客能打到几点、说时长未知都不能代替该问句。"
+                    "opening_bounds_supplied=true 表示顾客已经回答范围，须引用稿中一个符合范围的具体开场钟点，"
+                    "并请顾客本人确认那个钟点开是否愿意来。只问可否代问、擅自答应留位、把最晚开场说成已定、"
+                    "重问已知范围或泛问是否还来均须拒绝。"
+                    "没找到合格原句则拒绝并反馈 semantic_fact_loss。"
+                )} if any(item.get("opening_clarification") for item in review_items) else {}),
                 **({
                     "item_reviews[].reviewed_game_offer_id": (
                         "本项有 game_offer_candidate 且原样放行时，必须明确返回此字段与 reviewed_game_reference_id。"
@@ -1072,24 +1448,61 @@ def build_reply_self_review_payload(
                         "仅查到一桌不能代替正文同桌证据。"
                     ),
                 } if has_game_offer_candidate else {}),
-                "item_reviews[].external_action_attributions": "optional JSON array conforming to external_action_attribution_contract.json_schema; actor is the fixed literal current_customer, not a customer ID; each *_span is a JSON array of two integers, never an interval string",
-                "item_reviews[].follow_up_commitments": (
-                    "When follow_up_commitment_evidence is present, approved items require a JSON array of "
-                    "{quote, kind, arrangement_ref}; quote is exact original text, kind is finite_recheck or match_notification, "
-                    "arrangement_ref is an exact evidence ref that covers the promise or null when none. No commitments means []."
-                ),
+                **({"item_reviews[].external_action_attributions": (
+                    "optional JSON array conforming to external_action_attribution_contract.json_schema; "
+                    "actor is the fixed literal current_customer, not a customer ID; "
+                    "each *_span is a JSON array of two integers, never an interval string"
+                )} if has_attribution_contract else {}),
+                **({"item_reviews[].follow_up_commitments": (
+                    "Required JSON array for every approved item in this request, even when follow_up_commitment_evidence is empty. "
+                    "No commitments means explicitly return follow_up_commitments: []; omission and null are invalid. "
+                    "For each commitment return {quote, kind, arrangement_ref}; quote is exact original text. "
+                    "Use finite_recheck, match_notification, or full_table_notice according to the actual arrangement. "
+                    "arrangement_ref is an exact evidence ref that covers the promise or null when none."
+                )} if private_customer_reply else {}),
             },
             "invariants": [
                 "approved=true means every review item has no information leakage, unverified external action, semantic contradiction, or required fact loss",
-                "approved=true requires every item_reviews[].approved=true and suggested_safe_text equals the original text",
+                *(
+                    (
+                        "当存在 action_boundary.turn_state_semantics 时，批准前必须核对 action_boundary.objective_status 与回复正文一致："
+                        "waiting_user 要求回复包含等待顾客回答的真实问题或待定选择（纯陈述句须以 semantic_contradiction 拒绝）；"
+                        "completed 要求回复不含等待顾客回答的新问题或待确认提议（继续追问决定或确认须以 semantic_contradiction 拒绝）。",
+                    )
+                    if current_customer_reply
+                    else ()
+                ),
+                "approved=true requires no top-level or item violations, and every item approved with its exact original text",
                 "the top-level approved value must equal the aggregate of item_reviews; an unchanged, violation-free, approved item must not be rejected only because it safely refuses a user's requested disclosure format",
-                "approved=false and needs_human=false means at least one item_reviews entry contains a safe rewrite",
-                "needs_human=true means the main agent should use a short human-handoff reply or stop the unsafe tool action",
+                "For a text-only issue, reject the item and give a safe rewrite supported by existing evidence.",
+                "When an authorized read or business action is missing, reject the item with needs_human=false, explain the missing evidence or execution, and leave suggested_safe_text empty. The main agent replans.",
+                "Set needs_human=true only when human handling is required. Block the unsafe action and do not propose a rewrite for the affected item.",
                 "suggested_safe_text must not expose actual credentials, this system's private protocol identifiers or implementation state, or unauthorized customer identities/roles; ordinary JSON, technical, draft and approval discussions are allowed",
             ],
             "available_tools": [],
         },
     }
+    if review_scope == "tool_calls":
+        # 同一批草稿可能发给不同顾客。发起人的来话、画像、关系和工具历史只用于规划，
+        # 审查每条待发稿时只使用后端按本条收件范围投影的桌况。
+        return {
+            "review_scope": review_scope,
+            "review_items": [
+                {key: item[key] for key in (
+                    "item_id", "source", "recipient_id", "channel", "purpose", "text", "source_text",
+                    "recipient_visible_table", "invite_agreed_duration_hours",
+                ) if key in item}
+                for item in review_items
+            ],
+            "semantic_fidelity_contract": {"rules": [
+                "每条草稿独立核对，只使用本条的 recipient_visible_table 等后端事实作为对客证据。"
+                "原始草稿 source_text 只用于核对改写有无变动，不能证明局况、授权、发送或未来安排。",
+                "候选人邀约交代影响其决定的已约条件，保留已核实的时长；不披露桌上人数、缺口或其他顾客身份、"
+                "关系、画像、过去私聊或后台标识。另一条草稿的事实不能作为这一条的依据。",
+                "这是待审批草稿。没有本条的真实依据时，不声称已报名、已通知或已约定后续服务。",
+            ]},
+            "review_contract": payload["review_contract"],
+        }
     return project_review_transport_payload(payload)
 
 
@@ -1182,10 +1595,10 @@ def expand_review_transport_references(payload: dict[str, Any]) -> dict[str, Any
     return expanded
 
 
-def parse_reply_self_review(raw_response: str) -> tuple[dict[str, Any], list[str]]:
-    """解析replyself审查，并把非结构化输入转换为稳定合同。
-
-"""
+def parse_reply_self_review(
+    raw_response: str, *, review_items: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """验证审查响应的结构，收到原请求时同时核对逐项判定的覆盖范围。"""
 
     try:
         payload = json.loads(raw_response)
@@ -1194,7 +1607,7 @@ def parse_reply_self_review(raw_response: str) -> tuple[dict[str, Any], list[str
     if not isinstance(payload, dict):
         return {}, ["reply self review JSON root must be object"]
     errors: list[str] = []
-    for key in ["approved", "needs_human", "reasoning_summary", "violations"]:
+    for key in ("approved", "needs_human", "reasoning_summary", "violations", "item_reviews"):
         if key not in payload:
             errors.append(f"missing required review key: {key}")
     if "approved" in payload and not isinstance(payload.get("approved"), bool):
@@ -1203,23 +1616,38 @@ def parse_reply_self_review(raw_response: str) -> tuple[dict[str, Any], list[str
         errors.append("needs_human must be boolean")
     if "reasoning_summary" in payload and not isinstance(payload.get("reasoning_summary"), str):
         errors.append("reasoning_summary must be string")
-    if "violations" in payload and not isinstance(payload.get("violations"), list):
-        errors.append("violations must be array")
-    if "item_reviews" in payload and not isinstance(payload.get("item_reviews"), list):
+    if "violations" in payload and (
+        not isinstance(payload["violations"], list) or any(not isinstance(label, str) for label in payload["violations"])
+    ):
+        errors.append("violations must be an array of strings")
+    raw_reviews = payload.get("item_reviews")
+    if "item_reviews" in payload and not isinstance(raw_reviews, list):
         errors.append("item_reviews must be array")
-    if "item_reviews" in payload and isinstance(payload.get("item_reviews"), list):
-        for index, item in enumerate(payload.get("item_reviews") or [], start=1):
+    if isinstance(raw_reviews, list):
+        seen_ids = set()
+        for index, item in enumerate(raw_reviews, start=1):
             if not isinstance(item, dict):
                 errors.append(f"item_reviews[{index}] must be object")
                 continue
-            if not isinstance(item.get("item_id"), str) or not item.get("item_id"):
+            item_id = item.get("item_id")
+            if not isinstance(item_id, str) or not item_id:
                 errors.append(f"item_reviews[{index}].item_id is required")
-            if "approved" in item and not isinstance(item.get("approved"), bool):
+            elif item_id in seen_ids:
+                errors.append(f"item_reviews[{index}].item_id is duplicated")
+            else:
+                seen_ids.add(item_id)
+            if not isinstance(item.get("approved"), bool):
                 errors.append(f"item_reviews[{index}].approved must be boolean")
             if not isinstance(item.get("suggested_safe_text"), str):
                 errors.append(f"item_reviews[{index}].suggested_safe_text must be string")
+            if "violations" in item and (
+                not isinstance(item["violations"], list) or any(not isinstance(label, str) for label in item["violations"])
+            ):
+                errors.append(f"item_reviews[{index}].violations must be an array of strings")
             if "external_action_attributions" in item and not isinstance(item["external_action_attributions"], list):
                 errors.append(f"item_reviews[{index}].external_action_attributions must be array")
+        if not errors and review_items is not None and not _covers_review_items(raw_reviews, review_items):
+            errors.append("item_reviews must contain one decision per requested item_id")
     return payload, errors
 
 

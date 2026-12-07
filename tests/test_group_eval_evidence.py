@@ -272,7 +272,8 @@ def test_group_transient_transport_resumes_only_the_interrupted_source_case(modu
         base_url="https://example.invalid", retry_attempts=1), urlopen=timed_out)
 
     class Flaky(GroupQueryClient):
-        transport_calls_remaining = 4
+        # 一次主 Agent 执行含原调用和运行内补试。门禁窗口仍应恰好记录四次独立执行。
+        transport_calls_remaining = 8 if failed_stage == "main" else 4
 
         def complete(self, messages, *, trace_id, **kwargs):
             stage = "main" if trace_id.startswith("trace_main_") else "classification"
@@ -326,4 +327,5 @@ def test_group_completed_classification_failure_blocks_later_transport_retry(mod
     run.mkdir()
     report = module.RealGroupChatFlowEvaluator(llm_client=Flaky(), evidence_dir=run).evaluate([semantic])["cases"][0]
     assert report["status"] == "failed" and "eval_inconclusive" not in report
-    assert len(calls) == 1 and not (scope / "blocked.json").exists()
+    assert len(calls) == 2 and len(list(scope.rglob("model_calls.jsonl"))) == 1
+    assert not (scope / "blocked.json").exists()

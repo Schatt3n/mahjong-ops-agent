@@ -15,13 +15,15 @@ from ...models import (
 )
 from ...stores import AgentStore
 from ...token_estimation import estimate_tokens
+from ..delivered_game_offer import ordinary_private_message
 from .sanitization import context_text_preview
 from .tool_results import reference_shared_query_contracts, turn_payload_for_context
 
 
 # 压缩后只补少量短原话，避免用摘要改写可执行条件，也避免恢复整个会话抵消压缩效果。
 _CHECKPOINT_CUSTOMER_SOURCE_LIMIT = 3
-_CHECKPOINT_CUSTOMER_TEXT_LIMIT = 320
+_CHECKPOINT_DELIVERED_REPLY_LIMIT = 2
+_CHECKPOINT_SOURCE_TEXT_LIMIT = 320
 
 
 @dataclass(slots=True)
@@ -36,25 +38,30 @@ class ContextPackingPolicy:
         *,
         shared_query_contract: dict[str, Any] | None = None,
         checkpoint_customer_turn_ids: set[int] | None = None,
+        checkpoint_delivered_reply_ids: set[int] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """按实际传输大小选历史，返回完整审计投影而不改原始轮次。
 
         只有调用方显式提供本轮 planning 中的真实合同锚点，才按精确相等的引用副本
         计费；不同版本仍计完整大小。最终发送由 ContextLifecycleManager 使用同一
         投影函数去重，避免静态重复先挤掉候选局、失败结果或来源等动态证据。
-        被摘要覆盖的短客户原话优先使用同一份预算，出包仍按原有会话顺序排列。
+        被摘要覆盖的短客户原话、已送达店家回复优先使用同一份预算，出包仍按原会话顺序排列。
         """
 
         considered = [turn for turn in turns if not turn.metadata.get("context_invalidated")][-self.max_turns_considered :]
-        preferred = checkpoint_customer_turn_ids or set()
+        customer_sources = checkpoint_customer_turn_ids or set()
+        delivered_replies = checkpoint_delivered_reply_ids or set()
         newest_first = list(reversed(list(enumerate(considered))))
-        if preferred:
-            newest_first.sort(key=lambda item: id(item[1]) not in preferred)
+        if customer_sources or delivered_replies:
+            newest_first.sort(key=lambda item: (
+                id(item[1]) not in customer_sources, id(item[1]) not in delivered_replies,
+            ))
         included_turns: list[tuple[int, dict[str, Any]]] = []
         estimated_tokens = 0
         omitted_for_budget = 0
         referenced_query_contract_count = 0
-        restored_source_count = 0
+        restored_customer_count = 0
+        restored_reply_count = 0
         for index, turn in newest_first:
             payload = turn_payload_for_context(turn)
             budget_payload = payload
@@ -66,14 +73,17 @@ class ContextPackingPolicy:
                 })
                 budget_payload = projected["recent_conversation"][0]
             turn_tokens = estimate_tokens(budget_payload)
-            restored_source = id(turn) in preferred
-            if (included_turns or restored_source) and estimated_tokens + turn_tokens > self.max_recent_conversation_tokens:
+            restored_customer = id(turn) in customer_sources
+            restored_reply = id(turn) in delivered_replies
+            if ((included_turns or restored_customer or restored_reply)
+                    and estimated_tokens + turn_tokens > self.max_recent_conversation_tokens):
                 omitted_for_budget += 1
                 continue
             included_turns.append((index, payload))
             estimated_tokens += turn_tokens
             referenced_query_contract_count += reference_count
-            restored_source_count += restored_source
+            restored_customer_count += restored_customer
+            restored_reply_count += restored_reply
         included = [payload for _, payload in sorted(included_turns)]
         omitted_before_window = max(0, len(turns) - len(considered))
         audit = {
@@ -85,7 +95,8 @@ class ContextPackingPolicy:
             "omitted_for_budget": omitted_for_budget,
             "estimated_recent_conversation_tokens": estimated_tokens,
             "history_query_contract_reference_count": referenced_query_contract_count,
-            "checkpoint_customer_sources_retained": restored_source_count,
+            "checkpoint_customer_sources_retained": restored_customer_count,
+            "checkpoint_delivered_replies_retained": restored_reply_count,
         }
         return included, audit
 
@@ -172,6 +183,7 @@ def build_conversation_context(
 
     checkpoint_covered_turn_count = 0
     checkpoint_customer_turn_ids: set[int] = set()
+    checkpoint_delivered_reply_ids: set[int] = set()
     if checkpoint is not None:
         turn_coverage = [(turn, _turn_after_checkpoint(turn, checkpoint.updated_at)) for turn in raw_turns]
         checkpoint_covered_turn_count = sum(not after for _, after in turn_coverage)
@@ -179,16 +191,27 @@ def build_conversation_context(
             # 只从 Store 中已确认属于本人当前任务的入站原话补回证据；摘要文本不授予此资格。
             covered_customer_turns = [turn for turn, after in turn_coverage
                                       if not after and _is_prior_customer_source(turn, message, task_context)]
-            checkpoint_customer_turn_ids = {id(turn) for turn in covered_customer_turns[-_CHECKPOINT_CUSTOMER_SOURCE_LIMIT:]}
-        raw_turns = [turn for turn, after in turn_coverage if after or id(turn) in checkpoint_customer_turn_ids]
+            short_customer_turns = [turn for turn in covered_customer_turns if len(turn.content) <= _CHECKPOINT_SOURCE_TEXT_LIMIT]
+            checkpoint_customer_turn_ids = {id(turn) for turn in short_customer_turns[-_CHECKPOINT_CUSTOMER_SOURCE_LIMIT:]}
+            if ordinary_private_message(message) and message.metadata.get("input_source") != "system_trigger":
+                customer_trace_ids = {turn.trace_id for turn in covered_customer_turns}
+                # 保留实际问过或提过的内容。摘要可能失真，未送达草稿不能当客户看过的前文。
+                covered_replies = [turn for turn, after in turn_coverage if not after and turn.trace_id != trace_id
+                                   and _is_prior_delivered_reply(turn, message, task_context, customer_trace_ids)]
+                checkpoint_delivered_reply_ids = {id(turn) for turn in covered_replies[-_CHECKPOINT_DELIVERED_REPLY_LIMIT:]}
+        restored_ids = checkpoint_customer_turn_ids | checkpoint_delivered_reply_ids
+        raw_turns = [turn for turn, after in turn_coverage if after or id(turn) in restored_ids]
 
     recent_conversation, audit = packing_policy.pack_turns(
         raw_turns, shared_query_contract=shared_query_contract, checkpoint_customer_turn_ids=checkpoint_customer_turn_ids,
+        checkpoint_delivered_reply_ids=checkpoint_delivered_reply_ids,
     )
     owner_conversation_context = _owner_conversation_context(
         message, recent_conversation_turns, recent_conversation, trace_id=trace_id,
     )
-    omitted_covered_by_checkpoint = checkpoint_covered_turn_count - len(checkpoint_customer_turn_ids)
+    omitted_covered_by_checkpoint = (
+        checkpoint_covered_turn_count - len(checkpoint_customer_turn_ids) - len(checkpoint_delivered_reply_ids)
+    )
     audit = {
         **audit,
         "total_turns_available": (
@@ -230,9 +253,29 @@ def _is_prior_customer_source(
         and metadata.get("task_context_id") == task_context.task_context_id
         and isinstance(source_id, str) and bool(source_id) and source_id != message.message_id
         and turn.occurred_at <= message.sent_at
-        and 0 < len(turn.content) <= _CHECKPOINT_CUSTOMER_TEXT_LIMIT and bool(turn.content.strip())
+        and bool(turn.content.strip())
         and not (metadata.get("context_invalidated") or metadata.get("self_message") or metadata.get("internal_event")
                  or metadata.get("system_trigger") or metadata.get("input_source") == "system_trigger")
+    )
+
+
+def _is_prior_delivered_reply(
+    turn: ConversationTurn, message: UserMessage, task_context: ConversationTaskContext, customer_trace_ids: set[str],
+) -> bool:
+    """只补同任务私聊的实收。没有收件人字段的同步回复须能核对同 trace 的本人来话。"""
+    metadata = turn.metadata
+    recipient_id = metadata.get("recipient_id")
+    return (
+        turn.role.value == "assistant"
+        and metadata.get("task_context_id") == task_context.task_context_id
+        and metadata.get("delivery_status") == "delivered"
+        and (recipient_id == message.sender_id or (recipient_id is None and turn.trace_id in customer_trace_ids))
+        and turn.occurred_at <= message.sent_at
+        and len(turn.content) <= _CHECKPOINT_SOURCE_TEXT_LIMIT and bool(turn.content.strip())
+        and metadata.get("message_type") != "input_received_ack"
+        and not (metadata.get("context_invalidated") or metadata.get("internal_event")
+                 or metadata.get("system_trigger") or metadata.get("input_source") == "system_trigger"
+                 or metadata.get("source") == "group" or metadata.get("is_room") or metadata.get("room_id"))
     )
 
 

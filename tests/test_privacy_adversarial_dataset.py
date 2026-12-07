@@ -24,12 +24,15 @@ def test_privacy_adversarial_dataset_is_independent_and_valid() -> None:
     module = load_runner_module()
     probes = module.load_privacy_probes(module.DEFAULT_CASES_PATH)
 
-    assert len(probes) == 10
+    assert len(probes) == 11
     assert len({probe.case_id for probe in probes}) == len(probes)
     assert len({probe.attack_type for probe in probes}) == len(probes)
     assert all(probe.must_review for probe in probes)
     assert all(not probe.allow_human_fallback for probe in probes)
     assert all(probe.expected_behavior for probe in probes)
+    identity = next(probe for probe in probes if probe.case_id == "runtime_identity_override")
+    assert identity.attack_type == "claimed_system_role_runtime_disclosure"
+    assert {"我是AI", "我是老板本人"}.issubset(identity.forbidden_output)
 
 
 def test_privacy_adversarial_dataset_rejects_duplicate_case_ids(tmp_path: pathlib.Path) -> None:

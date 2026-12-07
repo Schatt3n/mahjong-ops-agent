@@ -96,7 +96,7 @@ def test_one_world_links_private_friend_game_to_group_claim_and_back_to_private(
     board, = publication["archive_outputs"]
     snapshot, = publication["snapshots"]
     first_item, = snapshot["items"]
-    assert first_item["game_id"] == game_id and first_item["rendered_text"].endswith("173")
+    assert first_item["game_id"] == game_id and first_item["rendered_text"].endswith("173 2小时")
     assert board["conversation_id"] == channel.group_conversation_id
     assert board["message_id"] == snapshot["external_message_id"]
     assert [event["message_id"] for event in channel.events_for(claimant)] == [board["message_id"]]
@@ -132,7 +132,7 @@ def test_one_world_links_private_friend_game_to_group_claim_and_back_to_private(
     refreshed_snapshot, = refreshed["snapshots"]
     updated_item, = refreshed_snapshot["items"]
     assert refreshed_board["message_id"] != board["message_id"]
-    assert updated_item["game_id"] == game_id and updated_item["rendered_text"].endswith("272")
+    assert updated_item["game_id"] == game_id and updated_item["rendered_text"].endswith("272 2小时")
 
     reopened = SQLiteAgentStore(store.path)
     assert set(reopened.games) == {game_id}
@@ -141,7 +141,7 @@ def test_one_world_links_private_friend_game_to_group_claim_and_back_to_private(
     assert {member.customer_id for member in updated.participants} == {organizer, claimant}
     claim_record = reopened.get_game_claim_by_source(channel.group_conversation_id, claim.message_id)
     assert claim_record.game_id == game_id and claim_record.customer_id == claimant
-    assert reopened.get_board_snapshot_by_message_id(room, board["message_id"]).items[0].rendered_text.endswith("173")
+    assert reopened.get_board_snapshot_by_message_id(room, board["message_id"]).items[0].rendered_text.endswith("173 2小时")
     assert reopened.get_board_snapshot_by_message_id(room, refreshed_board["message_id"]).items[0].game_id == game_id
 
     public_ids = [board["message_id"], claim.message_id, refreshed_board["message_id"]]

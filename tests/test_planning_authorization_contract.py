@@ -5,20 +5,37 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from mahjong_agent_runtime import AgentContextBuilder, InMemoryAgentStore, ToolGateway, UserMessage
 from mahjong_agent_runtime.action_contract import parse_action_with_repairs
+from mahjong_agent_runtime.domains.context_builders.builder import read_main_agent_system_contract
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_prompt_keeps_authorization_within_the_same_unfinished_goal():
+def effective_contract():
+    """从真实组装的模型请求读取合同，避免由某一份说明文档的固定措辞代表执行边界。"""
+    store = InMemoryAgentStore()
+    message = UserMessage(conversation_id="planning-contract", sender_id="customer", sender_name="顾客",
+                          text="今晚帮我组一桌。", message_id="planning-contract-input")
+    built = AgentContextBuilder(store, ToolGateway(store)).build(message, trace_id="planning-contract")
+    return read_main_agent_system_contract(built.messages[0])
+
+
+def test_system_keeps_authorization_within_the_same_unfinished_goal():
     """补齐缺项可沿原授权继续，改目标和纯咨询不能继承不适用的写入许可。"""
-    prompt = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_system.md").read_text()
-    assert "同一尚未完成目标中的明确委托" in prompt
-    assert "不要求最新一条消息重复" in prompt
-    assert "授权不能补足未知人数、时间等事实" in prompt
-    assert "用户改变目标、撤销委托或明确限定只查询时" in prompt
-    assert "单纯咨询且此前没有明确组局委托时，仍需先征询是否帮忙" in prompt
-    assert "已完成步骤和已有安排不重复启动" in prompt
+    planning = effective_contract()["planning_contract"]
+    retention = planning["tool_selection_hints"]["known_fact_retention"]
+    assert "不能因最后一轮是补槽就要求客户重复授权" in retention
+    assert "用户改目标或撤销时再重判" in retention
+    strategy = planning["game_query_strategy_contract"]
+    scope = strategy["request_scope_contract"]
+    assert scope["decision_order"][:3] == ["apply_explicit_limits", "retain_same_goal_delegation", "resolve_execution_gaps"]
+    assert scope["explicit_inventory_only_allows_recruitment"] is False
+    delegation = strategy["delegation_acceptance"]
+    assert delegation["same_scope_must_not_reask_consent"]
+    assert delegation["query_does_not_authorize_recruitment"]
+    assert "缺人数或档位仍可只读查局" in delegation["execution"]
+    assert "不要为同一需求重复建局" in delegation["execution"]
 
 
 def test_nonterminal_tool_reply_is_still_rejected_instead_of_silently_dropped():
@@ -42,8 +59,8 @@ def test_nonterminal_tool_reply_is_still_rejected_instead_of_silently_dropped():
     action, errors, _ = parse_action_with_repairs(json.dumps(payload))
     assert errors == []
     assert action.tool_calls[0].arguments == {"game_id": "game-1", "invitations": []}
-    prompt = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_system.md").read_text()
-    assert '本次提交 `tool_calls`，就用 `objective_status=needs_tool` 且 `reply_to_user=""`' in prompt
+    invariants = effective_contract()["output_contract"]["invariants"]
+    assert "objective_status=needs_tool requires empty reply_to_user" in invariants
 
 
 def test_confirmation_semantics_require_consistency_without_known_condition_echo():
@@ -64,17 +81,7 @@ def test_confirmation_semantics_require_consistency_without_known_condition_echo
 
 def test_people_source_roles_remain_consistent_across_query_and_creation():
     """只检查通用规划合同，保留工具/状态硬验收；不把文本存在当作真实模型已理解。"""
-    from mahjong_agent_runtime.domains.context_builders.contracts import planning_contract
-    prompt = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_system.md").read_text()
-    assert "先独立于工具解释原话的人数角色与来源" in prompt
-    assert "先独立陈述桌况再委托补齐或组织，通常是在报告己方当前进度" in prompt
-    assert "寻找对象、参加条件或他人引语" in prompt
-    assert "仍须结合上下文判断" in prompt
-    assert "工具字段含义不决定原话角色" in prompt
-    assert "空查询不提供己方人数新事实" in prompt
-    assert "来源澄清、新输入或重新核实原话可合法纠正理解" in prompt
-    assert "当前采用的数量、玩法或时间范围若未被旧检索覆盖" in prompt
-    hints = planning_contract()["tool_selection_hints"]
+    hints = effective_contract()["planning_contract"]["tool_selection_hints"]
     assert "未知己方人数不阻断只读检索" in hints["read_vs_write_preconditions"]
     assert "工具字段含义不决定原话角色" in hints["read_vs_write_preconditions"]
     assert "独立陈述桌况再委托补齐通常是己方进度" in hints["read_vs_write_preconditions"]
@@ -89,14 +96,7 @@ def test_people_source_roles_remain_consistent_across_query_and_creation():
 
 def test_previous_decision_is_continuity_support_not_fact_or_authorization():
     """上一步提案帮助发现计划漂移，但不能自授权、冒充事实或锁死已发现的误解。"""
-    from mahjong_agent_runtime.domains.context_builders.contracts import planning_contract
-    prompt = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_system.md").read_text()
-    assert "根字段 `previous_decision`" in prompt
-    assert "authority=model_proposal_only" in prompt
-    assert "不能把先前提案升级为用户事实或授权" in prompt
-    assert "用户原话、数据库状态和真实工具结果优先" in prompt
-    assert "发现前次解释有误时，回看来源纠正并说明受影响步骤" in prompt
-    authority = planning_contract()["tool_selection_hints"]["previous_decision_authority"]
+    authority = effective_contract()["planning_contract"]["tool_selection_hints"]["previous_decision_authority"]
     assert "根字段 previous_decision" in authority
     assert "authority=model_proposal_only" in authority
     assert "提案不能凭空增加用户事实、授权或已执行动作" in authority
@@ -105,20 +105,13 @@ def test_previous_decision_is_continuity_support_not_fact_or_authorization():
 
 def test_same_goal_facts_are_updated_by_field_instead_of_reset_by_new_message():
     """事实有效性取决于目标和新证据，不能把本条未重复当成撤销，也不能据事实自动授权。"""
-    from mahjong_agent_runtime.domains.context_builders.contracts import output_contract, planning_contract
-    prompt = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_system.md").read_text()
-    assert "同一目标的有效事实按字段增量更新" in prompt
-    assert "补充只更新实际改变的字段" in prompt
-    assert "未重提不撤销、不清空、不套用默认值" in prompt
-    assert "用户新改、撤销或目标变化优先，事实与动作授权分开判断" in prompt
-    assert "current 表示同一任务仍适用的用户陈述，不限于最新消息" in prompt
-    assert "须保留真实 source_message_id" in prompt
-    retention = planning_contract()["tool_selection_hints"]["known_fact_retention"]
+    contracts = effective_contract()
+    retention = contracts["planning_contract"]["tool_selection_hints"]["known_fact_retention"]
     assert "同一任务仍成立的用户事实合集，不限于 current_message" in retention
     assert "按字段增量更新" in retention
     assert "未重提不撤销、不清空、不套用默认值" in retention
     assert "用户新改、撤销或目标变化优先，事实与动作授权分开判断" in retention
-    assertion = output_contract()["objective_state_contract"]["fact_assertions"]
+    assertion = contracts["output_contract"]["objective_state_contract"]["fact_assertions"]
     assert "still-applicable user assertion in this task" in assertion
     assert "including prior user turns with their original source_message_id" in assertion
     assert "not current_message-only" in assertion
@@ -126,7 +119,12 @@ def test_same_goal_facts_are_updated_by_field_instead_of_reset_by_new_message():
 
 def test_persisted_occupancy_does_not_erase_precreation_user_party_facts():
     """建局前人数是有来源的需求输入，实际入局和占座仍只能由持久化 Game 证明。"""
-    prompt = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_system.md").read_text()
-    assert "`Game.participants/parties` 是已落库局实际人数与占座的唯一事实源" in prompt
-    assert "用户对己方人数的有效陈述可作为检索和建局输入" in prompt
-    assert "不因尚未入库而失效，也不证明已加入任何现成局" in prompt
+    contract = effective_contract()
+    strategy = contract["planning_contract"]["game_query_strategy_contract"]
+    hints = contract["planning_contract"]["tool_selection_hints"]
+    assert "未知己方人数不阻断只读检索" in hints["read_vs_write_preconditions"]
+    assert "先解释人数角色，再分别投影查询座位与建局参与者" in hints["source_interpretation_consistency"]
+    assert "空查询不提供人数新事实" in hints["source_interpretation_consistency"]
+    assert "不授权建局、占座" in strategy["side_effect_boundary"]
+    fields = contract["output_contract"]["objective_state_contract"]["fact_assertions"]
+    assert "已确认的己方座位数用 seat_count 绑定本人原话" in fields

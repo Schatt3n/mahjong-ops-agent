@@ -1,6 +1,8 @@
 """在临时配置中核对仿真模型凭证优先级和官方连接边界。"""
 
 import json
+from dataclasses import replace
+from datetime import datetime
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -10,9 +12,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from mahjong_agent_runtime import AgentRuntime, InMemoryAgentStore
+from mahjong_agent_runtime.domains.context_builders.builder import read_main_agent_system_contract
+from mahjong_agent_runtime.late_arrival import LATE_ARRIVAL_QUESTION_TASK_TYPE
 from mahjong_agent_runtime.llm import OPENCODE_GO_BASE_URL, StaticAgentClient
+from mahjong_agent_runtime.models import using_clock
 from mahjong_agent_runtime.review_config import build_reply_review_client
 
+from . import venue_write_guard
+from .venue_channel import AGENT_ID, MessageEnvelope, SandboxChannel
+from .venue_fixture import _call, _reply
 from .venue_models import (
     configure_venue_bounded_opening_prompt, configure_venue_consent_prompt, configure_venue_preflight_prompts,
     deepseek_official_config, opencode_auxiliary, opencode_config, venue_planner_config, venue_reply_review_no_reasoning,
@@ -229,13 +238,66 @@ def test_preflight_prompt_copies_project_only_scoped_status_and_verified_scopes(
                 "status": status, "verified_scopes": ["organize", "reserve_room"] if status == "authorized" else [],
             }
             assert all(secret not in text for secret in ("客户授权原文", "店家提议原文", "offer-id"))
+            assert all(f"`{scope}`" in text for scope in venue_write_guard._TOOL_SCOPES.values())
+            assert "均不能作为这些工具未授权、下架或无法联系的依据" in text
         assert "通用进度/停滞" in projected_planner.read_text(encoding="utf-8")
         assert ("最早开场由后端独立核实并保存" in projected_planner.read_text(encoding="utf-8")) is bounded_opening
         review_text = projected_review.read_text(encoding="utf-8")
         assert "delegation_not_advanced" in review_text and "事实、隐私、未落实的承诺" in review_text
+        assert "空的目录不能证明不可执行" in review_text
     assert projected_planner.read_text(encoding="utf-8") == unscoped_planner
     assert planner.read_text(encoding="utf-8") == "原生规划"
     assert projected_review.read_text(encoding="utf-8") == reviewer.read_text(encoding="utf-8") == "原生审查"
+
+
+@pytest.mark.parametrize("outbound_enabled", [True, False])
+def test_0102_preflight_keeps_late_arrival_under_its_own_contract(tmp_path, outbound_enabled):
+    """空预核保留代问入口，正式私聊渠道权限仍单独决定能否登记，原席位和开场照旧。"""
+    at = datetime.fromisoformat("2026-11-26T19:07:00+08:00")
+    start = at.replace(minute=0).isoformat()
+    body = "老板，我19点25分到，烟况没定也行，先帮我留个位，桌上要是不愿意等跟我说一声"
+    sender, host = "fixture-0102", "fixture-table-member"
+    store = InMemoryAgentStore()
+    main = StaticAgentClient([])
+    guard = VenueWriteGuard(StaticAgentClient(['{"permissions":[]}']), tmp_path / "guard.jsonl")
+    runtime = AgentRuntime(llm_client=main, store=store, tool_gateway=guard.guarded_gateway(store))
+    configure_venue_preflight_prompts(runtime, tmp_path, guard)
+    channel = SandboxChannel(runtime, room_id="venue", identities={sender: "顾客", host: "牌友"},
+        archive_path=tmp_path / "chat.sqlite3", write_guard=guard, show_verified_write_scope=True)
+    with using_clock(lambda: at):
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host),
+            organizer_id=host, organizer_name="牌友", known_players=[], trace_id="seed-table",
+            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled",
+                         "planned_start_at": start})
+        store.ensure_game_board_arrangement(game.game_id, trace_id="seed-board-link")
+        store.upsert_group_room_policy(replace(store.get_group_room_policy("venue"), outbound_enabled=outbound_enabled))
+        before = store.require_game(game.game_id).to_dict()
+        main.outputs.extend([
+            _call("search_current_games", {"lookup_scope": "specific_table", "requirement": {
+                "game_type": "hangzhou_mahjong", "stake": "1", "planned_start_at": start}}),
+            _call("request_late_arrival", {"game_id": game.game_id, "arrival_at": at.replace(minute=25).isoformat()}),
+            _reply("还差三位，能不能等你还没确认，先别跑。"),
+        ])
+        reply = channel.send(MessageEnvelope("fresh-0102", sender, body, at, "private", AGENT_ID))
+        assert store.require_game(game.game_id).to_dict() == before
+
+    search, notice = reply["tool_results"]
+    assert search["name"] == "search_current_games" and search["result"]["matches"][0]["game"]["game_id"] == game.game_id
+    assert notice["name"] == "request_late_arrival" and notice["allowed"] is outbound_enabled
+    planner = main.calls[1]["messages"][0]
+    tools = {tool["name"] for tool in read_main_agent_system_contract(planner)["available_tools"]}
+    assert {"request_late_arrival", "record_late_arrival_decision", "record_candidate_reply"} <= tools
+    assert not tools & {"join_game", "schedule_table_eta_reminder", "request_table_smoke_confirmation"}
+    marker, = [line for line in planner["content"].splitlines() if line.startswith("sandbox_private_write_preflight = ")]
+    assert json.loads(marker.split(" = ", 1)[1]) == {"status": "no_permission", "verified_scopes": []}
+    questions = [task for task in store.scheduled_tasks.values() if task.task_type == LATE_ARRIVAL_QUESTION_TASK_TYPE]
+    if outbound_enabled:
+        question, = questions
+        assert notice["called"] and notice["result"]["late_arrival_request"]["status"] == "queued"
+        assert notice["result"]["contact_started"] is False
+        assert (question.subject_id, question.aggregate_id) == (host, game.game_id)
+    else:
+        assert not notice["called"] and "联系人授权不足" in notice["error"] and not questions
 
 
 @pytest.mark.parametrize("command, args", [

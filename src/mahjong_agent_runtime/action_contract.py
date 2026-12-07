@@ -181,9 +181,10 @@ def normalize_action_contract(
     normalized = dict(payload)
     repairs: list[dict[str, Any]] = []
     raw_plan = normalized.get("objective_plan")
+    plan_entries = raw_plan if isinstance(raw_plan, list) else []
     plan_step_ids = {
         str(step.get("step_id")).strip()
-        for step in raw_plan or []
+        for step in plan_entries
         if isinstance(step, dict) and step.get("step_id") is not None and str(step.get("step_id")).strip()
     }
     raw_tool_calls = normalized.get("tool_calls")
@@ -290,11 +291,8 @@ def normalize_action_contract(
     stop_reason = normalized.get("stop_reason")
     tool_calls = normalized.get("tool_calls")
     reply = normalized.get("reply_to_user")
-    structurally_terminal = (
-        normalized.get("objective_status") == "needs_tool"
-        and isinstance(tool_calls, list)
-        and not tool_calls
-        and isinstance(reply, str)
+    terminal_reply_controls = (
+        isinstance(reply, str)
         and bool(reply.strip())
         and normalized.get("needs_human") is False
         and isinstance(stop_reason, dict)
@@ -302,7 +300,8 @@ def normalize_action_contract(
         and isinstance(stop_reason.get("pending_work"), list)
         and not stop_reason.get("pending_work")
     )
-    if structurally_terminal:
+    if (terminal_reply_controls and normalized.get("objective_status") == "needs_tool"
+            and isinstance(tool_calls, list) and not tool_calls):
         normalized["objective_status"] = "completed"
         repairs.append(
             {
@@ -312,6 +311,27 @@ def normalize_action_contract(
                 "reason": "all other contract fields describe a terminal reply with no tool work",
             }
         )
+    # 明确终态只缺空数组时可补协议表示。工具阶段或仍有进行中的调用只能由模型重新提交。
+    objective_plan = normalized.get("objective_plan", [])
+    if (
+        terminal_reply_controls
+        and normalized.get("objective_status") in ("completed", "waiting_user")
+        and "tool_calls" not in normalized
+        and isinstance(objective_plan, list)
+        and not any(
+            isinstance(step, dict) and step.get("status") == "in_progress" and step.get("tool") is not None
+            for step in objective_plan
+        )
+    ):
+        candidate = {**normalized, "tool_calls": []}
+        if not validate_action_contract(candidate):
+            normalized = candidate
+            repairs.append({
+                "field": "tool_calls",
+                "from": None,
+                "to": [],
+                "reason": "explicit terminal reply has no current tool work; restore its omitted empty array",
+            })
     return normalized, repairs
 
 

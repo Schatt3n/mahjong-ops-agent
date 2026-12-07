@@ -200,11 +200,14 @@ def test_tool_phase_repair_only_hints_after_rejected_terminal_action(store):
         UserMessage(conversation_id="repair-phase", sender_id="customer", sender_name="客户",
                     text="先看看", message_id="repair-phase-input"), trace_id="repair-phase",
     )
-    prompts = [event.content["messages"][0]["content"] for event in trace.events if event.step == "llm_prompt"]
-    assert "【修正刚被拒绝的动作】" not in prompts[0]
-    assert prompts[1].startswith("【修正刚被拒绝的动作】")
-    assert "所有调用均未执行" in prompts[1]
-    assert "【修正刚被拒绝的动作】" not in prompts[2]
+    prompts = [[frame["content"] for frame in event.content["messages"] if frame["role"] == "system"]
+               for event in trace.events if event.step == "llm_prompt"]
+    assert len(prompts) == 3
+    assert prompts[0][0] == prompts[1][0] == prompts[2][0]
+    marker = "【修正刚被拒绝的动作】"
+    repair, = [frame for frame in prompts[1] if frame.startswith(marker)]
+    assert "所有调用均未执行" in repair
+    assert not any(marker in frame for frame in (*prompts[0], *prompts[2]))
     assert client.payloads[1]["previous_decision"] is None
     assert [result.name for result in result.tool_results] == ["search_current_games"]
     first_tool = next(event for event in trace.events if event.step == "tool_called")

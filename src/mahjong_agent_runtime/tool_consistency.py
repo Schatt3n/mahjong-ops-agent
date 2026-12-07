@@ -45,16 +45,6 @@ CONSISTENT_REQUIREMENT_FIELDS = (
 
 GAME_SEAT_SNAPSHOT_FIELDS = frozenset({"known_player_count", "needed_seats", "seat_format"})
 READ_REQUIREMENT_TOOLS = frozenset({"search_current_games", "search_customers"})
-_SMOKE_STATUS_QUESTION = re.compile(
-    r"有烟\s*还是\s*无烟|无烟\s*还是\s*有烟|烟况\s*(?:怎么样|如何|定了没)"
-    r"|(?:是(?:不是)?\s*)?(?:无烟|有烟)(?:的)?\s*(?:吗|么|嘛|呢|[?？])"
-)
-_TABLE_DEMONSTRATIVE = r"(?:这|那|该)(?:一?张|一)?(?:桌|局)"
-_TABLE_SMOKE_DESCRIPTOR = re.compile(
-    rf"(?P<preceding>无烟|有烟)\s*(?:的\s*)?{_TABLE_DEMONSTRATIVE}"
-    rf"|{_TABLE_DEMONSTRATIVE}[^,，。;；!?！？\n]{{0,10}}"
-    r"(?:写着|写的是|标着|标的是|已确认是)\s*(?P<following>无烟|有烟)"
-)
 _REQUESTING_PARTY_SEAT_FACT_FIELDS = frozenset({"seat_count", "party_size", "requesting_party.seat_count"})
 EXPLICIT_PARTY_FACT_FIELDS = _REQUESTING_PARTY_SEAT_FACT_FIELDS | {"known_player_count"}
 
@@ -82,43 +72,61 @@ EXPLICIT_FACT_CONSISTENT_FIELDS = (
 )
 
 
-def named_table_smoke_question_conflicts(text: str, requirement: Any) -> bool:
-    """核对原桌烟况的问句不能充当该桌自己的吸烟条件。"""
-    if not isinstance(requirement, dict):
-        return False
-    wanted = smoke_value_set(requirement.get("smoke_preference"))
-    if not wanted or "any" in wanted or not _SMOKE_STATUS_QUESTION.search(text):
-        return False
-    descriptions = _SMOKE_STATUS_QUESTION.sub(" ", text)
-    if len(re.findall(_TABLE_DEMONSTRATIVE, descriptions)) != 1:
-        return True
-    verified_words = {normalize_smoke_preference(match["preceding"] or match["following"])
-                      for match in _TABLE_SMOKE_DESCRIPTOR.finditer(descriptions)}
-    return len(verified_words) != 1 or wanted != verified_words
+def named_table_smoke_filter(call: ToolCall) -> set[str]:
+    """取查局参数中会缩小库存的规范烟况，用于比较独立核实的原桌线索。"""
+    requirement = call.arguments.get("requirement")
+    if call.name != "search_current_games" or not isinstance(requirement, dict):
+        return set()
+    values = smoke_value_set(requirement.get("smoke_preference"))
+    return set() if "any" in values else values
 
 
 def verified_flexible_arrival_floor(
-    call: ToolCall, evidence: dict[str, Any], *, at: datetime, venue_closes_at: time,
+    call: ToolCall, evidence: dict[str, Any], *, clock_observation: dict[str, Any],
+    at: datetime, venue_closes_at: time,
 ) -> datetime | None:
-    """试用范围只含当日本人到店下界，不把绝对散场、选定开场或其他人的时间带入。"""
+    """试用当日已核实的开场下界，独立保持可开时段、时长上限和营业边界。"""
     requirement = call.arguments.get("requirement")
     if (call.name != "create_game" or not isinstance(requirement, dict) or OPENING_NOT_BEFORE in requirement
             or requirement.get("start_time_kind") != START_KIND_ASAP_WHEN_FULL or call.arguments.get("alternative_to_game_id")
             or evidence.get("lookup_scope") != "personal"
-            or evidence.get("clock_role") not in {"arrival_estimate", "arrival_not_before"}
             or type(evidence.get("current_ref")) is not int
             or evidence.get("current_ref") not in (evidence.get("supporting_customer_refs") or [])
-            or any(evidence.get(key) for key in ("opening_window", "has_fixed_opening_authority", "must_end_by",
-                                                "max_duration_hours", "historical_table_opening_not_confirmed",
+            or any(evidence.get(key) for key in ("has_fixed_opening_authority", "must_end_by",
+                                                "historical_table_opening_not_confirmed",
                                                 "also_requests_personal_options"))):
         return None
-    floor = _aware_datetime(evidence.get("arrival_lookup_floor_at"))
+    _, window, floor = _verified_opening_bounds(evidence)
+    if window:
+        if (evidence.get("opening_dayparts") or {}).get("source_ref") != evidence["current_ref"]:
+            return None
+    elif evidence.get("clock_role") not in {"arrival_estimate", "arrival_not_before"}:
+        return None
+    if not evidence.get("opening_dayparts") and clock_observation.get("clock_count") != 1:
+        # 双钟点只接收独立核验绑定的到店和普通可打到。未核实、竞争开场或强制离店不能沿用。
+        if clock_observation.get("clock_count") != 2:
+            return None
+        arrival_role = evidence.get("clock_role")
+        roles = {item["clock_ref"]: item["role"] for item in evidence.get("clock_roles") or []}
+        observed = {roles.get(item["clock_ref"]): _aware_datetime(item["local_candidate_at"])
+                    for item in clock_observation.get("candidates") or []}
+        play_until = _aware_datetime(evidence.get("play_until_at"))
+        if (arrival_role not in {"arrival_estimate", "arrival_not_before"}
+                or set(observed) != {arrival_role, "play_until"}
+                or floor is None or floor != observed[arrival_role]
+                or play_until is None or play_until != observed["play_until"] or play_until <= floor):
+            return None
+    cap = evidence.get("max_duration_hours")
+    if cap is not None and parse_number(requirement.get("max_duration_hours")) != cap:
+        return None
     try:
         lifecycle = derive_game_lifecycle(requirement, created_at=at)
     except (TypeError, ValueError, OverflowError):
         return None
     if (floor is None or floor.astimezone(at.tzinfo).date() != at.date()
             or not at < floor < lifecycle["expires_at"] or lifecycle["planned_start_at"] is not None):
+        return None
+    if window and lifecycle["expires_at"] - timedelta(microseconds=1) > window[1]:
         return None
     closes = datetime.combine(at.date(), venue_closes_at, tzinfo=at.tzinfo)
     agreed_hours = evidence.get("agreed_duration_hours")
@@ -127,7 +135,79 @@ def verified_flexible_arrival_floor(
     return floor
 
 
-def validate_table_availability(call: Any, evidence: dict[str, Any] | None) -> str | None:
+def _verified_opening_bounds(evidence: dict[str, Any]) -> tuple[datetime | None, tuple[datetime, datetime] | None, datetime | None]:
+    """将核实的开场窗口和同日到店下界投影为实际检索下界。"""
+    window = evidence.get("opening_window")
+    limit = current_game_query_start_range({"start_time_range": window}) if window else None
+    floor = _aware_datetime(evidence.get("arrival_lookup_floor_at"))
+    if floor is not None and limit and limit[0].astimezone(floor.tzinfo).date() != floor.date():
+        floor = None  # 本轮的到店钟点不能剪掉另一个明确日期的开场时段。
+    earliest = max(limit[0], floor) if limit and floor else limit[0] if limit else floor
+    return floor, limit, earliest
+
+
+def verified_hard_departure_lookup_reference(call: ToolCall, evidence: dict[str, Any] | None) -> dict[str, Any]:
+    """退回个人查询时同时回灌开场区间、离店截止和已核实的时长上限。"""
+    requirement = call.arguments.get("requirement")
+    if (call.name != "search_current_games" or call.arguments.get("lookup_scope") not in (None, "personal")
+            or not isinstance(requirement, dict) or not evidence
+            or evidence.get("lookup_scope") != "personal" or not evidence.get("must_end_by")
+            or evidence.get("clock_role") not in {"arrival_not_before", "arrival_estimate"}):
+        return {}
+    floor, limit, earliest = _verified_opening_bounds(evidence)
+    cutoff = _aware_datetime(evidence["must_end_by"])
+    if not floor or not cutoff or not earliest or earliest >= cutoff:
+        return {}
+    if limit:
+        end = limit[1]
+    else:
+        submitted_range = requirement.get("start_time_range")
+        try:
+            queried = current_game_query_start_range({"start_time_range": submitted_range}) if submitted_range else None
+        except ValueError:
+            queried = None
+        if queried and queried[0] == earliest < queried[1] and queried[1].astimezone(earliest.tzinfo).date() == earliest.date():
+            end = queried[1]
+        else:
+            end = min(cutoff.astimezone(earliest.tzinfo), datetime.combine(earliest.date(), time.max, earliest.tzinfo))
+    reference = {"start_time_range": {"start_at": earliest.isoformat(), "end_at": end.isoformat()},
+                 "must_end_by": cutoff.isoformat()}
+    if evidence.get("max_duration_hours") is not None:
+        reference["max_duration_hours"] = evidence["max_duration_hours"]
+    return reference
+
+
+def verified_hard_departure_creation_blocker(call: ToolCall, evidence: dict[str, Any] | None) -> str | None:
+    """只有到店下界和离店截止、尚无固定开场时，保留委托并只问真实缺项。"""
+    if (call.name != "create_game" or not evidence or evidence.get("lookup_scope") != "personal"
+            or evidence.get("clock_role") != "arrival_not_before" or evidence.get("has_fixed_opening_authority") is not False):
+        return None
+    floor, _, earliest = _verified_opening_bounds(evidence)
+    cutoff = _aware_datetime(evidence.get("must_end_by"))
+    if floor is None or cutoff is None or earliest is None or max(now(), earliest) >= cutoff:
+        return None
+    return (
+        f"本次未建局。{floor.isoformat()} 只是最早到店，{cutoff.isoformat()} 是顾客最晚能打到的时点，"
+        "还没选定固定开场。只补时长上限或最早开场，现有人齐开仍无法落实最晚散场；查房也不能确定开场。"
+        "保留原组局委托。如果还没做对应查局，可按核实的开场范围、must_end_by 和已知时长上限查现成桌；"
+        "如果已完成该查询，直接反馈实际结果，不再查询同一范围。若需新桌，只问顾客能接受的具体开场，"
+        "用 waiting_user 等答，不重复征询组局，也不再尝试同一建局。"
+    )
+
+
+def submits_game_duration(call: ToolCall, *, include_cap: bool = False) -> bool:
+    """识别拟写入的约定时长；核对当轮时间时可一并识别时长上限。"""
+    requirement = call.arguments.get("requirement")
+    return call.name == "create_game" and isinstance(requirement, dict) and (
+        requirement.get("duration_kind") == "fixed" or any(
+            not is_blank_value(requirement.get(field)) for field in ("duration_hours", "duration")
+        ) or include_cap and not is_blank_value(requirement.get("max_duration_hours"))
+    )
+
+
+def validate_table_availability(
+    call: Any, evidence: dict[str, Any] | None, *, require_duration_evidence: bool = False,
+) -> str | None:
     """核对独立确认的到店、档位和时长，区分查现成桌与承诺新局开场。"""
     if call.name not in {"search_current_games", "create_game"} or not isinstance(call.arguments, dict):
         return None
@@ -135,6 +215,11 @@ def validate_table_availability(call: Any, evidence: dict[str, Any] | None) -> s
     proposed_end = isinstance(requirement, dict) and "must_end_by" in requirement
     if proposed_end and call.name == "create_game":
         return "must_end_by 只用于核对现成桌结束时间，不能写入新局条件。"
+    if require_duration_evidence and (evidence or {}).get("lookup_scope") != "personal":
+        return (
+            "本次未建局。没有核实到本人约定的固定时长或明确上限。去掉 duration_hours、duration、"
+            "max_duration_hours 和 duration_kind=fixed，保留已核实的其他建局条件后重试。"
+        )
     if evidence is None:
         if proposed_end:
             return "缺少本次顾客硬离店时间的核实依据，不能按 must_end_by 过滤。"
@@ -179,26 +264,12 @@ def validate_table_availability(call: Any, evidence: dict[str, Any] | None) -> s
         return "请使用核实过的可接受档位区间。封顶是另一件事，不能由区间端点推断。"
     duration_cap = evidence.get("max_duration_hours")
     proposed_cap = parse_number(proposed.get("max_duration_hours"))
-    supported_window = evidence.get("opening_window")
-    limit = current_game_query_start_range({"start_time_range": supported_window}) if supported_window else None
-    arrival_floor = _aware_datetime(evidence.get("arrival_lookup_floor_at"))
+    arrival_floor, limit, earliest = _verified_opening_bounds(evidence)
     arrival_by = _aware_datetime(evidence.get("arrival_by_at"))
     play_until = _aware_datetime(evidence.get("play_until_at"))
     hard_departure = _aware_datetime(evidence.get("must_end_by"))
-    if arrival_floor is not None and limit and limit[0].astimezone(arrival_floor.tzinfo).date() != arrival_floor.date():
-        arrival_floor = None  # 本轮的到店钟点不能剪掉另一个明确日期的开场时段。
-    earliest = max(limit[0], arrival_floor) if limit and arrival_floor else limit[0] if limit else arrival_floor
-    if (call.name == "create_game" and evidence.get("clock_role") == "arrival_not_before"
-            and evidence.get("has_fixed_opening_authority") is False
-            and arrival_floor is not None and hard_departure is not None
-            and earliest is not None and max(now(), earliest) < hard_departure):
-        return (
-            f"本次未建局。{arrival_floor.isoformat()} 只是最早到店，{hard_departure.isoformat()} 是顾客最晚能打到的时点，"
-            "还没选定固定开场。只补时长上限或最早开场，现有人齐开仍无法落实最晚散场；查房也不能确定开场。"
-            "保留原组局委托。如果还没做对应查局，可按核实的开场范围、must_end_by 和已知时长上限查现成桌；"
-            "如果已完成该查询，直接反馈实际结果，不再查询同一范围。若需新桌，只问顾客能接受的具体开场，"
-            "用 waiting_user 等答，不重复征询组局，也不再尝试同一建局。"
-        )
+    if opening_blocker := verified_hard_departure_creation_blocker(call, evidence):
+        return opening_blocker
     exact_duration = first_present_value(proposed, "duration_hours", "duration")
     agreed_duration = evidence.get("agreed_duration_hours")
     fixed_opening = limit[0] if limit and limit[0] == limit[1] and evidence.get("has_fixed_opening_authority") else None
@@ -255,13 +326,29 @@ def validate_table_availability(call: Any, evidence: dict[str, Any] | None) -> s
 
     # 能赶上某桌只说明可以考虑参加，不能把到店时刻写成店家和顾客已经约好的开场。
     if "nearby_opening_search" in evidence:
-        return "顾客给了要查的近似开场，尚未确认如何开新局。先反馈实查选项或确认开场安排。"
+        # 近似时间不授权落库。向主模型说明所缺的是具体开场，让它沿正常回复路径澄清。
+        return (
+            "本次未建局。近似开场还没有核实为具体开场。已有可用的实查结果就复用，不要重做已完成的查询。"
+            "已受托且仍需新桌时，保留原组局委托和其他已核实条件，只请本人确认具体开场。"
+            "有符合已核实条件的时点可提一个候选，用 waiting_user 等答。"
+            "等本人回复，不要重新征询组局或重试建局，也不要改成人齐开。仅询局时照实回复查询结果。"
+        )
     stamp = now()
     try:
         lifecycle = derive_game_lifecycle(proposed, created_at=stamp)
     except (TypeError, ValueError, OverflowError):
         return "拟建局的开场时间无效。"
     planned, ends_at = lifecycle["planned_start_at"], lifecycle["planned_end_at"]
+    agreed_end = _aware_datetime(evidence.get("agreed_table_end_at"))
+    if agreed_end is not None and fixed_opening is not None and (
+        planned != fixed_opening or ends_at != agreed_end or proposed_hours != agreed_duration
+        or (duration_cap is None and proposed_cap is not None)
+    ):
+        return (
+            "本次未建局。顾客已确认这桌的起止时点，请保留 "
+            f"planned_start_at={fixed_opening.isoformat()}、duration_hours={agreed_duration}，"
+            f"按 {agreed_end.isoformat()} 结束。不要把约定时长改成未确定或个人离店上限，不再追问已确认的条件。"
+        )
     if planned is not None:
         if not evidence.get("has_fixed_opening_authority"):
             if planned == arrival_floor or planned == arrival_by:
@@ -288,6 +375,9 @@ def validate_table_availability(call: Any, evidence: dict[str, Any] | None) -> s
           and not (proposed.get("start_time_kind") == START_KIND_ASAP_WHEN_FULL
                    and flexible_opening_not_before(proposed) == earliest)):
         return "这个人齐开没有能落实的最早开场，可能在顾客可开打时段之前成桌。"
+    elif (limit and (evidence.get("opening_dayparts") or {}).get("source_ref") == evidence.get("current_ref")
+          and lifecycle["expires_at"] - timedelta(microseconds=1) > limit[1]):
+        return "这个人齐开会在顾客确认的开场时段之后仍继续招募，请保留开场范围或确认具体几点开。"
     if hard_departure and planned is None:
         # 人齐开的有效期约束招募，不能充当这一桌的散场时间。
         return (
@@ -297,6 +387,8 @@ def validate_table_availability(call: Any, evidence: dict[str, Any] | None) -> s
     if play_until:
         if evidence.get("prior_play_until") and (requested_end is not None or proposed_cap is not None):
             return "前文可打到的钟点仍是柔性条件。它不能充当硬离店或相减算出的小时上限。"
+        if hard_departure is None and duration_cap is None and proposed_cap is not None:
+            return "本次核实的可打到钟点是柔性条件。请去掉未明确约定的 max_duration_hours，保留其他已确认的建局条件。"
         if paired_creation and planned == fixed_opening:
             # 两端是已确认开场与本人离店。相减只限定局能安排多久，不能冒充同桌已约定的固定时长。
             available_hours = min(departure_cap, duration_cap) if duration_cap is not None else departure_cap
@@ -315,14 +407,18 @@ def validate_table_availability(call: Any, evidence: dict[str, Any] | None) -> s
             return "不能把到店和离店时间相减当作顾客已约定的固定时长。"
     if hard_departure and ends_at and ends_at > hard_departure:
         return f"拟建局的安排超出顾客离店时间 {hard_departure.isoformat()}，应先核实实际开场或时长。"
+    if require_duration_evidence and proposed_cap is not None and duration_cap is None and not paired_creation:
+        return "本次未建局。没有核实到顾客明确的最长可打时长。去掉 max_duration_hours，保留其他核实条件后重试。"
     supplied_durations = [parse_number(proposed[field]) for field in ("duration_hours", "duration")
                           if not is_blank_value(proposed.get(field))]
     fixed_duration = proposed.get("duration_kind") == "fixed"
     if (supplied_durations or fixed_duration) and agreed_duration is None:
+        cap_instruction = ("本轮也没核实到明确的最长可打时长，不要改填 max_duration_hours。"
+                           if duration_cap is None and not paired_creation else "")
         return (
             "本次未建局。顾客还没约定固定时长，请从建局条件中去掉 duration_hours 和 duration，"
             "如填过 duration_kind=fixed，将它去掉或改为 flexible。保留已核实的开场和其他条件后重试。"
-            "查房窗口和内部默认排期不等于顾客约定的打牌时长。"
+            f"{cap_instruction}查房窗口和内部默认排期不等于顾客约定的打牌时长。"
         )
     if (fixed_duration and not supplied_durations) or any(hours != agreed_duration for hours in supplied_durations):
         return (
@@ -330,6 +426,27 @@ def validate_table_availability(call: Any, evidence: dict[str, Any] | None) -> s
             "去掉与它冲突的 duration 别名，保留其他核实条件后重试。"
         )
     return None
+
+
+def verified_approximate_duration_creation_reference(
+    call: ToolCall, evidence: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """反馈仅时长有误的建局参数；模型重提的动作仍须完成原有全部校验。"""
+    requirement = call.arguments.get("requirement")
+    if (call.name != "create_game" or not isinstance(requirement, dict) or not evidence
+            or evidence.get("lookup_scope") != "personal" or evidence.get("approximate_play_duration_only") is not True
+            or evidence.get("agreed_duration_hours") is not None or evidence.get("max_duration_hours") is not None):
+        return None
+    corrected = {key: value for key, value in requirement.items()
+                 if key not in {"duration_hours", "duration", "max_duration_hours"}}
+    if corrected.get("duration_kind") == "fixed":
+        corrected.pop("duration_kind")
+    if corrected == requirement:
+        return None
+    verified_call = replace(call, arguments={**call.arguments, "requirement": corrected})
+    if validate_table_availability(verified_call, evidence):
+        return None
+    return corrected
 
 
 def _approximate_opening_bounds(evidence: dict) -> tuple[datetime, datetime, datetime]:
@@ -389,10 +506,72 @@ def apply_approximate_opening_search_evidence(result: ToolResult, evidence: dict
 def superseded_read_duration_evidence(
     call: ToolCall, previous_tool_results: list[ToolResult], verified: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """记录同次来话内已核实的开场与硬离店如何替换旧个人查局的未约定时长。"""
-    if (call.name != "create_game" or not verified or verified.get("lookup_scope") != "personal"
-            or verified.get("has_fixed_opening_authority") is not True
-            or verified.get("agreed_duration_hours") is not None or verified.get("max_duration_hours") is not None):
+    """保留实查约束，并记录等价的整桌排期或个人查局时长与建局无关的依据。"""
+    if call.name != "create_game" or not verified or verified.get("lookup_scope") != "personal":
+        return None
+    if verified.get("max_duration_hours") is not None:
+        return None
+    agreed_end = _aware_datetime(verified.get("agreed_table_end_at"))
+    if agreed_end is None and verified.get("agreed_duration_hours") is not None:
+        return None
+    reference = _latest_read_requirement_reference(previous_tool_results, tool_name="search_current_games")
+    receipt = _latest_read_requirement_reference(
+        previous_tool_results, tool_name="search_current_games", successful_only=True,
+    )
+    if reference is None or receipt is None or reference["requirement"] != receipt["requirement"]:
+        return None
+    read = previous_tool_results[receipt["source_evidence_index"]]
+    old = receipt["requirement"]
+    if (read.result.get("lookup_scope") != "personal" or read.deduplicated or not read.idempotency_key
+            or validate_table_availability(call, verified) is not None):
+        return None
+    receipt_evidence = {
+        "source_tool": read.name, "source_call_id": read.call_id,
+        "source_evidence_index": receipt["source_evidence_index"],
+    }
+    proposed = call.arguments.get("requirement")
+    if not isinstance(proposed, dict):
+        return None
+    if agreed_end is not None:
+        # 原查局上限与已确认的整桌时长恰好相等时，固定起止足以落实同一个上限。
+        # 仍校验开场、其他查局条件和硬离店，独立核实的本人上限不能借此删除。
+        window = verified.get("opening_window") or {}
+        opening = _aware_datetime(window.get("start_at"))
+        read_opening = _aware_datetime(old.get("planned_start_at"))
+        try:
+            read_window = current_game_query_start_range(old)
+        except ValueError:
+            return None
+        cap = parse_number(old.get("max_duration_hours"))
+        source = verified.get("agreed_table_end_source")
+        if (opening is None or opening != _aware_datetime(window.get("end_at"))
+                or (read_opening is None and read_window is None)
+                or (read_opening is not None and read_opening != opening)
+                or (read_window is not None and not read_window[0] <= opening <= read_window[1])
+                or not isinstance(source, dict) or not source.get("source_message_id")
+                or not opening < agreed_end or cap != (agreed_end - opening).total_seconds() / 3600
+                or cap != verified.get("agreed_duration_hours") or not is_blank_value(proposed.get("max_duration_hours"))
+                or "must_end_by" in old or verified.get("must_end_by")):
+            return None
+        return {**receipt_evidence, "superseded_fields": {"max_duration_hours": old["max_duration_hours"]},
+                "reason": "verified_table_schedule_preserves_read_cap", "agreed_duration_hours": cap,
+                "planned_start_at": opening.isoformat(), "agreed_table_end_at": agreed_end.isoformat(),
+                "agreed_table_end_source": source}
+    # 找现成桌时使用的时长筛项只作为查询证据。本人确实表达的是个人时长时，
+    # 空查的筛项可从新桌的写约束中移除，其他字段和真实查局回执保持原样。
+    read_duration_filters = {
+        field: old[field] for field in ("duration_hours", "max_duration_hours")
+        if (hours := parse_number(old.get(field))) is not None and 0 < hours < float("inf")
+        and is_blank_value(proposed.get(field))
+    }
+    if (read_duration_filters and verified.get("personal_duration_quote") and "must_end_by" not in old
+            and not verified.get("must_end_by") and read.result.get("matches") == []
+            and not read.result.get("alternatives") and not read.result.get("nearby_options")
+            and not read.result.get("selection_truncated")):
+        return {**receipt_evidence, "superseded_fields": read_duration_filters,
+                "reason": "personal_search_duration_not_agreed", "agreed_duration_hours": None}
+    hours = parse_number(old.get("duration_hours"))
+    if hours is None or verified.get("has_fixed_opening_authority") is not True:
         return None
     current_ref = verified.get("current_ref")
     roles = {item["role"] for item in verified.get("clock_roles") or ()}
@@ -405,30 +584,15 @@ def superseded_read_duration_evidence(
     if (opening is None or departure is None or opening >= departure
             or opening != _aware_datetime(window.get("end_at")) or departure != _aware_datetime(verified.get("play_until_at"))):
         return None
-    proposed = call.arguments.get("requirement")
-    if (not isinstance(proposed, dict) or _aware_datetime(proposed.get("planned_start_at")) != opening
-            or validate_table_availability(call, verified) is not None):
+    if _aware_datetime(proposed.get("planned_start_at")) != opening:
         return None
-    reference = _latest_read_requirement_reference(previous_tool_results, tool_name="search_current_games")
-    receipt = _latest_read_requirement_reference(
-        previous_tool_results, tool_name="search_current_games", successful_only=True,
-    )
-    if reference is None or receipt is None or reference["requirement"] != receipt["requirement"]:
-        return None
-    read = previous_tool_results[receipt["source_evidence_index"]]
-    old = receipt["requirement"]
-    hours = parse_number(old.get("duration_hours"))
     # 若这次真实查局已核实同一硬离店，现成局守卫必要求 must_end_by；保留已查过的库存范围。
-    if (read.result.get("lookup_scope") != "personal" or read.deduplicated or not read.idempotency_key
-            or "must_end_by" in old or _aware_datetime(old.get("planned_start_at")) != opening
-            or hours is None or not 0 < hours < (departure - opening).total_seconds() / 3600):
+    if ("must_end_by" in old or _aware_datetime(old.get("planned_start_at")) != opening
+            or not 0 < hours < (departure - opening).total_seconds() / 3600):
         return None
     return {
-        "field": "duration_hours",
-        "previous_duration_hours": old["duration_hours"],
-        "source_tool": read.name,
-        "source_call_id": read.call_id,
-        "source_evidence_index": receipt["source_evidence_index"],
+        **receipt_evidence,
+        "field": "duration_hours", "previous_duration_hours": old["duration_hours"],
         "opening_customer_ref": current_ref,
         "supporting_customer_refs": verified["supporting_customer_refs"],
         "planned_start_at": opening.isoformat(),
@@ -438,7 +602,7 @@ def superseded_read_duration_evidence(
 
 
 def validate_tool_call_consistency(
-    call: Any, previous_tool_results: list[ToolResult], *, read_duration_superseded: bool = False,
+    call: Any, previous_tool_results: list[ToolResult], *, read_duration_superseded: dict[str, Any] | None = None,
 ) -> str | None:
     """校验当前写工具是否和上一轮读工具条件一致。
 
@@ -466,8 +630,11 @@ def validate_tool_call_consistency(
     except ValueError as exc:
         return f"tool argument consistency violation: invalid previous search_current_games requirement reference; {exc}"
     mismatches: list[str] = []
+    duration_evidence = read_duration_superseded or {}
+    superseded_fields = duration_evidence.get("superseded_fields", {})
     for field, value in _requirement_fields_to_preserve(reference_requirement).items():
-        if field == "duration_hours" and read_duration_superseded:
+        if (field in {"duration_hours", "max_duration_hours"}
+                and (field == duration_evidence.get("field") or field in superseded_fields)):
             continue
         if field in {"stake", "stake_range"} and _stake_representations_equivalent(current_requirement, reference_requirement):
             continue
@@ -480,6 +647,8 @@ def validate_tool_call_consistency(
     opening_window = current_game_query_start_range(reference_requirement)
     if opening_window is not None:
         # 检索窗口不替客户选时刻。人齐开没有下限，可能在已查的未来窗口之前成桌，不能把有效期当成开场下限。
+        recovery = ("。本次未建局。若查局范围与原话不符，保留本人时长上限和开场条件，修正后重新查局。"
+                    "若后端仍不能落实开场界限，保留委托，提一个可行开场请本人确认后再建局。")
         stamp = now()
         try:
             lifecycle = derive_game_lifecycle(current_requirement, created_at=stamp)
@@ -489,13 +658,15 @@ def validate_tool_call_consistency(
         floor = flexible_opening_not_before(current_requirement)
         if flexible and lifecycle["expires_at"] <= opening_window[0]:
             mismatches.append(f"flexible game expires at {lifecycle['expires_at'].isoformat()} before it can reach "
-                              f"the searched opening window starting at {opening_window[0].isoformat()}")
+                              f"the searched opening window starting at {opening_window[0].isoformat()}" + recovery)
         elif flexible and floor is not None and (not opening_window[0] <= floor <= opening_window[1]
                 or lifecycle["expires_at"] - timedelta(microseconds=1) > opening_window[1]):
-            mismatches.append("flexible opening bound or expiry falls outside the searched opening window")
+            mismatches.append("flexible opening bound or expiry falls outside the searched opening window: "
+                              f"opening floor {floor.isoformat()}, expiry {lifecycle['expires_at'].isoformat()}, "
+                              f"search window {opening_window[0].isoformat()} – {opening_window[1].isoformat()}" + recovery)
         elif flexible and floor is None and stamp < opening_window[0]:
             mismatches.append(f"flexible game can start before the searched opening window starting at "
-                              f"{opening_window[0].isoformat()}; it has no enforceable earliest start")
+                              f"{opening_window[0].isoformat()}; it has no enforceable earliest start" + recovery)
     if not mismatches:
         return None
     return (
@@ -564,6 +735,17 @@ def validate_explicit_task_fact_consistency(
             mismatches.append("cap_score: explicit current-task cap must be retained when creating a game")
             continue
         if field == "planned_start_at" and field in normalized_reference and "start_time" in normalized_proposed:
+            # 查局使用带日期时区的 start_time_range 覆盖同一已确认时刻时，不得因未填互斥的 planned_start_at 误拒。
+            if call.name in READ_REQUIREMENT_TOOLS and "start_time_range" in normalized_proposed:
+                expected_at = _aware_datetime(normalized_reference.get(field))
+                try:
+                    query_window = current_game_query_start_range(
+                        {"start_time_range": normalized_proposed["start_time_range"]}
+                    )
+                except ValueError:
+                    query_window = None
+                if expected_at is not None and query_window is not None and query_window[0] <= expected_at <= query_window[1]:
+                    continue
             # ISO start_time 自带日期；钟点不能以缺省 planned_start_at 的方式丢掉已确认日期。
             if not _time_requirement_values_match(field, normalized_proposed, normalized_reference):
                 mismatches.append(f"{field}: expected {normalized_reference[field]!r} from explicit task facts, got {normalized_proposed.get(field)!r}")
@@ -858,7 +1040,8 @@ def executed_requirement_contract(previous_tool_results: list[ToolResult]) -> di
         ),
         "boundary": (
             "这里只记录真实执行参数，不把模型先前理解升级为不可修订的用户事实，也不授予建局或外发权限。"
-            "开场窗口不替客户约定固定钟点。人齐开不能保障晚于未来下界，确认能落实的开场后再写。"
+            "开场窗口不替客户约定固定钟点。人齐开的最早开场由后端核实并写入，查局参数和时长上限均不能替代它。"
+            "后端不能落实所需开场界限时，保留委托并请本人确认可行开场。"
             "目标桌况人数、参与者身份及查询容量不在本投影中，不能机械复制成新局占座。"
             "target_tool只说明建局获准后这些参数放在哪里。空结果不会补足己方人数或档位，其中有缺项时，保留原委托并追问，暂不调用create_game。"
         ),

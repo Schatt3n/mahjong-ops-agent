@@ -149,7 +149,10 @@ def test_v7_0353_summary_keeps_room_read_and_agreed_table_timing_separate(tmp_pa
     actual_room, = json.loads(source["recent_conversation"][1]["content"])
     assert actual_room["result"]["available_count"] == 3 and actual_room["result"]["end_at"] == end
     assert recorded.summarized and store.get_conversation_checkpoint(conversation_id).facts == facts
-    assert "不用 `pending_work` 或摘要中的同值钟点确认开场" in plan.messages[0]["content"]
+    contract = read_main_agent_system_contract(plan.messages[0])
+    time_boundary = contract["planning_contract"]["tool_selection_hints"]["game_lookup_vs_room_availability"]
+    assert "查房回执的起止时刻只说明查询窗口" in time_boundary
+    assert "也须另核当事人约定或已确认局况才能报开场" in time_boundary
     assert plan.payload["conversation_checkpoint"]["facts"]["room_check"] == facts["room_check"]
     assert ("start_time" in plan.payload["conversation_checkpoint"]["facts"]) is agreed
     assert not store.games and not store.room_reservations
@@ -801,6 +804,27 @@ def test_budget_summary_skips_futile_preemptive_reclamation_but_still_handles_ha
     assert "context_summary_budget_triggered" in trace_steps(trace.get_trace("hard"))
 
 
+def test_hard_budget_packs_system_json_without_summarizing_customer_facts() -> None:
+    """单纯格式空白推高请求时，保留完整合同与原话并按原上限发请求。"""
+    store, trace, summary = InMemoryAgentStore(), InMemoryTraceRecorder(), StaticAgentClient([])
+    manager = ContextLifecycleManager(AgentContextBuilder(store, ToolGateway(store)), trace,
+        context_summary_manager=ContextSummaryManager(store=store, llm_client=summary, trace_recorder=trace))
+    message = UserMessage(conversation_id="format-budget", sender_id="guest", sender_name="顾客", text="人齐了喊我。")
+    payload = {"current_message": message.to_dict(), "output_contract": {}, "available_tools": [],
+               "planning_contract": {"conditions": {f"field_{index}": index for index in range(240)}}}
+    system = main_agent_system_message("按真实证据处理。", payload)
+    user = main_agent_user_message(payload)
+    limit = sum(estimate_tokens(item["content"]) for item in (system, user)) - 30
+    built, transition = manager.summarize_and_rebuild_context_if_needed(
+        message, built=BuiltContext([system, user], payload, {}), trace_id="format-budget", pending_tool_results=[],
+        turn_tool_evidence=[], run_id="format-budget", run_version=0, step_index=3,
+        budget=TokenBudget(max_tokens_per_call=limit))
+    assert transition is None and not summary.calls
+    assert sum(estimate_tokens(value["content"]) for value in built.messages) <= limit
+    assert read_main_agent_system_contract(built.messages[0]) == read_main_agent_system_contract(system)
+    assert json.loads(built.messages[-1]["content"]) == json.loads(user["content"])
+
+
 def test_budget_summary_keeps_bounded_exact_customer_sources_from_the_current_task() -> None:
     """摘要把到店误作开场时，模型的真实压缩请求中仍须收到本人同任务时间原话。"""
     store = InMemoryAgentStore()
@@ -871,6 +895,61 @@ def test_budget_summary_keeps_bounded_exact_customer_sources_from_the_current_ta
     assert payload["current_message"]["message_id"] == current.message_id
     assert payload["context_budget"]["checkpoint_customer_sources_retained"] == 3
     assert [(turn["metadata"]["source_message_id"], turn["content"]) for turn in payload["recent_conversation"]] == inputs[-3:]
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_checkpoint_keeps_short_delivered_replies_for_current_private_task(tmp_path, backend):
+    """模型须看到确实发给本人的开场提议与玩法追问；旧任务、草稿、群回复和其他收件人不补回。"""
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "delivered-prefix.sqlite3")
+    conversation_id, customer_id = "replied-private", "customer"
+    at = datetime.fromisoformat("2026-11-25T19:00:00+08:00")
+    current = UserMessage(conversation_id, customer_id, "顾客", "红中麻将 有吗",
+                          message_id="short-answer", sent_at=at + timedelta(minutes=10))
+    with using_clock(lambda: at):
+        store.activate_task_context(conversation_id=conversation_id, customer_id=customer_id,
+            trace_id="old", activity_at=at, started_at=at, reason="first_message", force_new=False,
+            archive_previous=False)
+        store.append_assistant_turn(conversation_id, "旧桌已经找到。", "old",
+            metadata={"recipient_id": customer_id, "delivery_status": "delivered"})
+    starting_at = at + timedelta(minutes=1)
+    with using_clock(lambda: starting_at):
+        task, _ = store.activate_task_context(conversation_id=conversation_id, customer_id=customer_id,
+            trace_id="new", activity_at=starting_at, started_at=starting_at, reason="new_goal", force_new=True,
+            archive_previous=True)
+    history = (
+        ("first", "帮我凑一桌", "要晚上吗？", {"recipient_id": customer_id}),
+        ("opening", "晚点都行", "八点开，打到十一点行吗？", {}),
+        ("terms", "行，就按这时间吧", "你想打哪种麻将？", {"recipient_id": customer_id}),
+    )
+    for minute, (trace, text, reply, recipient) in enumerate(history, start=2):
+        sent_at = at + timedelta(minutes=minute)
+        with using_clock(lambda: sent_at):
+            store.append_user_turn(UserMessage(conversation_id, customer_id, "顾客", text,
+                message_id=trace, sent_at=sent_at), trace)
+            store.append_assistant_turn(conversation_id, reply, trace,
+                metadata={"delivery_status": "delivered", **recipient})
+    with using_clock(lambda: at + timedelta(minutes=6)):
+        for reply, trace, metadata in (
+            ("待发话术", "terms", {"delivery_status": "pending_operator_send", "recipient_id": customer_id}),
+            ("别人的私聊", "terms", {"delivery_status": "delivered", "recipient_id": "other"}),
+            ("找不到本人的来源", "orphan", {"delivery_status": "delivered"}),
+            ("群公开回复", "terms", {"delivery_status": "delivered", "recipient_id": customer_id, "is_room": True}),
+            ("被撤回的回复", "terms", {"delivery_status": "delivered", "context_invalidated": True}),
+        ):
+            store.append_assistant_turn(conversation_id, reply, trace, metadata=metadata)
+        store.upsert_conversation_checkpoint(conversation_id=conversation_id, task_context_id=task.task_context_id,
+            summary="摘要漏掉了开场提议和已发的玩法问题。", facts={}, open_questions=[], trace_id="saved-summary")
+
+    builder = AgentContextBuilder(store, ToolGateway(store))
+    with using_clock(lambda: current.sent_at):
+        built = builder.build(current, trace_id="new-turn")
+    payload = json.loads(built.messages[-1]["content"])
+    assert [(turn["role"], turn["content"]) for turn in payload["recent_conversation"]] == [
+        ("user", history[0][1]), ("user", history[1][1]), ("assistant", history[1][2]),
+        ("user", history[2][1]), ("assistant", history[2][2]),
+    ]
+    assert payload["context_budget"]["checkpoint_customer_sources_retained"] == 3
+    assert payload["context_budget"]["checkpoint_delivered_replies_retained"] == 2
 
 
 @pytest.mark.parametrize("gameplay_source", ["none", "retained_customer", "profile"])

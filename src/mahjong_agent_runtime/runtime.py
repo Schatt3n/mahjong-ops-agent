@@ -134,16 +134,31 @@ class AgentRuntime:
             hook_manager=self.hook_manager,
         )
         # 真实 HTTP 链路用独立的短上下文核对写授权，话术审查开关不影响写边界。
-        if isinstance(self.llm_client, OpenAICompatibleAgentClient):
-            config = replace(self.llm_client.config, max_tokens=1200, temperature=0, response_format="json_object")
+        # 支持透传观测/指标包装器（如并发评测的 ObservedLLMClient.delegate），避免包装层导致独立核验器静默缺失。
+        base_http_client = self.llm_client
+        for _ in range(4):
+            if isinstance(base_http_client, OpenAICompatibleAgentClient):
+                break
+            base_http_client = getattr(base_http_client, "delegate", None)
+        if isinstance(base_http_client, OpenAICompatibleAgentClient):
+            # 开启推理模式时思考 token 会占用输出额度；与开场核验对齐到 4096，避免建局/退席 JSON 被截断。
+            auth_max_tokens = 4096 if base_http_client.config.thinking_mode == "enabled" else 1200
+            config = replace(base_http_client.config, max_tokens=auth_max_tokens, temperature=0, response_format="json_object")
             if self.creation_authorization_client is None:
                 self.creation_authorization_client = OpenAICompatibleAgentClient(config)
             if self.table_availability_client is None:
-                self.table_availability_client = OpenAICompatibleAgentClient(config)
+                # 开场核验需要辨别多个钟点的用途，给推理和结构化结论分别留出输出空间。
+                self.table_availability_client = OpenAICompatibleAgentClient(replace(config, max_tokens=4096))
             if self.participation_authorization_client is None:
                 self.participation_authorization_client = OpenAICompatibleAgentClient(config)
-        creation_review_timeout = min(self.llm_timeout_seconds, 45.0) if self.creation_authorization_client else 0.0
-        availability_review_timeout = min(self.llm_timeout_seconds, 20.0) if self.table_availability_client else 0.0
+        # 生产默认 llm_timeout_seconds<=90s 时维持建局 45s、开场/退席 20s 时限；
+        # 调用方显式拉高总时限（>90s，如慢网关评测）时统一放宽至 180s，避免慢响应触发假性核验不可用。
+        elevated = self.llm_timeout_seconds > 90.0
+        creation_cap = 180.0 if elevated else 45.0
+        short_auth_cap = 180.0 if elevated else 20.0
+        creation_review_timeout = min(self.llm_timeout_seconds, creation_cap) if self.creation_authorization_client else 0.0
+        availability_review_timeout = min(self.llm_timeout_seconds, short_auth_cap) if self.table_availability_client else 0.0
+        participation_review_timeout = min(self.llm_timeout_seconds, short_auth_cap)
         self.tool_execution_service = ToolExecutionService(
             store=self.store,
             tool_gateway=self.tool_gateway,
@@ -156,7 +171,7 @@ class AgentRuntime:
             table_availability_client=self.table_availability_client,
             table_availability_timeout_seconds=availability_review_timeout,
             participation_authorization_client=self.participation_authorization_client,
-            participation_authorization_timeout_seconds=min(self.llm_timeout_seconds, 20.0),
+            participation_authorization_timeout_seconds=participation_review_timeout,
         )
         self.action_processor = ActionProcessor(
             llm_client=self.llm_client,

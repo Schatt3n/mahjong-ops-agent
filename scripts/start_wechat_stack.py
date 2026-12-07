@@ -365,6 +365,16 @@ def close_qr(window: subprocess.Popen | None) -> None:
         shutdown_notice("扫码窗口自动关闭失败，请手动关闭。")
 
 
+def open_owner_workspace(url: str) -> None:
+    """服务就绪后打开本机老板工作台，浏览器失败时保留已就绪的服务。"""
+    command = ["open", "-a", "Google Chrome", url] if sys.platform == "darwin" else ["xdg-open", url]
+    try:
+        subprocess.run(command, check=True, timeout=8, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        shutdown_notice(f"未能自动打开老板工作台，请在浏览器访问 {url}")
+
+
 def start_update_check(port: int, token: str) -> Thread | None:
     """按当前运行的 daemon 版本判断是否有新发布，查询故障不影响启动。"""
     if os.getenv("MAHJONG_WECHAT_UPDATE_CHECK", "1") == "0":
@@ -641,7 +651,9 @@ def start(stack: Stack) -> None:
         stack.spawn("微信适配器", [node, ADAPTER])
         stack.wait_ready("微信适配器", lambda: get_json(adapter_port, "/health")[1].get("account_id") == account_id)
 
-    print(f"项目已就绪。控制台 {runtime_url}/", flush=True)
+    workspace_url = f"{runtime_url}/"
+    print(f"项目已就绪。老板工作台 {workspace_url}", flush=True)
+    open_owner_workspace(workspace_url)
     if stack.children:
         print("选择「停止棋牌室运营」，或在启动窗口按 Ctrl-C。", flush=True)
     elif update_check is not None:

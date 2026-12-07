@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Any
 
-from ..models import GameStatus, UserMessage, new_id, now
+from ..models import GameStatus, MessageReference, UserMessage, new_id, now
 from .board_engine import BoardEngine
 from .claim_handler import ClaimHandler
 from .intent_router import L2IntentRouter
@@ -16,7 +16,7 @@ from .models import ChannelSwitch, GroupHandleResult, GroupMessage, RoutingDecis
 from .notify_dispatcher import NotifyDispatcher
 from .rule_engine import L1RuleEngine
 from .semantic_topic_router import SemanticTopicTransportTimeout
-from .topic_context import selected_topic_binding
+from .topic_context import GROUP_TABLE_REPLY, group_table_reply_reference, selected_topic_binding
 from .topic_recovery import (
     execute_group_topic_recovery, group_ingress_key, load_group_topic_recovery,
     protect_group_topic_source, queue_group_topic_recovery,
@@ -192,11 +192,19 @@ class GroupMessageHandler:
         still_private = (latest_identity is not None and latest_identity.can_private_message
                          and latest_identity.customer_id == identity.customer_id
                          and latest_identity.private_conversation_id == identity.private_conversation_id)
+        # 好友群转私委托若因缺少人数/时间等关键信息进入 waiting_user 追问，
+        # 在未设 no_contact 时允许私聊外发追问以继续办理；已完成且无现成可选局的新委托仍保持零外发。
+        can_contact = not getattr(self.store.customers.get(identity.customer_id), "no_contact", False)
         can_deliver = still_private and result.status in {"completed", "waiting_user"} and (
             decision["intent"] not in {"delegate", "create"}
             or decision["goal_relation"] == "continue"
-            or (not getattr(self.store.customers.get(identity.customer_id), "no_contact", False)
-                and any(self._live_option(tool) for tool in result.tool_results))
+            or (
+                can_contact
+                and (
+                    result.status == "waiting_user"
+                    or any(self._live_option(tool) for tool in result.tool_results)
+                )
+            )
         )
         delivery_id = ""
         if can_deliver and result.final_reply and self._prepare_delivery(result):
@@ -262,9 +270,51 @@ class GroupMessageHandler:
                 metadata["agent_wechat_event_cursor"] = msg.metadata.get("agent_wechat_event_cursor")
             if "native_reply_source" in msg.metadata:
                 metadata["native_reply_source"] = msg.metadata["native_reply_source"]
-            self.messenger.send_group_message(msg.room_id, reply, metadata=metadata)
+            outbound_id = self.messenger.send_group_message(msg.room_id, reply, metadata=metadata)
+            self._save_group_table_reply(msg, message, result, outbound_id)
         return GroupHandleResult(action="agent_loop", reply=reply,
                                  detail={"topic_routing": routing.topic_routing})
+
+    def _save_group_table_reply(self, msg, message, result, outbound_id):
+        """将已审查且实际交付的单桌回复绑定外部消息号，不保存模型猜测的局号。"""
+        if (not isinstance(outbound_id, str) or not outbound_id or outbound_id == msg.message_id
+                or outbound_id.startswith(("suppressed:", "wechaty_out_", "simulation-output:"))):
+            return
+        confirm = getattr(self.messenger, "confirmed_group_reply_id", None)
+        if callable(confirm):
+            if not confirm(msg.room_id, outbound_id):
+                return
+        elif msg.channel.split(":", 1)[0] == "wechaty":
+            # 微信适配器可能返回本地来源编号，只有明确的实际平台消息号可被引用。
+            return
+        from ..customer_visible_review import CUSTOMER_VISIBLE_CONTENT_REVIEW_TOOL_NAME, customer_visible_content_review_approved
+        from ..domains.delivered_game_offer import seat_facts_for_reply
+
+        review = next((tool for tool in reversed(result.tool_results)
+                       if tool.name == CUSTOMER_VISIBLE_CONTENT_REVIEW_TOOL_NAME
+                       and tool.result.get("review_scope") == "reply_to_user"), None)
+        if review is None or not customer_visible_content_review_approved(review):
+            return
+        items = review.result.get("items") or []
+        if (len(items) != 1 or items[0].get("recipient_id") != message.sender_id
+                or items[0].get("text") != result.final_reply):
+            return
+        facts = items[0].get("seat_claim_evidence") or []
+        if len(facts) != 1 or facts[0].get("reply_table_reference_verified") is not True:
+            return
+        current = seat_facts_for_reply(self.store, message, [], trace_id=result.trace_id)
+        if len(current) != 1 or current[0].get("game_id") != facts[0].get("game_id"):
+            return
+        existing = self.store.resolve_message_reference(conversation_id=msg.conversation_id, message_id=outbound_id)
+        if existing is not None and existing.conversation_id == msg.conversation_id:
+            return
+        self.store.register_message_reference(MessageReference(
+            message_id=outbound_id, conversation_id=msg.conversation_id, business_ref_type=GROUP_TABLE_REPLY,
+            business_ref_id=current[0]["game_id"], text=result.final_reply, channel=msg.channel,
+            recipient_id=msg.room_id, created_at=self.clock(),
+            metadata={"room_id": msg.room_id, "source_message_id": msg.message_id,
+                      "source_trace_id": result.trace_id, "reference_role": "transport_response"},
+        ))
 
     def _prepare_delivery(self, result) -> bool:
         """调用通道交付栅栏前，先在业务入口确认本轮确实需要发送。"""
@@ -280,6 +330,9 @@ class GroupMessageHandler:
         }
         if not private:
             metadata.update(room_id=msg.room_id, reply_constraints=routing.reply_constraints.to_dict())
+            if group_table_reply_reference(self.store, channel=msg.channel, room_id=msg.room_id,
+                    conversation_id=msg.conversation_id, message_id=msg.quoted_message_id, at=msg.sent_at) is not None:
+                metadata["group_table_reply_quote_id"] = msg.quoted_message_id
         return UserMessage(conversation_id=conversation_id, sender_id=customer_id, sender_name=msg.sender_name,
                            text=msg.text, message_id=msg.message_id, sent_at=msg.sent_at, metadata=metadata)
 

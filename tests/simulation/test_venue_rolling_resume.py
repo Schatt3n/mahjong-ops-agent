@@ -60,6 +60,10 @@ def test_resume_reuses_original_actors_and_receipt_if_interrupted_after_sending(
     assert report["status"] == "passed", report
     assert report["runtime_limits"] == limits
     assert report["initial_contacts"]["initial_archive_messages"] == 0
+    assert report["initial_contacts"]["initial_business_rows"] == {
+        "games": 0, "waiting_demands": 0, "invite_drafts": 0, "outbound_message_drafts": 0,
+        "scheduled_tasks": 0, "room_reservations": 1,
+    }
     assert (run / "personas.json").read_bytes() == original_roster
     stored = journal.get(interrupted["event_id"])
     assert stored.result["delivery_deduplicated"] and stored.decision == interrupted["decision"]

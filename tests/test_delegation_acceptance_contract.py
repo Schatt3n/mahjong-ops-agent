@@ -12,6 +12,7 @@ import sys
 import pytest
 
 from mahjong_agent_runtime import AgentAction, AgentContextBuilder, CustomerProfile, InMemoryAgentStore, SQLiteAgentStore, ToolCall, ToolGateway, UserMessage
+from mahjong_agent_runtime.customer_visible_contract import customer_visible_text_contract_violations
 from mahjong_agent_runtime.customer_visible_review import build_reply_self_review_payload
 from mahjong_agent_runtime.domains.query_contract import game_query_strategy_contract
 from mahjong_agent_runtime.models import now
@@ -80,6 +81,85 @@ def test_delegation_scope_contract_is_shared_and_does_not_require_specific_invit
     service = review['customer_service_review_contract']
     assert service.get('existing_delegation_must_not_be_reset_to_proposal') is True
     assert service.get('missing_execution_requires_replan_not_textual_acknowledgement') is True
+
+
+@pytest.mark.parametrize('hide_create', [False, True])
+def test_review_gets_only_the_same_turn_business_write_catalog(hide_create):
+    """工具目录来自后端，未提供的动作不能被审查当成已获准或可执行。"""
+    message, _ = review_payload()
+    store = InMemoryAgentStore()
+    gateway = ToolGateway(store)
+    if hide_create:
+        del gateway.tools['create_game']
+    built = AgentContextBuilder(store, gateway).build(message, trace_id='review-execution-catalog')
+    _, payload = review_payload(context_update={'available_tools': built.payload['available_tools']})
+    evidence = payload['action_boundary']['action_execution_evidence']
+    tools = evidence['offered_write_tools']
+    assert ('create_game' in tools) is not hide_create
+    assert 'create_invite_drafts' in tools
+    assert 'search_current_games' not in tools and 'record_badcase' not in tools
+    assert evidence.keys() == {'offered_write_tools'}
+    rules = payload['semantic_fidelity_contract']['rules']
+    assert any('收录仅表示可提案' in rule and '确无可执行的同目标路径' in rule for rule in rules)
+    assert any('本轮有可执行路径' in rule and '以 delegation_not_advanced 拒绝' in rule for rule in rules)
+
+
+def test_review_distinguishes_empty_catalog_from_missing_or_malformed_catalog_and_other_recipient():
+    """只有完整同轮目录可证明写入口未提供，另一收件人的评审不接收本人能力。"""
+    _, known = review_payload(context_update={'available_tools': []})
+    assert known['action_boundary']['action_execution_evidence'] == {'offered_write_tools': []}
+    for _, payload in (
+        review_payload(),
+        review_payload(context_update={'available_tools': [{'name': 'create_game'}]}),
+        review_payload(scope='tool_message', recipient='candidate', context_update={'available_tools': []}),
+        review_payload(recipient='candidate', context_update={'available_tools': []}),
+    ):
+        assert 'action_execution_evidence' not in payload.get('action_boundary', {})
+
+
+def test_action_execution_evidence_is_internal_but_can_be_explained_in_plain_language():
+    """拦截专用字段，同时保留可以对顾客如实说明的办理情况。"""
+    for field in ('action_execution_evidence', 'offered_write_tools', 'blocked_before_execution'):
+        assert 'internal_recruitment_metadata.identifier' in customer_visible_text_contract_violations(field)
+    assert not customer_visible_text_contract_violations('这桌还没给你排上。')
+
+
+def test_review_projects_a_real_create_rejection_without_raw_validation_metadata():
+    """正式写入前拒绝只证明一次未执行，已获委托与同轮可执行路径仍须独立复核。"""
+    message, _ = review_payload()
+    store = InMemoryAgentStore()
+    gateway = ToolGateway(store)
+    call = ToolCall('create_game', {
+        'organizer_id': message.sender_id, 'organizer_name': message.sender_name,
+        'requirement': {'game_type': 'national_standard_mahjong', 'stake': '1'},
+    })
+    rejected = gateway.execute(call, trace_id='review-execution-block',
+        conversation_id=message.conversation_id, sender_id=message.sender_id, sender_name=message.sender_name,
+        step_index=1, source_message_id=message.message_id,
+        message_reference_contract={'game_creation_authorization': 'unconfirmed'})
+    assert rejected.called is False and rejected.allowed is False
+    assert rejected.result['validation_error']['code'] == 'create_game_authorization_required'
+    assert not rejected.state_transitions and not store.games
+
+    row = rejected.to_dict()
+    row['result']['validation_error']['private_detail'] = '不可转发的核验诊断'
+    catalog = gateway.tool_specs_for_prompt()
+    _, payload = review_payload(context_update={'available_tools': catalog, 'turn_tool_evidence': [row]})
+    evidence = payload['action_boundary']['action_execution_evidence']
+    assert 'create_game' in evidence['offered_write_tools']
+    assert evidence['blocked_before_execution'] == [{'tool': 'create_game', 'reason': '本次建局授权未核验'}]
+    assert 'validation_error' not in payload['turn_tool_evidence'][0]['result']
+    assert '不可转发的核验诊断' not in json.dumps(payload, ensure_ascii=False)
+
+    for _, not_current in (
+        review_payload(context_update={'available_tools': catalog, 'previous_tool_results': [row]}),
+        review_payload(context_update={'available_tools': catalog, 'turn_tool_evidence': [{**row, 'called': True}]}),
+        review_payload(context_update={'available_tools': catalog, 'turn_tool_evidence': [{**row, 'deduplicated': True}]}),
+        review_payload(context_update={'available_tools': catalog, 'turn_tool_evidence': [{
+            **row, 'result': {'validation_error': {'code': 'unknown_failure'}},
+        }]}),
+    ):
+        assert 'blocked_before_execution' not in not_current['action_boundary']['action_execution_evidence']
 
 
 def test_empty_inventory_strategy_checks_user_scope_before_offering_a_new_service():

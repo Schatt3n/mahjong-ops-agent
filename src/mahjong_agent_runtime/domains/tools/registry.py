@@ -31,6 +31,7 @@ from .schemas import (
     requesting_party_schema,
     requirement_schema,
     requirement_patch_schema,
+    stake_range_schema,
 )
 from .search_tools import (
     canonical_search_current_games_arguments,
@@ -94,12 +95,77 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
         request_board_candidate_confirmation,
         request_board_stake_confirmation,
     )
-    from ...late_arrival import record_late_arrival_decision, request_late_arrival
+    from ...group_chat.smoke_confirmation import record_table_smoke_answer, request_table_smoke_confirmation
+    from ...late_arrival import (
+        TABLE_ETA_REMINDER_CONDITIONS, record_late_arrival_decision, request_late_arrival, schedule_table_eta_reminder,
+    )
+    from ..table_condition_negotiation import (
+        ANSWER_TABLE_CONDITION, CANCEL_TABLE_CONDITION, REQUEST_TABLE_CONDITION,
+        cancel_table_condition_negotiation, record_table_condition_decision, request_table_condition_negotiation,
+    )
 
     return {
+        REQUEST_TABLE_CONDITION: ToolDefinition(
+            REQUEST_TABLE_CONDITION,
+            "本人明确想跟同一桌商量改变开场、玩法、档位、烟况或时长时登记提议。先按原条件查到唯一原桌。"
+            "只传本人实际提议的变化。proposed_conditions.start_time 是须含日期和偏移的 ISO 开场时点，不能用到店估计代替。"
+            "由后端逐位联系在席参与方，独立核验本人是代问还是明确按此条件参加。排队不等于已发，"
+            "同意收齐前保留原桌，申请人已有明确参加授权时才可在最后一位同意后同时变更条件和确认一席。",
+            "medium", "state_write",
+            {"type": "object", "required": ["game_id", "proposed_conditions"], "additionalProperties": False,
+             "properties": {"game_id": non_empty_string, "proposed_conditions": {
+                 "type": "object", "minProperties": 1, "additionalProperties": False, "properties": {
+                     "start_time": non_empty_string, "game_type": non_empty_string,
+                     "stake": {"type": "number", "exclusiveMinimum": 0}, "stake_range": stake_range_schema,
+                     "cap_score": {"type": "number", "exclusiveMinimum": 0},
+                     "smoke_preference": {"type": "string", "enum": ["no_smoking", "smoking", "any"]},
+                     "duration_hours": {"type": "number", "exclusiveMinimum": 0, "maximum": 24},
+                 },
+             }}},
+            partial(request_table_condition_negotiation, store), retry_no_effect_failures=True,
+        ),
+        ANSWER_TABLE_CONDITION: ToolDefinition(
+            ANSWER_TABLE_CONDITION,
+            "记录本人对 pending_table_condition_questions 中已实际送达的这一版桌况提议的明确答复。"
+            "将该条的 question_task_id 原样写入同名参数，evidence_message_id 是本轮本人消息的 ID，decision 只用 accepted 或 declined。"
+            "先记录对这份提议的明确表态。明确拒绝后又发问或另提方案，仍登记拒绝。来话中还有独立问题或委托时，按各自证据和权限继续处理。"
+            "仅追问、只补充仍待确认的条件，或还不清楚在答哪份提议时，保留待答；别替对方选择同意或拒绝。"
+            "后端收齐适用的本人答复后核对原桌、授权和容量，才决定是否改条件和确认新席。",
+            "medium", "state_write",
+            {"type": "object", "required": ["question_task_id", "decision", "evidence_message_id"],
+             "additionalProperties": False, "properties": {
+                 "question_task_id": non_empty_string, "evidence_message_id": non_empty_string,
+                 "decision": {"type": "string", "enum": ["accepted", "declined"]},
+             }},
+            partial(record_table_condition_decision, store),
+        ),
+        CANCEL_TABLE_CONDITION: ToolDefinition(
+            CANCEL_TABLE_CONDITION,
+            "当前申请人本人明确撤销或替换这次还在协商的提议时，停止原提议。"
+            "只用 current_table_condition_requests 中本人的 proposal_id。只问进展、另查或闲聊不表示撤销。"
+            "停止旧提议不会释放已经确认的原席，也不会给新桌报名。",
+            "medium", "state_write",
+            {"type": "object", "required": ["proposal_id"], "additionalProperties": False,
+             "properties": {"proposal_id": non_empty_string}},
+            partial(cancel_table_condition_negotiation, store),
+        ),
+        "schedule_table_eta_reminder": ToolDefinition(
+            "schedule_table_eta_reminder",
+            "仅当顾客本人明确请你在本人估计到店时，按条件私聊提醒同一原桌的桌况时使用。"
+            "先按原桌条件实际查到唯一一桌，再填本人明确说的带时区 ISO 到店时间。"
+            "condition=not_ready 表示人没凑齐，no_seat 表示届时不能确认还有可参加的位，"
+            "not_ready_or_no_seat 表示顾客明确要求任一情形提醒。只安排一次，不占席、不要求同桌等候，"
+            "不猜提醒条件或提前承诺实际发送。",
+            "medium", "state_write",
+            {"type": "object", "required": ["game_id", "arrival_at", "condition"], "additionalProperties": False,
+             "properties": {"game_id": non_empty_string, "arrival_at": non_empty_string,
+                            "condition": {"type": "string", "enum": list(TABLE_ETA_REMINDER_CONDITIONS)}}},
+            partial(schedule_table_eta_reminder, store), retry_no_effect_failures=True,
+        ),
         "request_late_arrival": ToolDefinition(
             "request_late_arrival",
-            "顾客希望按本人明确表达的晚到时间参加一张现成桌时，登记向该桌相关报名联系人确认。"
+            "顾客尚未在原桌占座、明确问能否按本人说明的到店时间搭一张仍在招募的现成桌时，登记向该桌相关报名联系人确认。"
+            "该桌可以有固定开场，也可以是人齐开且开场未定；若有固定开场，本工具用于需要协调的晚到。"
             "只能使用本轮查到的原桌及本人实际提供的未来到店时间，arrival_at 必须是带时区的完整 ISO 时间。"
             "顾客只说稍晚一点时先问大概几点，不猜分钟。本人已给出具体估计时保留大概或左右的含义。"
             "后端按桌况选择收件人与通道。只登记核实和回告责任，排队不代表已送达或已占座，不会改整桌开场。",
@@ -149,6 +215,29 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
             partial(request_board_stake_confirmation, store),
             retry_no_effect_failures=True,
         ),
+        "request_table_smoke_confirmation": ToolDefinition(
+            "request_table_smoke_confirmation",
+            "本人私聊明确请店家向指定原桌代问烟况，且本轮按原条件查到唯一一张桌时调用。"
+            "只问店家是否无烟或表达个人偏好时不调用。收件人和频道由后端按同桌与私聊权限确定。"
+            "同桌同请求去重，排队不等于已送达或有答案，不更新桌况或占座。",
+            "medium", "state_write",
+            {"type": "object", "required": ["game_id"], "additionalProperties": False,
+             "properties": {"game_id": non_empty_string}},
+            partial(request_table_smoke_confirmation, store), retry_no_effect_failures=True,
+        ),
+        "record_table_smoke_answer": ToolDefinition(
+            "record_table_smoke_answer",
+            "登记本人对 pending_table_smoke_questions 中真实已收到的原桌问题给出的当前答复。"
+            "必须引用本轮实际来话，区分无烟、有烟或未定。只更新这次征询，不修改局况、席位或参与者。"
+            "收齐回告也要等真实交付。",
+            "medium", "state_write",
+            {"type": "object", "required": ["question_task_id", "answer", "evidence_message_id"],
+             "additionalProperties": False, "properties": {
+                 "question_task_id": non_empty_string, "evidence_message_id": non_empty_string,
+                 "answer": {"type": "string", "enum": ["no_smoking", "smoking", "unknown"]},
+             }},
+            partial(record_table_smoke_answer, store),
+        ),
         "request_board_candidate_confirmation": ToolDefinition(
             "request_board_candidate_confirmation",
             "在本人私聊明确请求协商性别软偏好时，安排问档位已知的自招局桌主能否补位。"
@@ -175,8 +264,8 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
         "schedule_follow_up": ToolDefinition(
             "schedule_follow_up", "保存当前目标的有限复查计划；due_at至少在当前60秒以后，due_at不晚于expires_at且expires_at在当前24小时内。到期重新判断，不保证执行个人退出；明确最晚等待退出用set_participation_deadline。客户自己会联系或无需再跟进时不调用。",
             "medium", "state_write", {"type": "object", "required": ["goal", "waiting_for", "due_at", "expires_at"], "additionalProperties": False,
-            "properties": {"goal": non_empty_string, "waiting_for": {"type": "string", "enum": ["customer", "players", "commitment"]},
-                           "due_at": non_empty_string, "expires_at": non_empty_string, "review_budget": {"type": "integer", "minimum": 1, "maximum": 3}}},
+            "properties": {"goal": non_empty_string, "waiting_for": {"type": "string", "enum": ["customer", "players", "commitment"], "description": "等待对象：稍后复查是否有合适现成局/牌友用 players；等当前顾客答复/补条件用 customer；等已约事项履约或出发确认用 commitment。"},
+                           "due_at": {**non_empty_string, "description": "带时区 ISO 到期时刻；顾客指定相对时长（如五分钟后）时，严格按当前来话时刻 sent_at 精确加上对应分钟数，不要错加。"}, "expires_at": non_empty_string, "review_budget": {"type": "integer", "minimum": 1, "maximum": 3}}},
             partial(schedule_follow_up, store)),
         "cancel_follow_up": ToolDefinition(
             "cancel_follow_up", "客户回答、取消、改目标或无需再跟进时结束当前目标的复查。", "medium", "state_write",
@@ -230,7 +319,7 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
             "read_only",
             {"type": "object", "required": ["requirement"], "additionalProperties": False, "properties": {
                 "requirement": query_requirement_schema, "limit": {"type": "integer", "minimum": 1, "maximum": 20},
-                "include_nearby": {"type": "boolean", "description": "开局区间附带临近选项。顾客明确要求只看区间内或两侧都是硬界限时传 false。"},
+                "include_nearby": {"type": "boolean", "description": "开局区间附带±30分钟临近选项，默认 true（直接省略即可）；顾客说具体钟点（如约6点半）查现成桌时须保持默认以查看临近可拼桌，仅在顾客明确给出最早到店硬下界或明确不看区间外时间时才传 false。"},
                 "lookup_scope": {"type": "string", "enum": ["specific_table", "personal"],
                                  "description": "同轮既问原桌又要另找时，每次查局必填。specific_table 只定位原桌，personal 只按顾客条件另找。"},
             }},
@@ -263,12 +352,11 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
         ),
         "register_waiting_demand": ToolDefinition(
             "register_waiting_demand",
-            "当前没有匹配局且客户明确愿意等待时，将需求登记到等待列表；有合适局时系统会主动通知并再次征求客户确认。登记不代表客户已加入任何局。",
+            "客户明确请店家有合适的局就主动通知时登记候补。已有明确通知委托可直接登记，无需先证明全场没有合适桌。未表达烟况或精准时段可省略；只想找别桌时可排除本人已看到且明确拒绝的局。跨日候补须先确认开场范围。登记不代表已经通知或占席。",
             "medium",
             "state_write",
             {
                 "type": "object",
-                "required": ["smoke_preference", "time_preference"],
                 "anyOf": [{"required": ["stake"]}, {"required": ["stake_range"]}],
                 "additionalProperties": False,
                 "properties": {
@@ -282,19 +370,32 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
                         "type": "string",
                         "enum": ["烟", "无烟", "不限"],
                     },
-                    "time_preference": non_empty_string,
+                    "time_preference": {
+                        "type": "string", "minLength": 1,
+                        "description": "客户说的相对时段；未给具体范围时不猜钟点，使用当日有效期。",
+                    },
+                    "preferred_duration_hours": {
+                        "type": "number", "exclusiveMinimum": 0, "maximum": 24,
+                        "description": "期望收到通知的桌局时长。个人偏好只供候补匹配，不写进任何现有局。",
+                    },
+                    "excluded_game_id": {
+                        "type": "string", "minLength": 1,
+                        "description": "本人刚明确排除的已知牌局，只对本次候补查询生效。",
+                    },
+                    "start_time_range": query_requirement_schema["properties"]["start_time_range"],
                     "extra_constraints": {
                         "type": "array",
                         "items": {"type": "string"},
                     },
-                    "expires_at": {"type": "string"},
+                    "expires_at": {"type": "string",
+                                   "description": "带时区的候补失效时点。有 start_time_range 时默认取区间末端，可指定较早的通知截止。"},
                 },
             },
             partial(register_waiting_demand, store),
         ),
         "cancel_waiting_demand": ToolDefinition(
             "cancel_waiting_demand",
-            "客户明确表示算了、不打了或不再等待时，取消其本人当前会话中的等待需求。后端按鉴权身份限制范围。",
+            "客户明确撤销本人某项候补通知时，用该项 demand_id 取消；明确撤销本人的全部候补才可省略 ID。拒绝某一桌或说自己等一等，不撤销独立的匹配通知。后端按鉴权身份限制范围。",
             "medium",
             "state_write",
             {
@@ -331,7 +432,7 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
         ),
         "join_game": ToolDefinition(
             "join_game",
-            "把当前已鉴权客户加入指定局。仅用于客户明确接受/确认参加；后端原子校验容量、跨局冲突和状态机，并写入独立参与者表。拒绝、协商、未回复仍使用 record_candidate_reply。",
+            "把当前已鉴权客户加入指定局。仅用于本人明确确认参加；后端原子校验容量、跨局冲突和状态机，并写入独立参与者表。",
             "medium",
             "state_write",
             {
@@ -349,7 +450,9 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
         ),
         "create_invite_drafts": ToolDefinition(
             "create_invite_drafts",
-            "创建待审批邀约草稿。只生成草稿，不代表已发送。候选人文本仅写时间、玩法、档位、烟况等获准公共条件及参加征询，不写其他人身份、还邀请了谁或人数缺口，遵守现有候选人可见合同。未来局在recruitment_opens_at之前拒绝；不要通过改话术绕过。",
+            "创建待审批邀约草稿。只生成草稿，不代表已发送。候选人文本仅写时间、玩法、档位、烟况等获准公共条件及参加征询。"
+            "同桌已有约定时长时，私邀必须明确带上；个人时长偏好和系统预计散场不算。"
+            "不写其他人身份、还邀请了谁或人数缺口。未来局在recruitment_opens_at之前拒绝；不要通过改话术绕过。",
             "medium",
             "draft_write",
             {
@@ -405,7 +508,14 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
         ),
         "record_candidate_reply": ToolDefinition(
             "record_candidate_reply",
-            "记录某个局里客户/候选人本轮发生的参与状态或代表座位数变化，并推进受控状态。status 可表示 accepted/confirmed/arrived/declined/negotiating/no_reply。negotiating/no_reply 只用于尚未占座的候选人；已占座的人商量到店或开场时间时不改变参与状态，明确拒绝或退出才记录 declined。记忆写入不能代替本工具。若 active_games 中该客户已经是相同状态且座位数没有变化，不要重复调用。若客户表示“我这边两个人/我们3个”，模型必须把代表座位数写入 seat_count。",
+            "记录本轮对已送达邀约的明确答复，或已有参与状态、代表座位数的变化。"
+            "已核实本人明确拒绝已送达的同桌邀约时，先记录 declined 再回复，即使本人从未占席。"
+            "拒邀只结清这份邀约。本人明确拒绝按原桌现行条件参加或明确退出时，才处理本人已有席位。"
+            "只拒绝条件变更或另一桌时，保留原席位。以实际工具回执为准。"
+            "不另找只停止为该人找另一桌，原桌其余顾客的招募委托仍有效。"
+            "status 可表示 accepted/confirmed/arrived/declined/negotiating/no_reply。negotiating/no_reply 只用于尚未占座的候选人。"
+            "已占座的人商量到店或开场时间时不改变参与状态。记忆写入不能代替本工具。"
+            "已有状态和所代表席位均没变化时不重复记录。明确代表多人时用 seat_count 记录实际人数。",
             "medium",
             "state_write",
             {
@@ -449,7 +559,7 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
         ),
         "record_user_memory": ToolDefinition(
             "record_user_memory",
-            "记录用户表达的当前任务约束和待确认长期画像候选。当前任务约束会立即影响查现有局和找候选人；实际隔离以当前 task_context_id 为准，scope 标签不授权跨任务承诺，也不代表已实现对应日历到期。长期画像候选只进入待审核队列，不直接改客户画像，也不代替当前局状态写入。",
+            "记录用户表达的当前任务约束和待确认长期画像候选。新表达且会影响已授权撮合的任务约束，先记录再查局或找候选人；记录不产生下游授权。实际隔离以当前 task_context_id 为准，scope 标签不授权跨任务承诺，也不代表已实现对应日历到期。长期画像候选只进入待审核队列，不直接改客户画像，也不代替当前局状态写入。",
             "medium",
             "state_write",
             memory_schema,

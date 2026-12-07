@@ -13,13 +13,15 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from mahjong_agent_runtime.domains.context_builders.contracts import planning_contract  # noqa: E402
+from mahjong_agent_runtime.domains.tools.shared import CANDIDATE_REPLY_NEXT_STEP_POLICIES  # noqa: E402
 from mahjong_agent_runtime.customer_visible_contract import (  # noqa: E402
     FORBIDDEN_CUSTOMER_SERVICE_PHRASES,
     FORBIDDEN_INTERNAL_IDENTIFIERS,
     INTERNAL_ENUM_EXAMPLES,
     PREFERRED_CANDIDATE_INVITE_PHRASES,
-    PREFERRED_OPERATION_ACK_PHRASES,
     PREFERRED_REQUESTER_CURRENT_GAME_PHRASES,
+    customer_visible_text_contract_violations,
 )
 
 
@@ -47,28 +49,22 @@ def verify_text_contains(path: Path, fragments: tuple[str, ...], *, label: str) 
 
 
 def verify_prompts() -> list[ContractViolation]:
-    """校验专用泄露边界及通用话题原则，不再要求提示词传播泛技术禁词。"""
+    """校验审查合同入口、专用标识的末端拦截和自然对客边界。"""
     self_review = PROMPT_DIR / "agent_runtime_reply_self_review.md"
     casual_chat = PROMPT_DIR / "wechaty_casual_chat_reply.md"
     text_generation = PROMPT_DIR / "customer_visible_text_generation.md"
     system_prompt = PROMPT_DIR / "agent_runtime_system.md"
 
     violations: list[ContractViolation] = []
-    violations.extend(
-        verify_text_contains(
-            self_review,
-            FORBIDDEN_INTERNAL_IDENTIFIERS,
-            label="internal identifier boundary",
-        )
-    )
-    violations.extend(
-        verify_text_contains(
-            self_review,
-            ("普通技术", "真实泄露", "凭证", "当前话题"),
-            label="semantic topic and disclosure boundary",
-        )
-    )
-    violations.extend(verify_text_contains(self_review, INTERNAL_ENUM_EXAMPLES, label="internal enum example"))
+    violations.extend(verify_text_contains(
+        self_review, ("`semantic_fidelity_contract`", "`review_contract`"), label="runtime review contract",
+    ))
+    for marker in (*FORBIDDEN_INTERNAL_IDENTIFIERS, *INTERNAL_ENUM_EXAMPLES):
+        if not customer_visible_text_contract_violations(marker):
+            violations.append(ContractViolation(
+                path=SRC / "mahjong_agent_runtime/customer_visible_contract.py",
+                message=f"runtime disclosure filter allowed internal identifier: {marker!r}",
+            ))
 
     violations.extend(
         verify_text_contains(
@@ -101,20 +97,21 @@ def verify_prompts() -> list[ContractViolation]:
         )
     )
 
-    violations.extend(
-        verify_text_contains(
-            system_prompt,
-            ("可以不/可以吗", "打吗？", "来吗？", "不要用客服腔或平台腔"),
-            label="main prompt style boundary",
-        )
-    )
-    violations.extend(
-        verify_text_contains(
-            system_prompt,
-            PREFERRED_OPERATION_ACK_PHRASES,
-            label="main prompt operation ack phrase",
-        )
-    )
+    # 对客正文保持通用店家口吻。具体可用表达分布在规划、成功工具回执及独立话术层。
+    final_reply = planning_contract()["tool_selection_hints"]["final_customer_reply"]
+    for fragment in ("最终短回复", "不绑定唯一句式"):
+        if fragment not in final_reply:
+            violations.append(ContractViolation(
+                path=SRC / "mahjong_agent_runtime/domains/context_builders/contracts.py",
+                message=f"missing direct reply guidance: {fragment!r}",
+            ))
+    for status in ("accepted", "confirmed"):
+        acknowledgement = CANDIDATE_REPLY_NEXT_STEP_POLICIES[status]["instruction"]
+        if "minimal acknowledgement" not in acknowledgement:
+            violations.append(ContractViolation(
+                path=SRC / "mahjong_agent_runtime/domains/tools/shared.py",
+                message=f"missing acknowledgement guidance for {status}",
+            ))
     for path in (system_prompt, self_review, casual_chat, text_generation):
         text = path.read_text(encoding="utf-8")
         for obsolete in ("或者自然转回打牌", "或者直接转回打牌", "即使用户原文里出现 AI",
@@ -131,7 +128,7 @@ def main() -> int:
         for violation in violations:
             print(f"  {violation.format()}", file=sys.stderr)
         return 1
-    print("PASS customer-visible contract: prompts share the runtime boundary terms")
+    print("PASS customer-visible contract: prompt bindings and runtime disclosure checks")
     return 0
 
 

@@ -9,6 +9,7 @@ from mahjong_agent_runtime import (
     CustomerProfile,
     InMemoryAgentStore,
     InMemoryTraceRecorder,
+    StaticAgentClient,
     ToolCall,
     ToolGateway,
     ToolResult,
@@ -179,14 +180,19 @@ def test_runtime_rejects_premature_completion_and_resumes_recruitment() -> None:
     store = _seeded_store()
     trace = InMemoryTraceRecorder()
     client = _PrematureCompletionClient(store)
-    runtime = AgentRuntime(llm_client=client, store=store, trace_recorder=trace)
+    authorizer = StaticAgentClient([json.dumps({
+        "scope": "create", "customer_ref": 1, "shop_offer_ref": None,
+        "party_seat_evidence": {"seat_count": 3, "customer_ref": 1, "quote": "我们仨"},
+    }, ensure_ascii=False)])
+    runtime = AgentRuntime(llm_client=client, store=store, trace_recorder=trace,
+                           creation_authorization_client=authorizer)
 
     result = runtime.handle_user_message(
         UserMessage(
             conversation_id="runtime_continuation",
             sender_id="zhang",
             sender_name="张哥",
-            text="杭麻一块无烟371，人齐开，帮我组",
+            text="我们仨，杭麻一块无烟371，人齐开，帮我组",
             message_id="msg_runtime_continuation",
         ),
         trace_id="trace_runtime_continuation",

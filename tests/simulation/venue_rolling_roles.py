@@ -12,13 +12,14 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from threading import Lock
 
+from mahjong_agent_runtime.group_chat.topic_context import group_table_reply_reference
 from mahjong_agent_runtime.models import GameStatus, using_clock
 
 from .venue_acceptance import _delivered_replies, assess_pending_handling
 from .venue_actors import COMPANION_ACTION_STAGES, ActorContext, ModelActor
 from .venue_channel import AGENT_ID, MessageEnvelope
 from .venue_dialogues import _live_actor_action, _model_failure
-from .venue_judging import ROLLING_REVIEW_INSTRUCTIONS, review_dialogue, shop_reply_verdicts
+from .venue_judging import ROLLING_REVIEW_INSTRUCTIONS, audit_public_seat_counts, review_dialogue, shop_reply_verdicts
 from .venue_role_journal import ROLE_REPLY_DELAY, RoleEvent, VenueRoleJournal
 from .venue_rolling_board import VenueRollingBoard
 from .venue_rolling_companions import TABLE_COMPANION_WAKE, VenueRollingCompanions
@@ -436,6 +437,8 @@ class VenueRollingRoles:
             staged.write_text(json.dumps(plan, ensure_ascii=False) + "\n", encoding="utf-8")
             staged.replace(plan_path)
         previous_world_actor = None
+        existing_weather = {(event.actor_id, event.kind, event.origin_id): event.details
+                            for event in self.journal.events() if event.kind in _WORLD_WAKES}
         for index, disturbance in enumerate(("rain", "traffic")):
             day = self.start_at + timedelta(days=index)
             candidates = []
@@ -455,10 +458,14 @@ class VenueRollingRoles:
             person, weather_at = min(candidates, key=lambda pair: (pair[0].sender_id == previous_world_actor,
                 self._attention_rank(f"world:{day.date().isoformat()}", pair[0].sender_id)))
             previous_world_actor = person.sender_id
-            private = self.world.role_event(person, disturbance, weather_at,
-                scheduled_start=weather_at + timedelta(minutes=10) if disturbance == "traffic" else None)
-            self.journal.enqueue(actor_id=person.sender_id, kind=disturbance, origin_id=day.date().isoformat(),
-                                 due_at=weather_at, details=private["details"])
+            origin = day.date().isoformat()
+            details = existing_weather.get((person.sender_id, disturbance, origin))
+            if details is None:
+                private_kind = "traffic_conditions" if disturbance == "traffic" else disturbance
+                details = self.world.role_event(person, private_kind, weather_at)["details"]
+            # 恢复时沿用已存档的天气事实，同时由账本继续核对触发时点和来源。
+            self.journal.enqueue(actor_id=person.sender_id, kind=disturbance, origin_id=origin,
+                                 due_at=weather_at, details=details)
 
     def _restore_wakes(self) -> None:
         """从已有事件恢复私人状态与当日预算，进程中断不会重新分配注意力。"""
@@ -536,18 +543,36 @@ class VenueRollingRoles:
                 return tuple(dict.fromkeys((*targets, *partners, sender))), sender
         return (*targets, *partners), partners[0] if partners and event.kind == "timer" else None
 
+    def _arrival_receipt(self, event: RoleEvent, history: list[dict]) -> datetime | None:
+        """只用这次签到唤醒的本人实际收件。其他消息和未送达的安排不能作为行程时间依据。"""
+        table_room = event.details.get("table_room_id")
+        route = ("group", table_room) if table_room else ("private", event.actor_id)
+        receipt = next((row for row in history if row["message_id"] == event.caused_by and row["sender_id"] == AGENT_ID
+                        and row["direction"] == "outbound" and (row["kind"], row["recipient_id"]) == route), None)
+        return datetime.fromisoformat(receipt["sent_at"]) if receipt is not None else None
+
     def _plan(self, event: RoleEvent) -> RoleEvent:
         """角色只看自己的日程、可见消息和真实来源；已决定的动作必须复用。"""
         if event.decision is not None:
             return event
         person = self.actors[event.actor_id]
         at = event.due_at.astimezone(self.start_at.tzinfo)
+        history = self._history(event)
         if event.kind in _WORLD_WAKES:
             private = dict(event.details)
         else:
             world_change = self._private_world.get(self._day_key(event.actor_id, at))
-            private = dict(world_change) if world_change is not None else self.world.role_event(person, "session_open", at)["details"]
+            receipt = self._arrival_receipt(event, history) if event.kind == "arrival" else None
+            if receipt is not None:
+                private = self.world.arrival_after_receipt(person, at=at, receipt_at=receipt, travel_change=world_change)
+            else:
+                private = dict(world_change) if world_change is not None else self.world.role_event(person, "session_open", at)["details"]
         private.update({key: value for key, value in event.details.items() if key not in {"depth", "table_roster_revision"}})
+        if event.kind == "arrival" and "participation_receipt_at" in private:
+            private["case_intent"] = (
+                "现在是约定的签到时机。按自己已收到的同局约定和是否可按时到店，决定签到、等待或联系店家。"
+                "没有实际签到前，不要当作已经开打或知道其他人的到店情况。"
+            )
         overtime = event.kind == _OVERTIME_WAKE
         busy_until = (datetime.fromisoformat(event.details["work_busy_until"]) if overtime
                       else self._overtime_until.get(event.actor_id))
@@ -557,15 +582,13 @@ class VenueRollingRoles:
                 private = self.world.apply_work_overtime(private, busy_until=busy_until)
         if overtime:
             private["event_condition"] = "unexpected_work_overtime"
-            private["case_intent"] = (
-                "突然加班。按本人实际还能否赴约及已有聊天决定先等、私聊店家说明晚到或退出。"
-                "没有与同桌商量之前，别当成开场已经改了。"
-            )
         if at >= datetime.fromisoformat(private["free_until"]):
             private["can_arrive"] = False
             private.pop("earliest_arrival", None)
         kind = event.kind if overtime or event.kind in _WORLD_WAKES or event.kind in PLAY_ROLE_KINDS else (
             "delivered" if event.caused_by else "activity")
+        if kind == "traffic" and private.get("event_condition") == "local_traffic_slower":
+            kind = "traffic_conditions"  # 向模型区分路况变化与定向回归中实际在途的堵车。
         companion = (self.companions.context(event, at=at) if self.companions is not None
                      and event.kind in {_TABLE_RECEIPT_WAKE, TABLE_COMPANION_WAKE} else None)
         private_targets, peer_id = self._private_targets(event)
@@ -576,33 +599,15 @@ class VenueRollingRoles:
         if kind == "activity":
             # 定时唤醒是自己的空闲安排，不能捏造一条老板来话作为原因。
             private["activity"] = "open_dialogue"
-            if peer_id is not None and person.temperament.purpose == "bring_friends":
-                private["case_intent"] = "如果想和搭子一起打，可以先私下问本人时间和意愿。"
-        elif kind in _WORLD_WAKES:
-            private["case_intent"] = "仅知道自己的出行变化。按已有聊天决定是否需要联系店家或群友。"
-        elif event.kind == "group_attention":
-            private["case_intent"] = (
-                "这是大群里实际收到的公开话题。有一句对群里其他人也有用的话时，可以直接在原群接话。"
-                "只想问自己的留位、委托或报私人安排时，可以私聊店家。和自己没关系或不想说时可以等。"
-            )
-        elif event.kind == "peer_receipt" and peer_id is not None:
-            private["case_intent"] = "这是实际收到的搭子私信，可自行决定是否通过私聊回复本人。"
-        elif event.kind == _TABLE_RECEIPT_WAKE:
-            private["case_intent"] = (
-                "这是同桌小群真正收到的消息。按自己日程和小群内容提出可行时间、回应别人或先等。"
-                "你能在这个小群说话时，是本桌已报名的成员。谈这桌的到店、开场和变化就回这个小群，不必重新找位或私聊另组一桌。"
-                "确实另有需求，或有只想让店家知道的事，可以私聊。"
-                "同行提醒只接自己确实登记或认识的同行，别替别人的同行作答。"
-                "已经明确答复过当前提议时，其他人只报自己的意见，你可以等店家定下来。"
-                "以前的到店估计还适用时不用反复更新。现在出发的推算随时间前移，不代表已经出门或路况变了。"
-                "新提议确实赶不上时可以说清现在最早能到的时间。"
-            )
         private_cue = overtime or event.kind in {*PLAY_ROLE_KINDS, TABLE_COMPANION_WAKE}
         groups = (self.channel.room_id,) if event.actor_id in self.group_members else ()
         table_room = event.details.get("table_room_id") if event.kind == _TABLE_RECEIPT_WAKE else None
         table_rooms = self.channel.table_rooms_for(event.actor_id, at=at) if self.table_groups else ()
+        if table_room and table_room in table_rooms:
+            # 席位已获准加入本群是已核实的现状，本轮回应什么、是否回应仍让角色决定。
+            private["confirmed"] = True
         group_targets = ((table_room,) if table_room in table_rooms else ()) if table_room else (*groups, *table_rooms)
-        context = ActorContext(person, at.isoformat(), history=self._history(event), events=[{
+        context = ActorContext(person, at.isoformat(), history=history, events=[{
             "event_id": event.event_id, "kind": kind, "caused_by": event.caused_by, "at": at.isoformat(),
             "visible_to": (event.actor_id,), "details": private,
         }], private_targets=private_targets,
@@ -846,6 +851,23 @@ class VenueRollingRoles:
                     and source["recipient_id"] == row["actor_id"] and source.get("direction") != "peer"):
                 cross_channel["private_to_group"] += 1
         samples, sampling = self._review(by_actor, records, {row["message_id"] for row in sent})
+        # 只取真实收件关联到的公开业务引用。当前库存已前进，不能充当发信当时的桌况。
+        store = self.channel.runtime.store
+        room = self.channel.room_id
+        reply_references = {}
+        if policy := store.get_group_room_policy(room):
+            for row in records:
+                if ((row.get("direction"), row.get("kind"), row.get("sender_id"), row.get("recipient_id"))
+                        != ("outbound", "group", AGENT_ID, room) or not row.get("source_message_id")):
+                    continue
+                reference = group_table_reply_reference(store, channel=policy.channel, room_id=room,
+                    conversation_id=row["conversation_id"], message_id=row["message_id"],
+                    at=datetime.fromisoformat(row["sent_at"]))
+                if reference is not None:
+                    reply_references[row["message_id"]] = reference.to_dict()
+        seat_audit = audit_public_seat_counts(turns=rows, records=records,
+            board_snapshots=self.board.published_snapshots(records) if self.board else {},
+            group_reply_references=reply_references)
         human_review_turns = [row for row in rows if row.get("human_review_requested")]
         human_review = []
         if human_review_turns:
@@ -914,6 +936,7 @@ class VenueRollingRoles:
                 and all(item.caused_by in chat for item in events if item.kind == "private_receipt"),
             "no_overfilled_table_in_store_or_tool_evidence": not (
                 business["seats"]["overfilled_tables"] or business["tool_game_snapshots"]["overfilled"]),
+            "no_verified_public_seat_count_contradictions": not seat_audit["contradictions"],
         }
         if isinstance(self.actor, ModelActor):
             checks["customer_decisions_from_model"] = len(live) == len(rows)
@@ -982,7 +1005,7 @@ class VenueRollingRoles:
                     "rejected_conflicts": sum(bool(item.get("conflict")) for item in availability_extractions),
                 },
                 "semantic_review_customers": len(samples), "semantic_sampling": sampling, "business_state": business},
-            "semantic_samples": samples, "independent_judge": independent, **peers,
+            "semantic_samples": samples, "independent_judge": independent, "public_seat_count_audit": seat_audit, **peers,
             **({"human_review_handling": human_review} if human_review else {}),
         }
 
@@ -1039,11 +1062,12 @@ class VenueRollingRoles:
                 remaining.remove(actor_id)
                 selected.append(actor_id)
                 covered.update(strata[actor_id])
-        board_expirations = self.board.published_item_expirations(records) if self.board and selected else None
+        board_snapshots = self.board.published_snapshots(records) if self.board and selected else {}
+        board_expirations = self.board.published_item_expirations(records, snapshots=board_snapshots) if board_snapshots else None
         samples = [review_dialogue(self.judge, customer_id=actor_id, turns=by_actor[actor_id],
                     records=[row for row in records if not row.get("table_game_id") or actor_id in row["visible_to"]],
                     role_only=True, delivered_history=True, additional_instructions=ROLLING_REVIEW_INSTRUCTIONS,
-                    rolling_check_ids=True, retry_invalid=True, board_expirations=board_expirations)
+                    rolling_check_ids=True, retry_invalid=True, board_expirations=board_expirations, board_snapshots=board_snapshots)
                    for actor_id in selected]
         valid = [actor_id for actor_id, sample in zip(selected, samples, strict=True) if sample["status"] == "valid"]
         valid_coverage = Counter(tag for actor_id in valid for tag in strata[actor_id])

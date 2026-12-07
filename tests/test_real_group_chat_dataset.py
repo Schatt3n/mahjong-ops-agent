@@ -318,8 +318,8 @@ def test_original_one_yuan_group_case_accepts_equivalent_classifier_text_but_rej
 
 
 @pytest.mark.parametrize("amounts,accepted", [
-    (["1块", "0.5"], True), (["一元", "0.5块"], True),
-    (["两块", "0.5"], False), (["0.5", "1块"], False), (["1块"], False),
+    (["1块", "0.5"], True), (["一元", "0.5块"], True), (["0.5", "1块"], True),
+    (["两块", "0.5"], False), (["1块"], False),
     (["1-3", "0.5"], False), (["1-256", "0.5"], False), (["opaque", "0.5"], False),
 ])
 def test_group_eval_accepted_stakes_normalizes_only_complete_amount_elements(amounts, accepted) -> None:
@@ -385,5 +385,5 @@ def test_original_fragmented_group_case_accepts_equivalent_amount_options_after_
     if accepted:
         assert errors == []
     else:
-        assert errors == [f"classification.extracted_features.accepted_stakes[0]: expected '1', got {first_amount!r}"]
+        assert errors == [f"classification.extracted_features.accepted_stakes: expected ['1', '0.5'], got [{first_amount!r}, '0.5']"]
     assert dataset.read_bytes() == original_bytes

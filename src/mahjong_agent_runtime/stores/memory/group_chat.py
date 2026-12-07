@@ -8,7 +8,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 
 from ...domains import game_schedule_sort_key
-from ...models import GameStatus, ScheduledAgentTask, ScheduledTaskStatus, StateTransition, new_id, now
+from ...models import GameStatus, ScheduledAgentTask, ScheduledTaskStatus, StateTransition, ToolResult, new_id, now
 from ..board_arrangement import board_arrangement_projection, board_room_candidates
 
 
@@ -107,6 +107,69 @@ class InMemoryGroupChatStoreMixin:
                 records = [item for item in records if item.room_id == room_id]
             return sorted(records, key=lambda item: item.created_at)
 
+    def bind_table_group(self, *, game_id, room_id, trace_id, at=None):
+        """持锁核对房间和牌桌没有其他有效绑定；重复提交复用原绑定时间。"""
+        from ...group_chat.table_departure import table_group_binding
+
+        with self._lock:
+            binding, created = table_group_binding(self, game_id=game_id, room_id=room_id, at=at or now())
+            if created:
+                self.link_game_conversation(binding)
+                self.transitions.append(StateTransition("game_conversation_link", binding.link_id, None,
+                                                        "bound", "owner_bound_table_group", trace_id))
+            return deepcopy(binding)
+
+    def apply_table_group_departure(self, *, channel, room_id, external_user_id, event_id, occurred_at,
+                                    expected_game_id, source, trace_id, at):
+        """保护同一个席位、后续任务和幂等回执，失败恢复本轮触及的状态。"""
+        from ...group_chat.table_departure import departure_event_key, departure_target
+        from ...group_chat.table_departure_delivery import plan_table_departure_follow_up
+
+        key = departure_event_key(channel, room_id, external_user_id, event_id, source)
+        with self._lock:
+            cached = self.idempotent_result(key)
+            if cached is not None:
+                return {**cached.result, "deduplicated": True, "state_transitions": []}
+            outcome, game, participant = departure_target(self, channel=channel, room_id=room_id,
+                external_user_id=external_user_id, occurred_at=occurred_at, at=at, expected_game_id=expected_game_id)
+            result = {"outcome": outcome, "follow_up": "none", "deduplicated": False, "state_transitions": []}
+            if participant is not None:
+                entity = f"{game.game_id}:{participant.customer_id}"
+                last_claim = next((item.occurred_at for item in reversed(self.transitions)
+                                   if item.entity_type == "game_participant" and item.entity_id == entity), participant.joined_at)
+                if occurred_at < max(participant.joined_at, last_claim):
+                    result["outcome"] = "stale_event"
+                else:
+                    fields = ("games", "invite_drafts", "scheduled_tasks", "game_conversation_link_records")
+                    saved = {name: deepcopy(getattr(self, name)) for name in fields}
+                    transition_count = len(self.transitions)
+                    try:
+                        game, _ = self.record_candidate_reply(game_id=game.game_id,
+                            customer_id=participant.customer_id, display_name=participant.display_name,
+                            status="declined", seat_count=1, trace_id=trace_id, verified_group_departure=True)
+                        self._clear_participation_deadlines_locked(game.game_id, participant.customer_id, trace_id, at,
+                                                                  "seat_released_after_group_departure")
+                        self._sync_game_recruitment_task_locked(game, trace_id=trace_id)
+                        self._ensure_game_board_arrangement_locked(game.game_id, trace_id=trace_id, at=at, urgent=True)
+                        task = plan_table_departure_follow_up(self, room_id=room_id, game_id=game.game_id,
+                            customer_id=participant.customer_id, external_user_id=external_user_id,
+                            channel=channel, event_id=event_id, at=at, trace_id=trace_id)
+                        if task is not None:
+                            self.scheduled_tasks[task.task_id] = task
+                            self.transitions.append(StateTransition("scheduled_agent_task", task.task_id, None,
+                                task.status.value, "follow_up_after_table_group_departure", trace_id))
+                    except Exception:
+                        for name, snapshot in saved.items():
+                            getattr(self, name).clear()
+                            getattr(self, name).update(snapshot)
+                        del self.transitions[transition_count:]
+                        raise
+                    result.update(outcome="seat_released", game_id=game.game_id, customer_id=participant.customer_id,
+                        follow_up="scheduled" if task is not None and task.status == ScheduledTaskStatus.PENDING else "owner_needed",
+                        state_transitions=[item.to_dict() for item in self.transitions[transition_count:]])
+            self.remember_result(key, ToolResult("table_group_departure", True, True, result=deepcopy(result)))
+            return result
+
     def get_board_eligible_games(self, room_id: str):
         """读取看板eligiblegames；返回值只反映当前存储或运行快照。"""
         with self._lock:
@@ -141,12 +204,15 @@ class InMemoryGroupChatStoreMixin:
     def _ensure_game_board_arrangement_locked(self, game_id, *, trace_id, at=None, urgent=False, refresh=True):
         """由建局或补偿入口持锁调用；群范围来自后端事实，好友关系不参与判断。"""
         from ...group_chat.models import GameConversationLink
+        from ...group_chat.table_departure import current_table_group_links
 
         stamp = at or now()
         game = self.require_game(game_id)
         links = self.game_conversation_links(game_id=game_id)
         switch = self.get_recent_active_channel_switch(game.organizer_id, at=stamp)
-        policies = board_room_candidates(game, self.group_room_policies.values(), links, switch)
+        dedicated_elsewhere = {link.room_id for link in current_table_group_links(self, stamp) if link.game_id != game_id}
+        policies = board_room_candidates(game, (p for p in self.group_room_policies.values()
+                                                if p.room_id not in dedicated_elsewhere), links, switch)
         for policy in policies:
             newly_linked = not any(item.room_id == policy.room_id for item in links)
             if newly_linked:
@@ -176,9 +242,11 @@ class InMemoryGroupChatStoreMixin:
 
     def game_board_arrangement(self, game_id):
         """读取最小安全状态；安排、已发布与外发授权分别表达。"""
+        from ...group_chat.table_departure import TABLE_GROUP_LINK
+
         with self._lock:
             self.require_game(game_id)
-            links = self.game_conversation_links(game_id=game_id)
+            links = [link for link in self.game_conversation_links(game_id=game_id) if link.link_type != TABLE_GROUP_LINK]
             return board_arrangement_projection(
                 game_id, self.group_room_policies.values(), links, self.scheduled_tasks.values(),
                 [self.get_latest_board_snapshot(room_id) for room_id in {item.room_id for item in links}],

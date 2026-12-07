@@ -255,12 +255,13 @@ test('满桌通知跨追踪和重启复用原回执，收件人或正文变更�
   assert.ok(![...ledger.values()].join('').includes(fullTableNotice.text))
 })
 
-test('晚到征询和回告只发真实选定的收件人，重试保留同一回执', async () => {
+test('晚到征询、回告和退群私聊只发给指定联系人，重试保留同一回执', async () => {
   const fixture = bridgeFixture({ autoSend: true })
   fixture.addContact('wxid_guest', '原顾客')
   for (const [message_type, text] of [
     ['late_arrival_question', '五点半那桌有人六点五十五才到，能等吗？'],
     ['late_arrival_update', '五点半那桌说等得到六点五十五，你还来吗？'],
+    ['table_departure_follow_up', '刚看到你退群了，方便说下怎么了吗？'],
   ]) {
     const payload = { ...fullTableNotice, message_type, text, draft_id: message_type }
     const rejected = await fixture.request('POST', '/send', { ...payload, exact_target: false })
@@ -272,7 +273,7 @@ test('晚到征询和回告只发真实选定的收件人，重试保留同一�
     assert.equal(retry.body.message_id, first.body.message_id)
     assert.equal(retry.body.deduplicated, true)
   }
-  assert.equal(fixture.calls.length, 2)
+  assert.equal(fixture.calls.length, 3)
 })
 
 const runtimeWait = {

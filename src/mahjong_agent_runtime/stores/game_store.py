@@ -30,6 +30,10 @@ class GameStore(Protocol):
     def invite_drafts(self) -> dict[str, InviteDraft]:
         ...
 
+    def invite_drafts_for_game(self, game_id: str) -> list[InviteDraft]:
+        """读取单桌的邀约记录和当前状态，包含已关闭的邀约。"""
+        ...
+
     @property
     def outbound_message_drafts(self) -> dict[str, OutboundMessageDraft]:
         ...
@@ -85,6 +89,10 @@ class GameStore(Protocol):
         ...
 
     def active_game_for_customer(self, customer_id: str) -> Game | None:
+        ...
+
+    def game_participation_revision(self, game_id: str, customer_id: str) -> int:
+        """读取同桌或本人席位最后一次持久变更的序号，区分同一时刻的重复入席。"""
         ...
 
     def create_game(
@@ -163,9 +171,12 @@ class GameStore(Protocol):
         reported_by: tuple[str, str] | None = None,
         protect_claimed_seat: bool = False,
         schedule_full_table_notice: bool = False,
+        full_table_notice_for_joiner: bool = True,
         expected_participation_terms: dict[str, Any] | None = None,
+        booked_withdrawal_authorization: dict[str, Any] | None = None,
+        verified_group_departure: bool = False,
     ) -> tuple[Game, list[StateTransition]]:
-        """记录回复；写事务内可核对占席授权，且可保护已占用的席位。"""
+        """记录回复，写事务内核对相应的占席与退席授权。"""
         ...
 
     def join_game(
@@ -177,6 +188,7 @@ class GameStore(Protocol):
         seat_count: int = 1,
         trace_id: str,
         schedule_full_table_notice: bool = False,
+        full_table_notice_for_joiner: bool = True,
         expected_participation_terms: dict[str, Any] | None = None,
     ) -> tuple[Game, list[StateTransition]]:
         """确认席位；如有独立授权依据，在席位事务内同步核对。"""

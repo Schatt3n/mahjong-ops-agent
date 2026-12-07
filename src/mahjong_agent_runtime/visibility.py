@@ -32,6 +32,8 @@ from .customer_visible_review import (
     normalize_review_item_contract,
     parse_reply_self_review,
 )
+from .domains.invitation_policy import INVITE_AGREED_DURATION_REQUIRED
+from .group_chat.tool_scope import is_full_table_notice_trigger
 from .llm import AgentLLMClient, OpenAICompatibleAgentClient, completion_diagnostics, is_completion_transport_timeout
 from .models import AgentAction, ToolResult, UserMessage
 from .review_config import reply_review_runtime_config
@@ -40,6 +42,9 @@ from .review_config import reply_review_runtime_config
 DEFAULT_REPLY_SELF_REVIEW_PROMPT_PATH = Path(__file__).with_name("prompts").joinpath("agent_runtime_reply_self_review.md")
 REPLY_SELF_REVIEW_TOOL_NAME = CUSTOMER_VISIBLE_CONTENT_REVIEW_TOOL_NAME
 CUSTOMER_VISIBLE_TEXT_GENERATION_NAME = "customer_visible_text_generation"
+
+# 这些审查标签表示已授权的业务仍缺执行，改写正文不能代替实际补办。
+_MISSING_EXECUTION_REVIEW_VIOLATIONS = frozenset({"delegation_not_advanced", "unsupported_participation_deadline"})
 
 
 @dataclass(slots=True)
@@ -266,7 +271,7 @@ class CustomerVisibleProcessor:
              # 只记允许列表中的调用诊断；推理原文与认证信息不进入业务或客户上下文。
              "completion_diagnostics": completion_diagnostics(raw_response)},
         )
-        review, errors = parse_reply_self_review(raw_response)
+        review, errors = parse_reply_self_review(raw_response, review_items=review_items)
         if errors:
             self.trace_recorder.record(trace_id, "customer_visible_content_review_contract_error", {"errors": errors}, level="WARN")
             return ToolResult(
@@ -285,7 +290,8 @@ class CustomerVisibleProcessor:
         attribution_context = review_payload.get("external_action_attribution_context")
         follow_up_evidence = review_payload.get("follow_up_commitment_evidence")
         item_reviews = normalize_item_reviews(review, review_items, attribution_context=attribution_context,
-                                              follow_up_evidence=follow_up_evidence)
+            follow_up_evidence=follow_up_evidence,
+            decline_without_seat_release=review_payload.get("current_invite_decline_without_seat_release") is True)
         blocked_registration = (review_payload.get("semantic_fidelity_contract") or {}).get("seat_registration_evidence")
         unrecorded_seat = "customer_visible_contract:seat_registration.not_recorded"
         if blocked_registration:
@@ -306,20 +312,50 @@ class CustomerVisibleProcessor:
         # approved=false。这里确定性派生聚合值，避免冗余布尔值让循环重试到上限。
         approved = item_level_approved and not needs_human and not top_level_violations
         aggregate_repaired = approved != bool(review.get("approved"))
-        instruction = (
-            "Review approved all customer-visible content. You may continue with the original action."
-            if approved
-            else "Review rejected customer-visible content. Read violations and suggested_safe_text values, then generate a corrected AgentAction; do not expose review details to any customer."
-        )
+        whole_review_needs_replan = bool(_MISSING_EXECUTION_REVIEW_VIOLATIONS.intersection(top_level_violations))
+        replan_item_ids = {
+            item["item_id"] for item in item_reviews
+            if not item["approved"] and (
+                _MISSING_EXECUTION_REVIEW_VIOLATIONS.intersection(item["violations"])
+                or not item["suggested_safe_text"].strip()
+            )
+        }
+        if approved:
+            disposition = "pass"
+            instruction = "Review approved all customer-visible content. You may continue with the original action."
+        elif needs_human:
+            disposition = "human"
+            instruction = "Human handling is required. Stop the unsafe action or give a short safe handoff reply."
+        elif whole_review_needs_replan or replan_item_ids:
+            disposition = "replan"
+            instruction = (
+                "Review requires replanning. Check the missing evidence or execution and continue within existing "
+                "authorization. Do not repeat completed actions or use a wording change to stand in for execution."
+            )
+        else:
+            disposition = "rewrite"
+            instruction = (
+                "Review requires a wording correction. Read the violations and any safe suggestions, then prepare "
+                "revised text for review without repeating completed actions."
+            )
+        if not approved:
+            instruction += " Do not expose review details to the customer."
+        detail_instruction = ""
         if "unsupported_follow_up_commitment" in top_level_violations or any(
             "unsupported_follow_up_commitment" in item["violations"] for item in item_reviews
         ):
             # 纠错只根据审查的结构化责任标签，不读取回复中的动词或改变本轮已落库的业务。
-            instruction += (
-                " Do not replace an unsupported promise with another promise. If the customer expressly requested "
-                "future notification, address that separate request by asking for the missing scope or explaining "
-                "the limitation. Prior preference memory does not arrange notifications."
-            )
+            if review_scope == "reply_to_user" and is_full_table_notice_trigger(message):
+                detail_instruction += (
+                    " 本条就是当前的成局回告。保留已人齐和有依据的开场安排，去掉缺少独立安排依据的未来通知承诺。"
+                    "此前让人齐后叫他的请求在本次成局回告中已回应，无需重新问或转换成另一次开场通知。"
+                )
+            else:
+                detail_instruction += (
+                    " Do not replace an unsupported promise with another promise. If the customer expressly requested "
+                    "future notification, address that separate request by asking for the missing scope or explaining "
+                    "the limitation. Prior preference memory does not arrange notifications."
+                )
         seat_mismatch = "customer_visible_contract:seat_count.current_table_mismatch"
         has_wrong_seat_suggestion = any(seat_mismatch in item["violations"] for item in item_reviews)
         feedback_items = item_reviews
@@ -331,7 +367,8 @@ class CustomerVisibleProcessor:
                 {**item, "suggested_safe_text": "", "reasoning_summary": feedback_summary}
                 if seat_mismatch in item["violations"] else item for item in item_reviews
             ]
-            instruction += (" 查阅本项 seat_claim_evidence，同一桌余席以 remaining_seats 为准。"
+            detail_instruction += (" 查阅本项 seat_claim_evidence。当前余席用 remaining_seats，"
+                            "同一顾客的一席确实纳入假设后才用 remaining_seats_after_join。"
                             "顾客未问具体人数时可略去。保留其他审查要求，不重复业务写入。")
         if any(unrecorded_seat in item["violations"] for item in item_reviews):
             feedback_summary = "这桌的报名写入未执行，不能按审查建议说已记上。"
@@ -339,8 +376,41 @@ class CustomerVisibleProcessor:
                 {**item, "suggested_safe_text": "", "reasoning_summary": feedback_summary}
                 if unrecorded_seat in item["violations"] else item for item in feedback_items
             ]
-            instruction += (" 如实说明还没确认席位。若顾客是否愿意在不能等时仍报名不明确，只澄清该项。"
+            detail_instruction += (" 如实说明还没确认席位。若顾客是否愿意在不能等时仍报名不明确，只澄清该项。"
                             "顾客已明确这两件事独立时不用重问，也不重复写入。")
+        unverified_external = "customer_visible_contract:unverified_external_action:"
+        if any(rule.startswith(unverified_external) for item in item_reviews for rule in item["violations"]):
+            # 审查建议也可能包含没送达的外发声明。回灌保留违规理由，避免主模型照抄拒绝的正文。
+            feedback_summary = "审查建议用了没有实际送达回执的完成表述。"
+            feedback_items = [
+                {**item, "suggested_safe_text": "", "reasoning_summary": feedback_summary}
+                if any(rule.startswith(unverified_external) for rule in item["violations"]) else item
+                for item in feedback_items
+            ]
+            detail_instruction += (" 按实有的回执重写。只有已排队的征询可简短说『我去问下，等回话』，"
+                            "去掉『问了』『问过』『发了』这类无回执的完成说法，不重复登记。")
+        invite_rules = {
+            "customer_visible_contract:seat_count.candidate_invite_disclosure",
+            f"customer_visible_contract:{INVITE_AGREED_DURATION_REQUIRED}",
+        }
+        if any(invite_rules.intersection(item["violations"]) for item in feedback_items):
+            # 原始审查仍留痕；已知不合规的建议不能作为下一步客户文案的模板。
+            feedback_summary = "候选邀约须按该桌的已约条件写，座位缺口仅给有权了解的当前顾客。"
+            feedback_items = [
+                {**item, "suggested_safe_text": "", "reasoning_summary": feedback_summary}
+                if invite_rules.intersection(item["violations"]) else item for item in feedback_items
+            ]
+            detail_instruction += (" 按同桌权威候选邀约条件重写当前草稿。适用的已约时长按原值写，"
+                            "去掉约数、上限和范围替换；省略人数、缺口与其他成员。保留已有合法动作，不重复写入。")
+        if disposition == "replan":
+            # 原始模型结果继续写入 trace。业务尚未办妥的建议不交给调用方反复改稿。
+            feedback_items = [
+                {**item, "suggested_safe_text": ""}
+                if whole_review_needs_replan or item["item_id"] in replan_item_ids else item
+                for item in feedback_items
+            ]
+        if disposition != "human":
+            instruction += detail_instruction
         self.trace_recorder.record(
             trace_id,
             "customer_visible_content_review_result",
@@ -348,6 +418,7 @@ class CustomerVisibleProcessor:
                 "approved": approved,
                 "raw_approved": bool(review.get("approved")),
                 "aggregate_repaired": aggregate_repaired,
+                "disposition": disposition,
                 "needs_human": needs_human,
                 "review_scope": review_scope,
                 "item_reviews": item_reviews,
@@ -364,6 +435,7 @@ class CustomerVisibleProcessor:
                 "approved": approved,
                 "raw_approved": bool(review.get("approved")),
                 "aggregate_repaired": aggregate_repaired,
+                "disposition": disposition,
                 "needs_human": needs_human,
                 "review_scope": review_scope,
                 "items": review_items,

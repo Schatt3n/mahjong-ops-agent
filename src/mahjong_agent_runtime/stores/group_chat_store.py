@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from ..models import Game, ScheduledAgentTask, StateTransition
 
@@ -65,6 +65,17 @@ class GroupChatStore(Protocol):
         ...
 
     def game_conversation_links(self, game_id: str | None = None, room_id: str | None = None) -> list[GameConversationLink]:
+        ...
+
+    def bind_table_group(self, *, game_id: str, room_id: str, trace_id: str,
+                         at: datetime | None = None) -> GameConversationLink:
+        """由老板显式绑定一桌一群，验证不存在其他仍活跃的绑定。"""
+        ...
+
+    def apply_table_group_departure(self, *, channel: str, room_id: str, external_user_id: str,
+                                    event_id: str, occurred_at: datetime, expected_game_id: str | None,
+                                    source: str, trace_id: str, at: datetime) -> dict[str, Any]:
+        """核验可信退群、释放本人一席、安排后续并保存幂等回执。"""
         ...
 
     def get_board_eligible_games(self, room_id: str) -> list[Game]:

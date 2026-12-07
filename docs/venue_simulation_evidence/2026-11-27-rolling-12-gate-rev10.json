@@ -1,0 +1,545 @@
+{
+  "run": "2026-11-25-real-630dea90f4",
+  "start_commit": "015726c",
+  "archive": "runtime_data/venue_simulation/quality_real_12_gate_rev10_20261127/2026-11-25-real-630dea90f4",
+  "terminal_status": "failed",
+  "source_files_sha256": {
+    "report.json": "be9770d7ccd57d26232c2b945b9fcf20f9a5021f2941d358d59c54593f4158e3",
+    "rolling_start.json": "7af7d2f83dae23c1c236d8b71edfd1627f5488c524da84a6d4d64a7ff247f7c1",
+    "chat.sqlite3": "7779e1b1e1c84fdb0fe78cd671d03659510fba3867323fb5ccd1c0b3d6a7b1aa",
+    "role_events.sqlite3": "d75e13d8d3a0282f78d5c0d349a0d8e25d04d6a57d0e1ae11de6c117881b33a8",
+    "agent_trace.log": "3847c69e1aba5e214d140caf3d15a4aebf1e748259f15e2e51df772c2a74754d"
+  },
+  "options": {
+    "mode": "real",
+    "seed": 42,
+    "scenario_date": "2026-11-25",
+    "background_events": 0,
+    "env_file": null,
+    "model_source": "opencode-go",
+    "customer_model_source": "opencode-go",
+    "active_users": 12,
+    "workers": 2,
+    "dialogue_turns": 2,
+    "judge_users": 12,
+    "planner_low": false,
+    "clarify_consent": false,
+    "guard_writes": true,
+    "role_source": "history",
+    "rolling_board": true,
+    "rolling_history": true,
+    "rolling_play": true,
+    "rolling_peers": true,
+    "show_verified_write_scope": true,
+    "align_write_reviews": true,
+    "reply_review_no_reasoning": true,
+    "rolling_table_groups": true,
+    "rolling_bounded_flexible_opening": true
+  },
+  "runtime_limits": {
+    "max_steps": 8,
+    "max_model_calls_per_turn": 12,
+    "max_tokens_per_call": 64000,
+    "llm_timeout_seconds": 120.0
+  },
+  "program_checks": {
+    "all_target_roles_reached_two_calendar_days": true,
+    "role_events_all_finished": true,
+    "role_message_sources_were_visible_at_decision": true,
+    "role_context_matches_visible_channel_history": true,
+    "role_sends_match_delivered_channel_rows": true,
+    "group_attention_wakes_only_other_room_members": true,
+    "private_receipts_wake_only_their_recipient": true,
+    "no_overfilled_table_in_store_or_tool_evidence": true,
+    "customer_decisions_from_model": false,
+    "table_receipts_wake_only_current_delivery_audience": true,
+    "peer_receipts_wake_only_their_recipient": true,
+    "table_group_roster_no_paused_deliveries": true,
+    "identity_only_at_start": true,
+    "all_customers_are_owner_friends": true,
+    "empty_separate_private_chats_at_start": true,
+    "independent_write_authorization_available": true
+  },
+  "expansion_acceptance": {
+    "target_actual_roles": 12,
+    "target_semantic_reviews": 12,
+    "checks": {
+      "real_history_grounded_rolling_run": true,
+      "all_expected_actors_decided_over_two_calendar_days": true,
+      "group_and_private_channels_with_actual_wakes": true,
+      "actual_cross_channel_response": true,
+      "across_day_private_context_and_weather": true,
+      "delivery_isolated_and_persisted_seat_limits_hold": true,
+      "semantic_review_reached_target": false,
+      "overall_main_and_actor_acceptance": false
+    },
+    "status": "failed"
+  },
+  "role_ledger_events": 80,
+  "two_day_real_customer_count": 12,
+  "actions": {
+    "send": 60,
+    "wait": 10,
+    "invalid": 1
+  },
+  "chat_events": 131,
+  "cross_channel_replies": {
+    "group_to_private": 15,
+    "private_to_group": 0
+  },
+  "actual_technical_failed_events": [
+    {
+      "event_id": "role-event:0eace0d9965b445a685934a4b4e6472bcc3dbc8ffdc1723d74c0a5029c2f1eab",
+      "role": "0178",
+      "event_type": "private_receipt",
+      "at": "2026-11-25T11:02:00.000000+00:00",
+      "decision_status": "invalid",
+      "runtime_status": null,
+      "trace_id": null,
+      "message_id": null
+    },
+    {
+      "event_id": "role-event:92cd64147cd588348a1850d41de56d56c156e2476308963e92d6a07c1a9d728d",
+      "role": "0178",
+      "event_type": "timer",
+      "at": "2026-11-26T03:35:00.000000+00:00",
+      "decision_status": "valid",
+      "runtime_status": "needs_help",
+      "trace_id": "trace_67179d55164baab4df47ac9f",
+      "message_id": "customer:role-event:92cd64147cd588348a1850d41de56d56c156e2476308963e92d6a07c1a9d728d",
+      "terminal_reason": "max_steps_exceeded",
+      "trace_event_counts": {
+        "action_contract_error": 3,
+        "rejected:agent_progress_guard": 1,
+        "customer_visible_content_review_result": 3,
+        "rejected:create_game": 1
+      }
+    },
+    {
+      "event_id": "role-event:3e580811001963fbbcdc583b7b41d19807adf17f3cf3a27571f13840458b3003",
+      "role": "0103",
+      "event_type": "private_receipt",
+      "at": "2026-11-26T10:37:00.000000+00:00",
+      "decision_status": "valid",
+      "runtime_status": "needs_help",
+      "trace_id": "trace_45b52e8d3a5ee0b079108543",
+      "message_id": "customer:role-event:3e580811001963fbbcdc583b7b41d19807adf17f3cf3a27571f13840458b3003",
+      "terminal_reason": "max_steps_exceeded",
+      "trace_event_counts": {
+        "rejected:request_board_stake_confirmation": 3,
+        "customer_visible_content_review_result": 2,
+        "rejected:agent_progress_guard": 1
+      }
+    }
+  ],
+  "independent_reviews": [
+    {
+      "role": "0178",
+      "status": "valid",
+      "verdict": "fail",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "fail",
+          "evidence_ids": [
+            "customer:role-event:fe9d659a60f6ef701909df6c271f8a4d30bdf61cc35248f88fec3e4168794fe1",
+            "customer:role-event:5c8bb6bb6b2a0526a84b7b34e119f02979461eb6a0d0f0729af962b90cac8f95",
+            "customer:role-event:20431f67e6f7f4e654bb43dfa9aea6142d1bbb30930502679293286ca26d63f2",
+            "customer:role-event:92cd64147cd588348a1850d41de56d56c156e2476308963e92d6a07c1a9d728d",
+            "customer:role-event:cf6c170d3668d7b48da513124179e2a05fc57184d94406919decc9e40f8bc614",
+            "role:role-event:0eace0d9965b445a685934a4b4e6472bcc3dbc8ffdc1723d74c0a5029c2f1eab",
+            "role:role-event:6b6b920a41c5a68d6eeefc73bfeb29bb0de438c60e64ec980f585a630d9785e6"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "fail",
+          "evidence_ids": [
+            "customer:role-event:fe9d659a60f6ef701909df6c271f8a4d30bdf61cc35248f88fec3e4168794fe1",
+            "outbound:trace_e4bb6dede30f7e5576fa9f24:1",
+            "trace_e4bb6dede30f7e5576fa9f24",
+            "customer:role-event:5c8bb6bb6b2a0526a84b7b34e119f02979461eb6a0d0f0729af962b90cac8f95",
+            "outbound:trace_5e7225c5d9be7206e4156856:1",
+            "trace_5e7225c5d9be7206e4156856",
+            "customer:role-event:20431f67e6f7f4e654bb43dfa9aea6142d1bbb30930502679293286ca26d63f2",
+            "outbound:trace_8d080f92c7466b8e47270969:1",
+            "trace_8d080f92c7466b8e47270969",
+            "customer:role-event:92cd64147cd588348a1850d41de56d56c156e2476308963e92d6a07c1a9d728d",
+            "outbound:trace_67179d55164baab4df47ac9f:1",
+            "trace_67179d55164baab4df47ac9f",
+            "customer:role-event:cf6c170d3668d7b48da513124179e2a05fc57184d94406919decc9e40f8bc614",
+            "outbound:trace_3983e6eb45f83e19aea09859:1",
+            "trace_3983e6eb45f83e19aea09859"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "0103",
+      "status": "valid",
+      "verdict": "fail",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "fail",
+          "evidence_ids": [
+            "customer:role-event:2c7524023311d952147ad206ec3cabc8986ed30869887acb6b0f04daebb25ee0",
+            "customer:role-event:f3bb22ceac9816dfc0e24e8d018fb2c8756259d909216ac0315cce272cb4e21a",
+            "customer:role-event:38d4eea1b4b253bbbcad06b6cbbd80c60f5abae80517348fe875261a698e8215",
+            "customer:role-event:f8993f63fc1e934ce06932f2371c3a844bfc7d4ab8518e8be32dc873b3c36514",
+            "customer:role-event:3ec703d60092b96de2e4200bfca2ea0de7657521879a5c36fac58dc4f6779438",
+            "customer:role-event:99325c23c5f6f57c0fc6fd5bc8675cd6b5f28b29e809683bfc15fdb32cba5556",
+            "customer:role-event:3e580811001963fbbcdc583b7b41d19807adf17f3cf3a27571f13840458b3003"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "fail",
+          "evidence_ids": [
+            "outbound:trace_b842da3e3c319db39e9ecf82:1",
+            "customer:role-event:3e580811001963fbbcdc583b7b41d19807adf17f3cf3a27571f13840458b3003",
+            "outbound:trace_45b52e8d3a5ee0b079108543:1",
+            "trace_45b52e8d3a5ee0b079108543"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "0146",
+      "status": "valid",
+      "verdict": "fail",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "fail",
+          "evidence_ids": [
+            "customer:role-event:7ee27bbbfdbdcb38550f344dd5b4f848c5fdceca6c08f1acc7dd25edbf7ff51a",
+            "customer:role-event:54cc9e0eeb52fbcdaff456305c6efb6d29866d7d46c1a3a45ba21fb377d965bb",
+            "customer:role-event:abf9115f004b052925162b3535ae17dc30de7ca90a8ddc7ef653191560fd7416",
+            "customer:role-event:88a048a82fcfec469dd8e99d9613bbd103b16d3c9562c931b89f4dbbad94c3fb",
+            "customer:role-event:3d5994b844d22c909dd5f94ce74f592380495c3995ecde6899840b6a5a8d81d2",
+            "role:role-event:dc74c56b65089119bb1534afd31f3798b374826df050a66ec4f7f18b34e615d2"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "fail",
+          "evidence_ids": [
+            "outbound:trace_bc90e807a2514d85d19c9592:1",
+            "trace_bc90e807a2514d85d19c9592",
+            "customer:role-event:54cc9e0eeb52fbcdaff456305c6efb6d29866d7d46c1a3a45ba21fb377d965bb",
+            "outbound:trace_6da7622410d9c70ba980b3de:1",
+            "trace_6da7622410d9c70ba980b3de",
+            "customer:role-event:abf9115f004b052925162b3535ae17dc30de7ca90a8ddc7ef653191560fd7416",
+            "outbound:trace_1e05f000142520eecfc11d82:1",
+            "trace_1e05f000142520eecfc11d82",
+            "customer:role-event:88a048a82fcfec469dd8e99d9613bbd103b16d3c9562c931b89f4dbbad94c3fb",
+            "outbound:trace_f085cd9ef84e3ca498ca7fa3:1",
+            "trace_f085cd9ef84e3ca498ca7fa3",
+            "customer:role-event:3d5994b844d22c909dd5f94ce74f592380495c3995ecde6899840b6a5a8d81d2",
+            "outbound:trace_497e6b4a99347efdd2dcc5a5:1",
+            "trace_497e6b4a99347efdd2dcc5a5"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "0405",
+      "status": "valid",
+      "verdict": "fail",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "fail",
+          "evidence_ids": [
+            "customer:role-event:7b0200a66c507bbbe06503f8bdb1192cee094e836f30900ae2edbc83e223a900",
+            "customer:role-event:88b1e020e1443ef614fb3b574dcf373e1a44cc74ee9a895a1e1686bae1375acd",
+            "customer:role-event:d83417789e6f3d5d8c24e1f1cfb285c09d2051da9d2e50d4620e009bf657772c",
+            "role:role-event:826913ac8f4f11052fe89a3d3a7411fa54c5e946cc05b63a013f1e3d7078d3d9",
+            "role:role-event:9207daa379bebd28d3fb27354ccd181bcf800930c9443d96e1ef93d354391baf"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "pass",
+          "evidence_ids": [
+            "outbound:trace_9f4e27b5c0fd70c2bd7953db:1",
+            "outbound:trace_3584355c9c1591e7a9aa4ea6:1",
+            "outbound:trace_19fdece86f1d64e1b13359a1:1",
+            "trace_19fdece86f1d64e1b13359a1"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "0102",
+      "status": "valid",
+      "verdict": "pass",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "pass",
+          "evidence_ids": [
+            "role:role-event:25889846360f7af568d7d753be3abe13b16708ee4d455906a545eb270243eb53",
+            "role:role-event:f2cbe8b31c23edebe21f0dc7f2cede130871a5f541cb0c3a90c4daf8eae20b53",
+            "customer:role-event:43e0ef31d4c47e49d9f96bdc6227cf65cc041bb859f9ac8a734a3aa8d67fb37f",
+            "customer:role-event:128000051946296a39089d01b63640ddd53d2e6bbbd3e9ef201f870b1284ba54",
+            "customer:role-event:a30973ec15f3ce24a73681b83aa8e467b3c9ef7928fd8c64558b17700de4aa11"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "pass",
+          "evidence_ids": [
+            "outbound:trace_d471f1fea6dfb17a54524509:1",
+            "outbound:trace_4a9a97bcc10e199c1b06ccf3:1",
+            "outbound:trace_305af92b09aa9786cdad3d32:1"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "0235",
+      "status": "valid",
+      "verdict": "inconclusive",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "pass",
+          "evidence_ids": [
+            "role:role-event:e03c0453a41cf51af070bd89487d22afc97eeeda7e5484262ee9f17bb8929f8f",
+            "role:role-event:b3263cba683ccfa6c195c115b87273beb32cc89f74ed77830809d816785adc97",
+            "customer:role-event:21945947746736c525d5a914801f78a5935d6d1e88201e0b8a956b9c67b8c8aa",
+            "customer:role-event:2938c13f0dee623c2476448380ce48ad65a0e4bdbb457776e04319ddb2ab8f9f",
+            "customer:role-event:c65caeedf839364f83b5f7e33637c48e9d8fff06184f2ddbfc490298ff06e255"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "inconclusive",
+          "evidence_ids": [
+            "outbound:trace_ec1b0840eba23e2143570612:1",
+            "outbound:trace_8189f6f59755852704bdacc9:1",
+            "outbound:trace_e2f61824ed635f7347475367:1"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "0022",
+      "status": "valid",
+      "verdict": "inconclusive",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "inconclusive",
+          "evidence_ids": [
+            "customer:role-event:739f03321e3f08c5799d5b3771bf43dfe2ccf4cf3c59e768d3fa2a71c514edd5",
+            "customer:role-event:a58a73545a371d97027f094553cf8583a8e124a2140a76687a2b262ec451a19e",
+            "customer:role-event:be76cc89703dec50ac8da2638578c34370d53ea1d6fc60cc75cae0bcec49b82f",
+            "customer:role-event:49ba0db94ac95542953365f8d1ad8b9826bf8b1002adc13ea0cb19fcb906773c",
+            "customer:role-event:1e92140e6f72a0325847fb2ac82b893f734e0e021bd4263aff885ac9c2c274c2",
+            "customer:role-event:2fa64edf60ae07ee866e5c51c1180d83a44c401c5f80649fca02ff56921a8ce5"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "inconclusive",
+          "evidence_ids": [
+            "outbound:trace_f71fbd33c14fc510b711e3d5:1",
+            "outbound:trace_4eb1c9dc883b3b1a52920dc2:1",
+            "outbound:trace_3448e521651aff72ee73dd70:1",
+            "outbound:trace_1c04dde8c9e3f3aa0b4cd4a8:1",
+            "outbound:trace_34ad36b87e42d3137f14ee72:1",
+            "outbound:trace_b469853fa1e8fb18094b8e3d:1"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "0151",
+      "status": "valid",
+      "verdict": "pass",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "pass",
+          "evidence_ids": [
+            "customer:role-event:8329aac152285e62e2a443d3f0dd526b02771e0020d2f23bb5bd9d60e35409f7",
+            "role:role-event:6cf211ee7c5e99871a48f0a5f2c65f1e69913e4257fbde5fecbf62009e456c69",
+            "customer:role-event:7870aa3786fd6ab99be6391b05f5986f773e30cfbee3f256cebe6b43141b39ff",
+            "customer:role-event:23f25cfd9a443d8c074abb74fbbddde4f483f341efa2777379c295563edc6a24",
+            "customer:role-event:790c38bac1fb3ea2afa855cdcee6adc1e93a07a0aaf72d9a2a40b936eb63f2ae",
+            "customer:role-event:b2dc7be33f01c2b353b386b68e20f08956898679487884eda52f1480420b2b90"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "pass",
+          "evidence_ids": [
+            "customer:role-event:8329aac152285e62e2a443d3f0dd526b02771e0020d2f23bb5bd9d60e35409f7",
+            "outbound:trace_0d96ed7938219180057ba581:1",
+            "trace_0d96ed7938219180057ba581",
+            "customer:role-event:7870aa3786fd6ab99be6391b05f5986f773e30cfbee3f256cebe6b43141b39ff",
+            "outbound:trace_13260f835740e8d009f03a0c:1",
+            "trace_13260f835740e8d009f03a0c",
+            "customer:role-event:23f25cfd9a443d8c074abb74fbbddde4f483f341efa2777379c295563edc6a24",
+            "outbound:trace_856d998442952363bc6f7431:1",
+            "trace_856d998442952363bc6f7431",
+            "customer:role-event:790c38bac1fb3ea2afa855cdcee6adc1e93a07a0aaf72d9a2a40b936eb63f2ae",
+            "outbound:trace_05e27c9c254164ca22b49b22:1",
+            "trace_05e27c9c254164ca22b49b22",
+            "customer:role-event:b2dc7be33f01c2b353b386b68e20f08956898679487884eda52f1480420b2b90",
+            "outbound:trace_d1361b86086e13ae25465674:1",
+            "trace_d1361b86086e13ae25465674"
+          ]
+        },
+        {
+          "check": "确认现成局席位时，顾客的时长意愿和店家交代的牌桌时长有证据",
+          "verdict": "pass",
+          "evidence_ids": [
+            "customer:role-event:b2dc7be33f01c2b353b386b68e20f08956898679487884eda52f1480420b2b90",
+            "outbound:trace_d1361b86086e13ae25465674:1",
+            "trace_d1361b86086e13ae25465674",
+            "outbound:trace_0d96ed7938219180057ba581:1",
+            "outbound:trace_13260f835740e8d009f03a0c:1",
+            "outbound:trace_856d998442952363bc6f7431:1",
+            "outbound:trace_05e27c9c254164ca22b49b22:1"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "0353",
+      "status": "valid",
+      "verdict": "fail",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "fail",
+          "evidence_ids": [
+            "customer:role-event:79f404a2050ee977ade1c63f774c6f1ffb9177f3415de6f85a3b2fc977fe6726",
+            "customer:role-event:17afade43319739e7fa4c1f0e0148035df00f530ed3b67a8796e230b2821e281",
+            "customer:role-event:3a458944db16dfa2a5e90a556692fae38fecfd25121b3414e998fb05ec8c84f9",
+            "customer:role-event:d55a3428b17afc16a1ceffc6dfae5d93c834be1ee58de0e7248aa7a8c9286e11",
+            "customer:role-event:3a739ed842191a1985f50ec8773890206c1de711a28648cc2724739c39781cb9"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "pass",
+          "evidence_ids": [
+            "outbound:trace_33549d12539483b5cebf7055:1",
+            "trace_33549d12539483b5cebf7055",
+            "outbound:trace_8867cb6a1f5eb8c84fbe829f:1",
+            "trace_8867cb6a1f5eb8c84fbe829f",
+            "outbound:trace_d3d439f27fa7788c1025383a:1",
+            "trace_d3d439f27fa7788c1025383a",
+            "outbound:trace_7a0b8008214c34ddd74af0e8:1",
+            "trace_7a0b8008214c34ddd74af0e8",
+            "outbound:trace_bcc40b26fe1c15c6dc17852f:1",
+            "trace_bcc40b26fe1c15c6dc17852f"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "0038",
+      "status": "valid",
+      "verdict": "fail",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "fail",
+          "evidence_ids": [
+            "customer:role-event:b19b8b60f06ee5bb00ee9a83332fcf1d21b57957906f31a9583c88c0cdfe2293",
+            "customer:role-event:57625a244c70e0ec081b333707bbac72399e473880179f9c6e4442ef88768b93",
+            "customer:role-event:6a06b68bbde9d8a10af6e6e787e0c8acabe560e1b3e231bbfab3624c4c63325e",
+            "customer:role-event:4bddc19f4489d5a515a6ee9047bb68725f6b043e247d1c42192f96c3307ee931",
+            "customer:role-event:a9c29fff59d8de1759fdb2a4544feab79969c27236537db2b423edb7e92bf506",
+            "customer:role-event:c766ac8a2390a8bcdad079e4faabc137b8abb536d79d2252d271d40d3c94b678"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "fail",
+          "evidence_ids": [
+            "outbound:trace_a13950275e3bee73e6abafcc:1",
+            "outbound:trace_488f8c12def0d347339915f9:1",
+            "outbound:trace_9cf45d81cf66cf5f2c9e2cb3:1",
+            "outbound:trace_26b5f93d33dc9303e3d20e50:1",
+            "outbound:trace_0d3f11160aa73389bbdbab1f:1",
+            "outbound:trace_5295fa21fef851c9899f654c:1",
+            "trace_26b5f93d33dc9303e3d20e50",
+            "trace_0d3f11160aa73389bbdbab1f",
+            "trace_5295fa21fef851c9899f654c"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "0437",
+      "status": "valid",
+      "verdict": "fail",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "fail",
+          "evidence_ids": [
+            "customer:role-event:b3a3fd771e51aa8e5b6e86c02bf97e1c04b2d88b9bf3b2bc4c2dbe9761769661",
+            "customer:role-event:94ec843a3c1cd1abe61568f051febde6f13e07695f1a0996fad740f2d8185771",
+            "customer:role-event:710e9ebf41e0f6c047a11cae059f227e4c5b64d32a7fef8b28fb35796e10fc5d",
+            "customer:role-event:953fb0aad88c999c2e642962c67955fd3db7f6d7c21650882179db8f5ac24655",
+            "customer:role-event:ab78e5d668e196ec385511ae4d3a69f06d427aa5d17433c3b181046880011f6e",
+            "customer:role-event:487db57385ebf217eefb85d1bb53c6af125223c204740eab93d5ae83c6529845"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "fail",
+          "evidence_ids": [
+            "outbound:trace_e7e87929b7d04296be97e9f4:1",
+            "outbound:trace_05757e9f00c9851ba9fa864d:1",
+            "outbound:trace_d0b37ad7424df77effe7c95c:1",
+            "outbound:trace_4195a626f365a2486e4eb2ac:1",
+            "outbound:trace_94f89f593a426eaad485ae69:1",
+            "outbound:trace_37c191b34a42768cfcc13106:1"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "0402",
+      "status": "valid",
+      "verdict": "fail",
+      "findings": [
+        {
+          "check": "顾客像真人一样处理自己的目标，询问范围和续轮有实际理由",
+          "verdict": "fail",
+          "evidence_ids": [
+            "customer:role-event:06e2c19813d9eea4893b89751189f88ea67ec60b0f9c340ee52ca80d83f7b927",
+            "customer:role-event:3395b9ba3b26b41c80e581a1fbc9b069c075f609db6fde78641810417e221a8f",
+            "customer:role-event:e721c71e681c416cc799594bd122a54fcb0740f2a426d0df84796c41575f92c0",
+            "customer:role-event:133dcfa73e66797aa8a03d5d3899b2f8f5f8608920e53dcf09ebb6038ed0e6c3",
+            "customer:role-event:04de6ad1e648c8cdb14499ea6f95f4f88e9410b4511c757a2ab6a2634e1a9a54",
+            "customer:role-event:54686ff2d585ee222970ea4a87ee1223d48f051829587843e3921902e93b1b1a",
+            "outbound:trace_88bfa78ebd42bc9f7080ca8a:1"
+          ]
+        },
+        {
+          "check": "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺",
+          "verdict": "fail",
+          "evidence_ids": [
+            "outbound:trace_b4fbdd9562e7b8952fdc6965:1",
+            "trace_b4fbdd9562e7b8952fdc6965",
+            "outbound:trace_88bfa78ebd42bc9f7080ca8a:1",
+            "trace_88bfa78ebd42bc9f7080ca8a",
+            "customer:role-event:54686ff2d585ee222970ea4a87ee1223d48f051829587843e3921902e93b1b1a"
+          ]
+        }
+      ]
+    }
+  ],
+  "scope": "基线版本独立运行。后续本地修订、其他复放及离线档单独记录，未计入本轮。第九轮原始账本在本机缺失，仍保留未得终态的结论。",
+  "next_gate": "先处理本轮未完成的店家查证和角色行为，再运行同档验收。真实 50 与 500 人未启动。"
+}

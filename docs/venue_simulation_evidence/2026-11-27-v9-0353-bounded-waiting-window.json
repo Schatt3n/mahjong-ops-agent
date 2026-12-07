@@ -1,0 +1,33 @@
+{
+  "source_evidence": "2026-11-27-v9-0353-future-match-notification.json",
+  "baseline": "015726c71415df86eeca613b80828614caecdf29",
+  "scope": "只验收顾客明确同意候补并补全可执行时段后的登记、匹配和待发稿。原来话只有「改天」，当时十点以后能到属于已取消的当晚，仍不足以登记跨日时段。这次没有复验模型如何追问原话，也没有真实模型或真实外发。",
+  "source_fixture": {
+    "mode": "离线合同桩，真实 ToolGateway、Memory / SQLite Store、MatchTrigger 和草稿状态",
+    "registration_at": "2026-11-25T19:00:00+08:00",
+    "game_type": "sichuan_mahjong",
+    "stake": "1",
+    "confirmed_opening_window": {
+      "start_at": "2026-11-26T19:00:00+08:00",
+      "end_at": "2026-11-26T21:00:00+08:00"
+    },
+    "default_expiry": "2026-11-26T21:00:00+08:00",
+    "explicit_expiry_control": "2026-11-26T18:30:00+08:00"
+  },
+  "observed": [
+    "SQLite 重开后保留已确认的开场闭区间和实际失效时间。重复登记复用幂等结果。",
+    "店家盘点时可匹配次日未来开场。19:00 和 21:00 两个端点均可各自命中，排除今晚、窗口外、开场未定、已过开场、错档和错玩法。",
+    "明确通知截止可以早于开场，截止时即使有合适桌也不会起草。无时区、区间倒序、失效时点已过或晚于区间末端均被拒绝。",
+    "有效匹配只生成同候补顾客的一份 pending_approval 草稿。重复触发没有第二份草稿，未占座，未产生模拟或真实送达。"
+  ],
+  "offline": {
+    "command": "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_waiting_list_match.py tests/test_stake_ranges.py tests/test_customer_visible_contract.py tests/test_follow_up_commitment_evidence.py tests/test_follow_up_semantic_evidence.py tests/simulation/test_venue_write_guard.py",
+    "passed": 456,
+    "scope": "基线加候补范围改动的隔离工作树。中文文档与差异空白检查通过。"
+  },
+  "remaining": [
+    "真模型复验含糊改天的追问、补齐条件后的登记与如实回执。",
+    "候补匹配尚未接通审批后的实际沙盒私聊投递。完成前草稿不计为客户收到通知。",
+    "实现审批或适用授权下的发送领取、失效或撤回重校验、好友身份与联系时段、同一收件人幂等回执。复核后续同桌确认的依据，待发稿目前可建立已有局的内部关联，未来需独立核查真实送达。"
+  ]
+}

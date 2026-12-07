@@ -28,11 +28,12 @@ def _policy(store, room_id="board-a", **kwargs):
     store.upsert_group_room_policy(GroupRoomPolicy(room_id=room_id, **kwargs))
 
 
-def _create(store, *, conversation_id="wechaty:contact:ordinary", owner="owner"):
+def _create(store, *, conversation_id="wechaty:contact:ordinary", owner="owner", duration_hours=None):
     return store.create_game(
         conversation_id=conversation_id, organizer_id=owner, organizer_name="常客",
         requirement={"game_type": "national_standard_mahjong", "stake": "1", "cap_score": 256,
-                     "smoke_preference": "any", "start_time_kind": "asap_when_full"},
+                     "smoke_preference": "any", "start_time_kind": "asap_when_full",
+                     **({"duration_hours": duration_hours} if duration_hours is not None else {})},
         known_players=[{"customer_id": owner, "display_name": "常客", "seat_count": 1}],
         trace_id="trace-create",
     )
@@ -345,7 +346,8 @@ def test_runtime_main_and_production_review_receive_safe_board_arrangement(store
                 calls = [ToolCall(name="create_game", arguments={
                     "organizer_id": "owner", "organizer_name": "常客",
                     "requirement": {"game_type": "national_standard_mahjong", "stake": "1", "cap_score": 256,
-                                    "smoke_preference": "any", "start_time_kind": "asap_when_full"},
+                                    "smoke_preference": "any", "start_time_kind": "asap_when_full",
+                                    "duration_hours": 3.5},
                     "known_players": [{"customer_id": "owner", "display_name": "常客", "seat_count": 1}],
                 }, reason="按明确委托真实建局", call_id="create-1", depends_on=[])]
             elif step == 2:
@@ -375,13 +377,20 @@ def test_runtime_main_and_production_review_receive_safe_board_arrangement(store
     runtime = AgentRuntime(store=store, llm_client=MainClient(),
         reply_self_review_enabled=True, reply_self_review_client=ReviewClient())
     result = runtime.handle_user_message(UserMessage(conversation_id="ordinary-private", sender_id="owner",
-        sender_name="常客", text="我一个人，国标1块256封顶，烟不限，人齐开，帮我组一桌", message_id="private-request"))
+        sender_name="常客", text="我一个人，国标1块256封顶，烟不限，人齐开，打三个半小时，帮我组一桌",
+        message_id="private-request"))
     assert result.status == "completed" and len(main_contexts) == 3 and len(review_contexts) == 1
     expected = next(item.result["board_arrangement"] for item in result.tool_results if item.name == "create_game")
     assert expected["status"] == "scheduled" and expected["publication_sent"] is False
     for context in [main_contexts[1], main_contexts[2], review_contexts[0]]:
         evidence = next(item for item in context["turn_tool_evidence"] if item["name"] == "create_game")
         assert evidence["result"]["board_arrangement"] == expected
+    search_evidence = next(item for item in main_contexts[2]["turn_tool_evidence"] if item["name"] == "search_customers")
+    search_facts = search_evidence["result"]["continuation"]["authoritative_facts"]
+    if has_candidate:
+        assert search_facts["candidate_invite_terms"]["duration_hours"] == 3.5
+    else:
+        assert "candidate_invite_terms" not in search_facts
     assert "NEVER_EXPOSE_PRIVATE_BOARD_ID" not in json.dumps(main_contexts + review_contexts)
 
 
@@ -395,7 +404,7 @@ def test_candidate_continuation_uses_real_board_responsibility_without_forcing_p
     if has_candidate:
         store.upsert_customer(CustomerProfile(customer_id="candidate", display_name="候选客户",
             preferred_games=["national_standard_mahjong"], preferred_stakes=["1"], smoke_preference="any"))
-    game, _ = _create(store)
+    game, _ = _create(store, duration_hours=3.5)
     before_tasks = {item.task_id: item.to_dict() for item in _tasks(store)}
     result = ToolGateway(store).execute(ToolCall(name="search_customers", arguments={
         "game_id": game.game_id, "exclude_customer_ids": ["owner"],
@@ -405,9 +414,18 @@ def test_candidate_continuation_uses_real_board_responsibility_without_forcing_p
     assert bool(result.result["candidates"]) is has_candidate
     continuation = result.result["continuation"]
     assert continuation["can_stop"] is (configured_board or not has_candidate)
-    board = continuation["authoritative_facts"]["board_arrangement"]
+    facts = continuation["authoritative_facts"]
+    board = facts["board_arrangement"]
     assert board == store.game_board_arrangement(game.game_id)
     assert "PRIVATE_BOARD_IDENTIFIER" not in json.dumps(board)
+    if has_candidate:
+        terms = facts["candidate_invite_terms"]
+        assert terms["duration_hours"] == game.requirement["duration_hours"] == 3.5
+        assert set(terms).isdisjoint({"seat_summary", "seat_claims", "seat_format", "participants", "requesting_party",
+                                    "known_player_count", "remaining_seats", "needed_seats", "seats_total"})
+        assert "常客" not in json.dumps(terms, ensure_ascii=False)
+    else:
+        assert "candidate_invite_terms" not in facts
     assert {item.task_id: item.to_dict() for item in _tasks(store)} == before_tasks
     assert not store.invite_drafts and not store.outbound_message_drafts
     if configured_board:

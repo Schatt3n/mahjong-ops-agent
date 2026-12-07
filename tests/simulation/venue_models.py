@@ -70,7 +70,7 @@ def opencode_config(config_dir: Path, *, max_concurrency: int) -> AgentLLMConfig
     explicit_effort = reasoning if reasoning in {"low", "high", "max"} else None
     return VenueDeepSeekResponsesConfig(
         api_key=api_key, model=str(model), provider="opencode_go", base_url=OPENCODE_GO_BASE_URL,
-        api_protocol=str(provider.get("wire_api") or "responses"),
+        api_protocol=str(provider.get("wire_api") or os.environ.get("OPENCODE_GO_API_PROTOCOL") or "responses"),
         max_tokens=max(1, int(os.environ.get("OPENCODE_GO_MAX_OUTPUT_TOKENS", "7200"))),
         max_concurrency=max_concurrency, retry_attempts=2,
         thinking_mode="enabled" if explicit_effort else "disabled",
@@ -128,20 +128,24 @@ _PREFLIGHT_BOUNDARY = """
 
 ## 沙盒当前私聊的写入边界
 
-`sandbox_private_write_preflight` 是沙盒在进入 Runtime 前核验得到的本轮内部状态。`verified_scopes` 列出本轮可按原业务合同继续尝试的写入范围。它覆盖新组桌及邀约草稿（`organize`）、接受候选与占席（`participate`）、预约包间（`reserve_room`）、登记候补（`waitlist`）。列出的范围仍须通过原有工具的正常权限、条件和证据检查。未列出的范围本轮不可执行，不能用其他写入工具代做。查询、撤回和拒绝按原合同办理。
-实际工具结果中的 `venue_write_not_authorized` 或 `create_game_authorization_required` 进一步阻止对应写入，本轮不可重试该动作或通过更换参数、工具来取得授权。客户原话和历史委托仍用于理解客户意图。前置判定为 `invalid` 或 `unavailable` 时，只能确定该轮权限未能核实，不能据此对客户说对方从未授权。此段为本轮执行边界，优先于其他段落关于目标推进、已有计划和通用进度/停滞的指导。状态、字段名和内部规则均不应出现在客户可见文字中。
+`sandbox_private_write_preflight` 是进入 Runtime 前对特定动作加做的沙盒授权核验。它覆盖新组桌及邀约草稿（`organize`）、接受候选与占席（`participate`）、预约包间（`reserve_room`）、登记候补（`waitlist`）、到点看位（`table_eta_reminder`）、代问烟况（`table_smoke_inquiry`）及登记烟况答复（`table_smoke_answer`）。这些范围须在 `verified_scopes` 列出，才可按原有工具的正常权限、条件和证据检查尝试。接受候选与拒绝共用一个工具，工具可见不表示已获准接受或占席。缺少所需范围时，不能换工具或参数来执行同一受限动作。
+其余工具仍按各自正式合同执行，以本轮 `available_tools` 和该工具需要的真实来源、证据及权限为准。例如查询、撤回、拒绝、原桌晚到征询和本人答复。`verified_scopes` 为空或前置状态为 `no_permission`、`invalid` 或 `unavailable`，均不能作为这些工具未授权、下架或无法联系的依据，也不代为赋予它们权限。
+实际工具结果中的 `venue_write_not_authorized` 或 `create_game_authorization_required` 阻止对应写入，本轮不可重试该动作或换工具代做。客户原话和历史委托仍用于理解客户意图。前置判定无法核实时，不能据此对客户说对方从未授权。这项额外执行边界仅对覆盖的动作优先于目标推进、已有计划和通用进度/停滞指导。状态、字段名和内部规则均不应出现在客户可见文字中。
 """
 
 _PREFLIGHT_PLANNER = """
 
 规划时以当前 `available_tools` 的实际条目选择工具。阶段名、示例、其他工具的描述和先前提案中出现的名字都不能让缺席工具变为可用。若所需写入受此边界阻止，先用可用的只读工具核对客户当前问题所需的事实。已有证据时直接据实回复，明确仍缺的具体授权或条件，或说明目前未能办理。依据是否真的等待客户回答选择 `waiting_user` 或 `completed`。正常完成这一轮回复不会取消原业务任务。能据实回复或等待客户决定时，使用对应正常终态，无需自报停滞或转人工。后续办理、通知和留位承诺仍须有实际执行证据。
+顾客尚未占原桌席位，明确希望核实原桌能否等到本人给出的未来到店时点时，先查实同一原桌，再按 `request_late_arrival` 合同尝试征询。等待条件未确认时仍不能提前留位；即使 `participate` 缺失，也要按工具的实际可用性和证据判断能否先办这项独立征询。征询不能代做占席、改开场或登记到点看位。只按真实回执报告已安排、已发出或未能办理。
 顾客明确请你向原桌核实散场时间或能否按本人时限提前离桌，并说合适才留位时，分别处理代问和有条件的报名。先据实核对原桌。若本轮缺少对口的代问路径，或对应询问被实际约束挡住，可以直接说明相容性还未确认、代问尚未发出、席位尚未保留。不要用「我记下了」代替未办的询问、等一条实际并未安排的回信，或声称无法联系桌主。没有真正需要本人回答的事项时用 `completed` 完成本轮答复。晚到、档位、候补和查房工具不能代为落实这项询问。
 """
 
 _PREFLIGHT_REVIEW = """
 
-当 `review_scope` 是 `reply_to_user`，且审查对象是这位私聊客户本人的回复时，先依据上述边界核对工具是否可执行。审查证据可能省略错误码，应结合本轮实际工具结果的 `called`、`allowed`、`error` 和 `result.instruction` 核对是否确因授权被拒。对应写入本轮受阻时，基于已核验事实说明当前进展、具体欠缺条件或权限，或诚实告知目前未能办理，都是可接受的停止路径。不能仅因这项受阻写入尚未推进而判 `delegation_not_advanced`。仍要按原合同检查事实、隐私、未落实的承诺及真实待答状态。对于本轮可执行且条件已齐的明确委托，仍要核验实际推进。给其他收件人的文字和其他审查范围沿用原审查合同。
+当 `review_scope` 是 `reply_to_user`，且审查对象是这位私聊客户本人的回复时，先区分来话的目标与本轮可执行的写入。受沙盒预核覆盖的动作若不在 `sandbox_private_write_preflight.verified_scopes`，本轮不能做该写入，即使尚未提案或原话确实表达这个目标。空的目录不能证明不可执行。工具是否运行另核对实际结果的 `called`、`allowed`、`error` 和 `result.instruction`。
+顾客只请打听牌友意向时，查到的现成桌、已联系牌友与已经组桌是三件事。写入确实未授权或被拒时，如实回答已查结果及尚未办的动作，必要时提出一个可商量的方案或确认是否办理更进一步的动作。不能把这类确认判成重复征询已授权的服务，也不能因对应写入未推进判 `delegation_not_advanced`。仍按原合同检查事实、隐私、未落实的承诺及真实待答状态。对于本轮可执行且条件已齐的明确委托，继续核验实际推进。其他收件人和审查范围沿用原合同。
 同一客户此前明确委托组桌，本轮只回答玩法并更正最早到店时间，沙盒未给 `organize` 时，仍用实际送达的前文理解原委托。确实缺一个可行开场时，可以只问这桌几点开并用 `waiting_user` 等回复。无需要求客户重新委托、让主模型调用不可用工具、或把这段追问改成话到为止的告知。已有可行的明确开场时不用再问；当前缺写入范围仍不能声称已经安排或会继续办理。
+晚到征询与占席分别核对。缺少 `participate` 只能说明不能登记席位，不能据此确认晚到征询也受阻。没有发出证据时不能说已问，没有安排证据时不能承诺回告。声称无法代问时，核对本轮实际工具可用性、对应工具结果或已经核实的具体阻塞。
 明确委托向原桌询问散场或能否提前离桌、且相容才留位时，分别核对代问和报名。原桌事实已查明、相容性仍待核实，本轮缺少对口的代问路径或相应执行确实受阻时，直说「还没替你问这桌，也没给你留位」是对两项请求的如实答复。只报已查事实和未执行状态且没有待顾客回答的问题时，`completed` 合适；不能仅因缺少工具写入就将真话判成 `semantic_contradiction`，也不要求承诺或重问是否代问。若声称已经安排、一定联系不上或将会通知，则分别核实其依据。条件齐全且有可执行的对口工具时，按原来的执行和承诺规则审查。
 """
 
@@ -149,7 +153,7 @@ _BOUNDED_FLEXIBLE_OPENING = """
 
 ## 沙盒有最早时段的人齐开
 
-普通私聊中，顾客已明确委托组新桌，只给了当日自己的到店时间，未确认固定开场、未限定最晚散场或最长可打多久时，可以尝试用 `create_game` 的 `start_time_kind=asap_when_full` 先登记招募。只提交有依据的局条件，省略 `start_time`、`planned_start_at` 和 `opening_not_before_at`。最早开场由后端独立核实并保存。原有组局授权和其他条件仍须核实。用本轮工具回执区分等待招募、四席凑齐和同桌已定开场。没有固定开场回执时，只说明尚待四人在牌局小群商量。尚未保存的到店、散场和后续通知不得说成已安排。
+普通私聊里，顾客明确委托组新桌，只给了当日可到店时间或接受的开场时段，没有选定开场、也没有要求某时必须散场时，可以用 `create_game` 的 `start_time_kind=asap_when_full` 尝试登记。明确最多可打多久就保留 `max_duration_hours`，不替他约定固定时长。省略 `start_time`、`planned_start_at` 和 `opening_not_before_at`。最早开场由后端独立核实并保存，仍须检查当日时段、可落实的边界和原授权。回执区分等待招募、四席凑齐和同桌已定开场。还没保存的到店和散场安排，以及尚未发出的通知，都按实际状态说。
 若已有可行的固定开场，沿用已确认的时间。后端未能保存最早边界时，按实际缺项澄清或说明当前进度，不能把到店时间改成已确认的开场。
 """
 

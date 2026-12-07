@@ -99,13 +99,27 @@ from mahjong_agent_runtime.customer_visible_contract import (  # noqa: E402
     customer_visible_text_contract_violations,
 )
 from mahjong_agent_runtime.domains.delivered_game_offer import DELIVERED_GAME_OFFER  # noqa: E402
+from mahjong_agent_runtime.group_chat.waiting_match_delivery import (
+    WAITING_MATCH_NOTICE_TASK_TYPE, handle_waiting_match_notice, verify_waiting_match_claim,
+)
 from mahjong_agent_runtime.domains.full_table_notice import FULL_TABLE_NOTICE_TASK_TYPE  # noqa: E402
 from mahjong_agent_runtime.domains.invitation_policy import (  # noqa: E402
     has_manual_invite_claim, manual_invite_block_reason, manual_invite_message_id,
 )
+from mahjong_agent_runtime.domains.table_condition_negotiation import table_condition_context  # noqa: E402
+from mahjong_agent_runtime.group_chat.smoke_confirmation import SMOKE_DELIVERY_TYPES
+from mahjong_agent_runtime.group_chat.smoke_delivery import handle_smoke_delivery, verify_smoke_delivery_claim
 from mahjong_agent_runtime.group_chat.late_arrival_delivery import (  # noqa: E402
     LATE_ARRIVAL_DELIVERY_TYPES, handle_late_arrival_delivery, verify_late_arrival_delivery_claim,
 )
+from mahjong_agent_runtime.group_chat.table_condition_delivery import (  # noqa: E402
+    TABLE_CONDITION_DELIVERY_TYPES, handle_table_condition_delivery, verify_table_condition_delivery_claim,
+)
+from mahjong_agent_runtime.group_chat.table_departure_delivery import (  # noqa: E402
+    TABLE_DEPARTURE_FOLLOW_UP, TableDepartureFollowUpNeedsOwner, handle_table_departure_follow_up,
+    verify_table_departure_follow_up_claim,
+)
+from mahjong_agent_runtime.group_chat.table_departure import TABLE_GROUP_LINK, handle_table_group_departure  # noqa: E402
 from mahjong_agent_runtime.group_chat.board_trigger import schedule_board_start_boundary  # noqa: E402
 from mahjong_agent_runtime.hooks import HookEvent  # noqa: E402
 from mahjong_agent_runtime.late_arrival import late_arrival_context  # noqa: E402
@@ -546,6 +560,7 @@ def runtime_manifest(runtime: AgentRuntime) -> dict:
                 "/api/simulations/manual",
             ],
             "workspaces": ["/", "/developer"],
+            "owner_table_group": ["/api/table-group/bind", "/api/table-group/confirm-departure"],
             "runtime": ["/api/runtime"],
             "health": ["/api/health"],
         },
@@ -625,6 +640,7 @@ def append_channel_raw_evidence(record: dict, *, channel: str, log_path: Path, e
 
 
 BRIDGE_CHANNELS = ("wechaty", "agent-wechat")
+WECHATY_ROOM_DEPARTURE_EVENT = "room_member_departed"
 # 复用同一套桥接语义的通道。agent-wechat 与 wechaty 操作的是同一个微信账号与同一批
 # wxid/群 id，因此共享会话命名空间（wechaty:contact: / wechaty:room:）；观察、身份
 # 和外发草稿仍按真实通道名分开记录。
@@ -2106,7 +2122,8 @@ def _wechaty_auxiliary_context(
     visible = [turn for turn in history if not turn.metadata.get("context_invalidated") and (
         (turn.role == ConversationRole.USER and turn.sender_id == message.sender_id)
         or (turn.role == ConversationRole.ASSISTANT
-            and (not delivered_only or turn.metadata.get("delivery_status") == "delivered"))
+            and (turn.metadata.get("delivery_status") == "delivered"
+                 or (not delivered_only and turn.metadata.get("message_type") != TABLE_DEPARTURE_FOLLOW_UP)))
     )]
     return {
         "recent_conversation": [turn_payload_for_context(turn) for turn in (visible[-limit:] if limit else [])],
@@ -2128,6 +2145,9 @@ def build_wechaty_input_gate_payload(
     )
     pending_arrivals = late_arrival_context(runtime.store, conversation_id=message.conversation_id,
                                             sender_id=message.sender_id, at=max(now(), message.sent_at))
+    condition_questions = (table_condition_context(runtime.store, conversation_id=message.conversation_id,
+        sender_id=message.sender_id, at=max(now(), message.sent_at)).get("pending_table_condition_questions")
+        if message.metadata.get("is_room") is not True else None)
     return {
         "runtime": "mahjong_agent_runtime",
         "gate": "wechaty_input_gate",
@@ -2152,6 +2172,7 @@ def build_wechaty_input_gate_payload(
         },
         **context,
         **pending_arrivals,
+        **({"pending_table_condition_questions": condition_questions} if condition_questions else {}),
         "policy": {
             "purpose": "只判断微信消息是否进入麻将馆运营主流程。",
             "route_when": [
@@ -2406,14 +2427,20 @@ def wechaty_message_idempotency_key(message: UserMessage) -> str:
 
 
 def review_result_safe_text(review_result: ToolResult, *, item_id: str) -> str:
+    """只取没有审查执行错误且通过确定性合同的闲聊改写。"""
     item_reviews = review_result.result.get("item_reviews")
-    if not isinstance(item_reviews, list) or bool(review_result.result.get("needs_human")):
+    if (review_result.error is not None or not isinstance(item_reviews, list)
+            or review_result.result.get("needs_human")):
         return ""
     for item in item_reviews:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or item.get("item_id") != item_id:
             continue
-        if str(item.get("item_id") or "") == item_id:
-            return str(item.get("suggested_safe_text") or "").strip()
+        suggested_text = str(item.get("suggested_safe_text") or "").strip()
+        # 模型的拒绝标签可能指向原稿，后端追加的合同违规指向改写本身。
+        if (any(rule.startswith("customer_visible_contract:") for rule in item.get("violations", []))
+                or customer_visible_text_contract_violations(suggested_text)):
+            return ""
+        return suggested_text
     return ""
 
 
@@ -3897,6 +3924,47 @@ def retain_silent_visual_observations(runtime: AgentRuntime, message: UserMessag
             })
 
 
+def _route_wechaty_room_departure(payload: dict, *, trace_id: str, channel: str, trace_recorder) -> dict:
+    """核对具名的 Puppet 退群信封和实时群授权，再交给业务事务；不创建对话或群回复。"""
+    room = payload.get("room")
+    listener = payload.get("listener")
+    room_id = room.get("id") if isinstance(room, dict) else None
+    listener_id = listener.get("id") if isinstance(listener, dict) else None
+    member_id = payload.get("sender_id")
+    occurred_at = payload.get("event_at")
+    bot_id = os.getenv("MAHJONG_WECHATY_BOT_ID", "").strip()
+    audit = {"channel": channel, "routed_to_agent": False, "reason": "invalid_room_departure_evidence"}
+    response = {"routed_to_agent": False, "audit": audit, "agent_result": None}
+    if (channel != "wechaty" or payload.get("platform_name") != "wechaty"
+            or payload.get("departure_kind") != "voluntary" or payload.get("is_room") is not True
+            or payload.get("self_message") is not False or not _valid_wechat_peer_id(room_id)
+            or not valid_wechat_contact_id(member_id) or not valid_wechat_contact_id(listener_id)
+            or member_id == listener_id or (bot_id and (listener_id != bot_id or member_id == bot_id))
+            or payload.get("actor_id") != member_id or payload.get("conversation_id") != f"wechaty:room:{room_id}"
+            or not isinstance(occurred_at, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", occurred_at) is None):
+        trace_recorder.record(trace_id, "wechaty_room_departure_not_routed", audit)
+        return response
+    event_time = _agent_wechat_group_permission_time(occurred_at)
+    scope = json.dumps([room_id, member_id, listener_id, occurred_at], ensure_ascii=False, separators=(",", ":"))
+    event_id = "wechaty-room-leave-" + hashlib.sha256(scope.encode("utf-8")).hexdigest()
+    if event_time is None or event_id != payload.get("message_id") or event_id != payload.get("source_message_id"):
+        trace_recorder.record(trace_id, "wechaty_room_departure_not_routed", audit)
+        return response
+    # 退群信封只有群 ID。主题匹配不能授予自动释放席位；显式仅观察配置优先于已有托管记录。
+    if (not env_bool("MAHJONG_WECHATY_AUTO_ROUTE_TO_AGENT", True)
+            or room_id not in configured_wechaty_managed_rooms()["room_ids"]
+            or room_id in configured_wechaty_observe_only_rooms()["room_ids"]):
+        audit["reason"] = "room_departure_not_managed"
+        trace_recorder.record(trace_id, "wechaty_room_departure_not_routed", audit)
+        return {**response, "observe_only": True}
+    runtime = get_runtime()
+    result = handle_table_group_departure(runtime.store, channel=channel, room_id=room_id,
+        external_user_id=member_id, event_id=event_id, occurred_at=event_time,
+        trace_id=trace_id, trace_recorder=runtime.trace_recorder)
+    audit["reason"] = "room_departure_handled"
+    return {**response, "managed_group": True, "table_departure": result}
+
+
 def route_channel_raw_to_agent(
     payload: dict, *, trace_id: str, channel: str = "wechaty", defer_casual_reply: bool = False,
     group_topic_retry: PendingInputBatch | None = None,
@@ -3908,6 +3976,8 @@ def route_channel_raw_to_agent(
     """
     normalized = normalize_channel_name(channel)
     trace_recorder = JsonlTraceRecorder(TRACE_PATH)
+    if payload.get("event_type") == WECHATY_ROOM_DEPARTURE_EVENT:
+        return _route_wechaty_room_departure(payload, trace_id=trace_id, channel=normalized, trace_recorder=trace_recorder)
     native_group = normalized == "agent-wechat" and bool(payload.get("is_room"))
     group_rule = {}
     raw = {}
@@ -4734,6 +4804,11 @@ class WechatyGroupMessenger:
         self.store = runtime.store
         self.publication_guard = publication_guard
         self.suppress_group_reply = suppress_group_reply
+        self._confirmed_group_replies: set[tuple[str, str]] = set()
+
+    def confirmed_group_reply_id(self, room_id: str, message_id: str) -> bool:
+        """核对本次适配器实例确实收到的平台群回复编号，临时返回值不能用于后续引用。"""
+        return (room_id, message_id) in self._confirmed_group_replies
 
     def send_group_message(self, room_id: str, text: str, *, metadata: dict | None = None) -> str:
         """按群策略发送；看板受阻交由调度延期，不能用假回执清除持久任务。"""
@@ -4778,13 +4853,17 @@ class WechatyGroupMessenger:
         details = metadata or {}
         origin_room_id = str(details.get("origin_room_id") or "").strip()
         message_type = details.get("message_type")
-        exact_notice = message_type == FULL_TABLE_NOTICE_TASK_TYPE or message_type in LATE_ARRIVAL_DELIVERY_TYPES
+        exact_notice = message_type == FULL_TABLE_NOTICE_TASK_TYPE or message_type in (
+            LATE_ARRIVAL_DELIVERY_TYPES | SMOKE_DELIVERY_TYPES | TABLE_CONDITION_DELIVERY_TYPES
+            | {WAITING_MATCH_NOTICE_TASK_TYPE, TABLE_DEPARTURE_FOLLOW_UP})
         notice_key = "full_table_notice" if message_type == FULL_TABLE_NOTICE_TASK_TYPE else message_type
+        if message_type == TABLE_DEPARTURE_FOLLOW_UP and self.publication_guard is None:
+            raise RuntimeError("table departure follow-up requires revalidation of its delivery claim")
         if exact_notice and (not origin_room_id or not details.get("draft_id")):
             raise RuntimeError(f"{notice_key.replace('_', ' ')} requires an authorized origin room and stable delivery key")
         if origin_room_id:
             policy = self.store.get_group_room_policy(origin_room_id)
-            if exact_notice and (policy is None or not policy.board_enabled):
+            if exact_notice and (policy is None or (not policy.board_enabled and message_type != TABLE_DEPARTURE_FOLLOW_UP)):
                 raise ScheduledTaskDeferred(f"{notice_key}_room_paused")
             if policy is not None and (not policy.managed or not policy.outbound_enabled):
                 return self._suppressed_id(
@@ -4808,7 +4887,9 @@ class WechatyGroupMessenger:
         scoped_bridge = origin_room.startswith("bridge:")
         message_type = (metadata or {}).get("message_type")
         exact_notice = (target_type == "contact"
-                        and (message_type == FULL_TABLE_NOTICE_TASK_TYPE or message_type in LATE_ARRIVAL_DELIVERY_TYPES))
+                        and (message_type == FULL_TABLE_NOTICE_TASK_TYPE or message_type in (
+                            LATE_ARRIVAL_DELIVERY_TYPES | SMOKE_DELIVERY_TYPES | TABLE_CONDITION_DELIVERY_TYPES
+                            | {WAITING_MATCH_NOTICE_TASK_TYPE, TABLE_DEPARTURE_FOLLOW_UP})))
         notice_key = "full_table_notice" if message_type == FULL_TABLE_NOTICE_TASK_TYPE else message_type
 
         def room_paused() -> bool:
@@ -4828,6 +4909,8 @@ class WechatyGroupMessenger:
             )
             if exact_notice and (scoped_bridge or "agent-wechat" in (health.get("adapter"), health.get("transport"))):
                 # 原生账号的群回复授权只允许承接这条群来话，不能派生主动通知权限。
+                if message_type == TABLE_DEPARTURE_FOLLOW_UP:
+                    raise TableDepartureFollowUpNeedsOwner("table_departure_follow_up_native_proactive_unsupported")
                 raise ScheduledTaskDeferred(f"{notice_key}_native_proactive_unsupported")
             if scoped_bridge and health.get("transport") != "agent-wechat":
                 return self._suppressed_id(target=target, text=text, target_type=target_type,
@@ -4900,7 +4983,8 @@ class WechatyGroupMessenger:
                 metadata=metadata,
                 delivery_id=delivery_id,
             )
-        platform_message_id = str(response.get("message_id") or response.get("external_message_id") or "")
+        platform_identifier = response.get("message_id") or response.get("external_message_id")
+        platform_message_id = str(platform_identifier or "")
         message_id = platform_message_id or str(response.get("source_message_id") or "")
         if exact_notice:
             # 向后推进业务前必须拿到实际发送或桥接去重证据，不能用临时标识冒充交付。
@@ -4920,6 +5004,13 @@ class WechatyGroupMessenger:
                 message_id = str((metadata or {}).get("source_message_id") or "")
             if not message_id:
                 raise BoardPublicationError("group board bridge acknowledged no delivery identity")
+        if (target_type == "room" and (metadata or {}).get("message_type") == "agent_reply"
+                and isinstance(platform_identifier, str) and platform_identifier.strip()
+                and not response.get("delivery_uncertain") and not response.get("reference_pending")
+                and response.get("send_state") in (None, "", "sent", "accepted", "delivered")
+                and response.get("room_id") in (None, target.split(":", 2)[2] if scoped_bridge else target)):
+            # 只给群入口提供当前同步确认的外部编号。发送失败、未完成或仅有本地编号的来话仍无法被业务引用。
+            self._confirmed_group_replies.add((target, platform_message_id))
         message_id = message_id or f"wechaty_out_{secrets.token_hex(8)}"
         self.runtime.trace_recorder.record(
             trace_id,
@@ -4944,6 +5035,7 @@ class WechatyGroupMessenger:
         """
         from mahjong_agent_runtime.customer_visible_contract import customer_visible_text_contract_violations
         from mahjong_agent_runtime.customer_visible_review import customer_visible_content_review_approved
+        from mahjong_agent_runtime.group_chat.board_engine import EMPTY_BOARD_TEXT
         from mahjong_agent_runtime.group_chat.projections import board_registration_facts, public_group_game_summary
         from mahjong_agent_runtime.models import AgentAction
 
@@ -4969,11 +5061,24 @@ class WechatyGroupMessenger:
             public.pop("game_id", None)
             public["board_registration"] = board_registration_facts(game, at=as_of)
             public_games.append(public)
+        clears_snapshot = reference.metadata.get("clears_board_snapshot_id")
+
+        def validate_empty_board_transition() -> None:
+            """空版必须撤下同群实际发布的有内容版本，审查期间出现新局或新版本就重新投影。"""
+            latest = self.store.get_latest_board_snapshot(room_id)
+            if (text != EMPTY_BOARD_TEXT or reference.recipient_id != room_id
+                    or reference.metadata.get("room_id") != room_id or reference.metadata.get("item_game_ids") != []
+                    or latest is None or latest.snapshot_id != clears_snapshot
+                    or latest.conversation_id != board_conversation_id or not latest.items
+                    or self.store.get_board_eligible_games(room_id)):
+                raise BoardPublicationError("empty board projection has no current transition from a delivered board")
+
         if not public_games:
-            raise BoardPublicationError("group board projection has no game facts")
+            validate_empty_board_transition()
         message = UserMessage(
             conversation_id=board_conversation_id, sender_id="system", sender_name="麻将馆",
-            text="按已授权的群看板节奏发布公开缺人局，供有意向的客户按编号联系。",
+            text=("按已授权的群看板节奏更新公开缺人局。当前没有可报名的缺人局，更新先前显示有缺人的看板。"
+                  if not public_games else "按已授权的群看板节奏发布公开缺人局，供有意向的客户按编号联系。"),
             metadata={"source": "group", "is_room": True},
         )
         action = AgentAction(
@@ -4988,7 +5093,8 @@ class WechatyGroupMessenger:
                 "customer_visibility_contract": {"audience": "public_group", "private_identities_allowed": False},
                 "active_game_visible_summaries": public_games,
                 "turn_tool_evidence": [{"name": "public_board_projection", "called": True, "allowed": True,
-                    "result": {"public_games": public_games, "board_text": text}}],
+                    "result": {"public_games": public_games, "board_text": text,
+                               **({"no_recruiting_games": True} if not public_games else {})}}],
             },
             turn_budget=TokenBudget(max_tokens_per_call=64000, max_calls_per_turn=1),
             review_scope="group_board",
@@ -4996,6 +5102,8 @@ class WechatyGroupMessenger:
         if result is None or not customer_visible_content_review_approved(result):
             raise BoardPublicationError("group board content review did not approve publication")
         send_at = now()
+        if not public_games:
+            validate_empty_board_transition()
         for game_id, public in zip(game_ids, public_games):
             if board_registration_facts(self.store.require_game(str(game_id)), at=send_at) != public["board_registration"]:
                 # 审查跨过开场或桌况变动时，下一次领取从新事实重新渲染，不能再发可直接认领的旧稿。
@@ -5062,6 +5170,11 @@ class WechatyGroupMessenger:
                           "group_permission_observe_only"}:
                 raise ScheduledTaskDeferred(reason, delay_seconds=60)
             raise BoardPublicationError(reason)
+        if (metadata or {}).get("message_type") == TABLE_DEPARTURE_FOLLOW_UP and reason in {
+            "origin_managed_room_outbound_disabled", "wechaty_outbound_switch_disabled", "group_permission_observe_only",
+        }:
+            # 只把确认没有尝试发送的权限拦截交给店家；请求超时仍走原键重试以防双发。
+            raise TableDepartureFollowUpNeedsOwner(reason)
         return f"suppressed:{digest}"
 
 
@@ -5777,6 +5890,50 @@ def handle_due_scheduled_agent_task(task: ScheduledAgentTask, trace_id: str) -> 
         # 桌主待答项到期只结算任务，客户回复才可触发补位回告。
         return
     runtime = get_runtime()
+    if task.task_type == TABLE_DEPARTURE_FOLLOW_UP and task.aggregate_type == "game":
+        def departure_recipient():
+            """执行到桥接发送前，再核对领取与退群人的准确私聊。"""
+            return verify_table_departure_follow_up_claim(runtime.store, task, room_paused=agent_wechat_group_managed_paused)
+
+        try:
+            messenger = WechatyGroupMessenger(runtime, publication_guard=departure_recipient)
+            handle_table_departure_follow_up(runtime, messenger, task, trace_id,
+                                             room_paused=agent_wechat_group_managed_paused)
+        except TableDepartureFollowUpNeedsOwner as exc:
+            runtime.store.handoff_scheduled_task_to_owner(task.task_id, trace_id=trace_id, reason=str(exc),
+                                                          expected_attempts=task.attempts,
+                                                          expected_lease_until=task.lease_until)
+        return
+    if task.task_type in TABLE_CONDITION_DELIVERY_TYPES and task.aggregate_type == "game":
+        def condition_room_paused(room_id):
+            """原生群接入仅可回复当前群聊，不触发未经授权的跨会话私聊。"""
+            if room_id.startswith("bridge:"):
+                raise ScheduledTaskDeferred("table_condition_native_proactive_unsupported")
+            return agent_wechat_group_managed_paused(room_id)
+
+        def condition_recipient():
+            """桥接发出前再核对原提议、生效领取与实际收件人。"""
+            target = verify_table_condition_delivery_claim(runtime.store, task, room_paused=condition_room_paused)
+            return target["recipient"] if target else None
+
+        messenger = WechatyGroupMessenger(runtime, publication_guard=condition_recipient)
+        handle_table_condition_delivery(runtime, messenger, task, trace_id, room_paused=condition_room_paused)
+        return
+    if task.task_type in SMOKE_DELIVERY_TYPES and task.aggregate_type == "game":
+        def smoke_room_paused(room_id):
+            """没有主动私聊授权的原生接入继续保留任务，不能派生跨会话触达。"""
+            if room_id.startswith("bridge:"):
+                raise ScheduledTaskDeferred("table_smoke_native_proactive_unsupported")
+            return agent_wechat_group_managed_paused(room_id)
+
+        def smoke_recipient():
+            """桥接发送前重新核对当前领取、房间授权和精确收件人。"""
+            target = verify_smoke_delivery_claim(runtime.store, task, room_paused=smoke_room_paused)
+            return target[1] if target else None
+
+        messenger = WechatyGroupMessenger(runtime, publication_guard=smoke_recipient)
+        handle_smoke_delivery(runtime, messenger, task, trace_id, room_paused=smoke_room_paused)
+        return
     if task.task_type in LATE_ARRIVAL_DELIVERY_TYPES and task.aggregate_type == "game":
         def late_arrival_room_paused(room_id):
             """原生群接入仅授权当前群消息的回复，不能触发跨会话的主动私聊。"""
@@ -5791,6 +5948,18 @@ def handle_due_scheduled_agent_task(task: ScheduledAgentTask, trace_id: str) -> 
 
         messenger = WechatyGroupMessenger(runtime, publication_guard=late_arrival_recipient)
         handle_late_arrival_delivery(runtime, messenger, task, trace_id, room_paused=late_arrival_room_paused)
+        return
+    if task.task_type == WAITING_MATCH_NOTICE_TASK_TYPE and task.aggregate_type == "waiting_demand":
+        def waiting_room_paused(room_id):
+            """沿用托管群和最终审查开关，原生群不授权主动私聊。"""
+            if (not runtime.reply_self_review_enabled or room_id.startswith("bridge:")):
+                raise ScheduledTaskDeferred("waiting_match_private_outbound_unavailable")
+            return agent_wechat_group_managed_paused(room_id)
+
+        messenger = WechatyGroupMessenger(runtime, publication_guard=lambda: verify_waiting_match_claim(
+            runtime.store, task, room_paused=waiting_room_paused,
+        )[2])
+        handle_waiting_match_notice(runtime, messenger, task, trace_id, room_paused=waiting_room_paused)
         return
     if task.task_type == FULL_TABLE_NOTICE_TASK_TYPE and task.aggregate_type == "game":
         def notice_room_paused(room_id):
@@ -6406,6 +6575,14 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
             payload, status = owner_assign_game_room(get_runtime(), self._read_json())
             self._json(payload, status=status, no_store=True)
             return
+        if parsed.path in {"/api/table-group/bind", "/api/table-group/confirm-departure"}:
+            if not self._local_wechat_setup_request(mutation=True):
+                self._json({"ok": False, "error": "owner_workspace_local_only"}, status=403, no_store=True)
+                return
+            handler = owner_bind_table_group if parsed.path.endswith("/bind") else owner_confirm_table_group_departure
+            payload, status = handler(get_runtime(), self._read_json())
+            self._json(payload, status=status, no_store=True)
+            return
         if parsed.path == WECHAT_SETUP_PATH:
             if not self._local_wechat_setup_request(mutation=True):
                 self._json({"ok": False, "error": "请从本机微信接入页面保存"}, status=403)
@@ -6591,6 +6768,10 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
                 self.send_error(404)
                 return
             payload = self._read_json()
+            if payload.get("event_type") == WECHATY_ROOM_DEPARTURE_EVENT and not self._has_wechat_control_token():
+                # 普通 Runtime 凭证也发放给工作台，只有独立桥接令牌能提交可能释放席位的事件。
+                self._json({"error": "bridge_authentication_required"}, status=403)
+                return
             if channel == "wechaty" and payload.get("platform_name") == "agent-wechat":
                 if not self._has_wechat_control_token():
                     self._json({"error": "bridge_authentication_required"}, status=403)
@@ -6891,6 +7072,26 @@ def owner_agent_handoffs(runtime: AgentRuntime) -> list[dict]:
     """只向店家显示原客户待办、接手状态和追踪标识，排除模型输入及故障原文。"""
     store = runtime.store
     items = []
+    for task in store.scheduled_tasks.values():
+        if task.task_type != TABLE_DEPARTURE_FOLLOW_UP or task.status not in {ScheduledTaskStatus.NEEDS_OWNER, ScheduledTaskStatus.FAILED}:
+            continue
+        profile = store.customers.get(task.subject_id)
+        pending_receipt = any(turn.role == ConversationRole.ASSISTANT and turn.metadata.get("source_message_id") == task.idempotency_key
+                              and turn.metadata.get("delivery_status") == "dispatching"
+                              for turn in store.recent_turns(task.conversation_id, limit=60))
+        request = "顾客退出了牌桌群，登记已处理。方便的话，私聊问问是时间不合适、安排有哪里没顾到，还是有别的情况。"
+        blocked_by_customer = getattr(profile, "no_contact", False)
+        if blocked_by_customer:
+            request = "顾客退出了牌桌群，登记已处理。本人不希望被主动联系，请勿主动发消息。"
+        elif pending_receipt:
+            request = "顾客退出了牌桌群，登记已处理。请先在微信里核对跟进是否已发出，再决定要不要继续问。"
+        items.append({
+            "run_id": task.task_id, "run_version": 0, "kind": TABLE_DEPARTURE_FOLLOW_UP,
+            "trace_id": task.payload.get("source_trace_id"), "customer": safe_text_preview(task.subject_name, 80),
+            "request": request,
+            "retrying": False, "wait_delivered": False, "outreach_blocked": blocked_by_customer,
+            "updated_at": task.updated_at.isoformat(),
+        })
     for run in store.pending_agent_run_handoffs():
         if store.conversation_version(run.conversation_id) != run.run_version:
             continue
@@ -6928,6 +7129,13 @@ def claim_owner_agent_handoff(runtime: AgentRuntime, payload: object) -> tuple[d
             or not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", payload["run_id"])
             or type(payload.get("run_version")) is not int or payload["run_version"] < 0):
         return {"ok": False, "error": "invalid_handoff"}, 400
+    if payload["run_id"].startswith(f"{TABLE_DEPARTURE_FOLLOW_UP}-"):
+        task = runtime.store.scheduled_tasks.get(payload["run_id"])
+        if (task is None or task.task_type != TABLE_DEPARTURE_FOLLOW_UP or payload["run_version"] != 0
+                or not runtime.store.acknowledge_scheduled_owner_task(task.task_id,
+                    trace_id=str(task.payload.get("source_trace_id") or task.task_id))):
+            return {"ok": False, "error": "handoff_unavailable"}, 409
+        return {"ok": True}, 200
     run = runtime.store.agent_run(payload["run_id"])
     if run is None:
         batch = next(
@@ -6978,6 +7186,137 @@ def owner_assign_game_room(runtime: AgentRuntime, payload: object) -> tuple[dict
             "public_room_label": reservation.public_room_label, "start_at": reservation.start_at.isoformat()}, 200
 
 
+def _owner_table_group_room_label(store, policy: GroupRoomPolicy) -> str | None:
+    """只向本机老板提供有当前托管资格的精确群，撤权后旧绑定也不可用于确认退群。"""
+    if not policy.managed:
+        return None
+    room_id = policy.room_id
+    if room_id.startswith("bridge:"):
+        encoded_account, separator, platform_room = room_id.removeprefix("bridge:").partition(":")
+        account = unquote(encoded_account)
+        try:
+            setup = agent_wechat_setup()
+        except (OSError, ValueError):
+            return None
+        scope = bridge_contact_scope(account)
+        channel = f"wechaty:bridge:{scope[:-1]}" if scope else "wechaty"
+        if (not separator or not platform_room or policy.channel != channel
+                or not isinstance(setup, dict) or setup.get("account") != account
+                or not isinstance(setup.get("rooms"), dict) or setup["rooms"].get(platform_room) != "managed"):
+            return None
+        return platform_room
+    if policy.channel not in {"wechaty", "agent-wechat"}:
+        return None
+    observe_only = configured_wechaty_observe_only_rooms()
+    if room_id in observe_only["room_ids"]:
+        return None
+    topic = ""
+    if observe_only["topic_keywords"]:
+        # 群主题型撤权也适用于老板入口。缺少可核对的群名时不能用旧托管记录代替。
+        rows = store.list_channel_observations(channel=policy.channel, room_id=room_id, limit=5)
+        topic = next((row["room_topic"] for row in rows if row["is_room"] and row["room_topic"].strip()), "")
+        if not topic or any(keyword.casefold() in topic.casefold() for keyword in observe_only["topic_keywords"]):
+            return None
+    if policy.channel == "agent-wechat":
+        if not valid_wechat_group_id(room_id):
+            return None
+        rule = agent_wechat_group_permission_rule(room_id, None, verify_account=False)
+        if rule is None or rule.get("mode") == "observe" or rule.get("managed") is False:
+            return None
+        return safe_text_preview(rule.get("label") or topic or room_id, 120)
+    return safe_text_preview(topic or room_id, 120)
+
+
+def _owner_table_group_request(payload: object, keys: set[str]) -> bool:
+    """本机端点使用稳定标识，禁止空白、控制字符或借额外字段注入渠道证据。"""
+    return isinstance(payload, dict) and payload.keys() == keys and all(
+        isinstance(value, str) and re.fullmatch(r"[^\s\x00-\x1f\x7f-\x9f\ud800-\udfff]{1,256}", value)
+        for value in payload.values()
+    )
+
+
+def owner_bind_table_group(runtime: AgentRuntime, payload: object) -> tuple[dict, int]:
+    """店家选择专属牌桌群，Store 在写事务内核对当前牌桌和绑定唯一性。"""
+    if not _owner_table_group_request(payload, {"game_id", "room_id"}):
+        return {"ok": False, "error": "invalid_table_group_binding"}, 400
+    game_id, room_id = payload["game_id"], payload["room_id"]
+    policy = runtime.store.get_group_room_policy(room_id)
+    if policy is None or _owner_table_group_room_label(runtime.store, policy) is None:
+        return {"ok": False, "error": "table_group_not_managed"}, 409
+    trace_id = f"trace_owner_table_group_{os.urandom(12).hex()}"
+    try:
+        link = runtime.store.bind_table_group(game_id=game_id, room_id=room_id, trace_id=trace_id, at=now())
+    except ValueError:
+        return {"ok": False, "error": "table_group_binding_unavailable"}, 409
+    runtime.trace_recorder.record(trace_id, "owner_table_group_bound", {"link_id": link.link_id,
+        "game_id": link.game_id, "room_id": link.room_id})
+    return {"ok": True, "trace_id": trace_id}, 200
+
+
+def _owner_table_group_identity(store, *, channel: str, customer_id: str) -> ChannelIdentity | None:
+    """反查对象后核对同渠道精确身份，选名只用于显示，退出席位只认稳定客户键。"""
+    identity = store.get_channel_identity_for_customer(customer_id, channel=channel)
+    if (identity is None or (identity.channel, identity.customer_id) != (channel, customer_id)
+            or not valid_wechat_contact_id(identity.external_user_id)):
+        return None
+    exact = store.get_channel_identity(channel, identity.external_user_id)
+    return exact if exact is not None and exact.customer_id == customer_id else None
+
+
+def owner_confirm_table_group_departure(runtime: AgentRuntime, payload: object) -> tuple[dict, int]:
+    """处理店家核实的主动退群；请求标识稳定，席位和后续责任由退群领域流程决定。"""
+    if (not _owner_table_group_request(payload, {"game_id", "room_id", "customer_id", "request_id"})
+            or re.fullmatch(r"[A-Za-z0-9_-]{12,80}", payload["request_id"]) is None):
+        return {"ok": False, "error": "invalid_table_group_departure"}, 400
+    store = runtime.store
+    game_id, room_id, customer_id = (payload[key] for key in ("game_id", "room_id", "customer_id"))
+    policy = store.get_group_room_policy(room_id)
+    if policy is None or _owner_table_group_room_label(store, policy) is None:
+        return {"ok": False, "error": "table_group_not_managed"}, 409
+    if not any(link.link_type == TABLE_GROUP_LINK for link in store.game_conversation_links(game_id=game_id, room_id=room_id)):
+        return {"ok": False, "error": "table_group_binding_unavailable"}, 409
+    identity = _owner_table_group_identity(store, customer_id=customer_id, channel=policy.channel)
+    if identity is None:
+        return {"ok": False, "error": "table_group_customer_not_verified"}, 409
+    event_id = "owner:" + hashlib.sha256(
+        json.dumps([game_id, room_id, customer_id, payload["request_id"]], ensure_ascii=False).encode(),
+    ).hexdigest()
+    trace_id = f"trace_owner_table_departure_{os.urandom(12).hex()}"
+    receipt = handle_table_group_departure(
+        store, channel=policy.channel, room_id=room_id, external_user_id=identity.external_user_id,
+        event_id=event_id, occurred_at=now(), trace_id=trace_id, trace_recorder=runtime.trace_recorder,
+        expected_game_id=game_id, source="owner_confirmed",
+    )
+    outcome = receipt["outcome"]
+    ok = outcome in {"seat_released", "requires_seat_review"}
+    return {"ok": ok, "outcome": outcome, "follow_up": receipt["follow_up"],
+            "deduplicated": receipt["deduplicated"], "trace_id": trace_id}, 200 if ok else 409
+
+
+def _owner_table_group_row(store, game, rooms: dict[str, str], active_group_games: dict[str, set[str]]) -> dict | None:
+    """给本机当前牌局渲染专属群入口，仅列可能对应本人席位的已识别微信身份。"""
+    links = [item for item in store.game_conversation_links(game_id=game.game_id) if item.link_type == TABLE_GROUP_LINK]
+    if not links:
+        choices = [{"room_id": key, "label": label} for key, label in rooms.items()
+                   if not (active_group_games[key] - {game.game_id})]
+        return {"game_id": game.game_id, "choices": choices} if choices else None
+    link, *other = links
+    if other or link.room_id not in rooms:
+        return {"game_id": game.game_id, "paused": True}
+    policy = store.get_group_room_policy(link.room_id)
+    if policy is None or not policy.managed:
+        return {"game_id": game.game_id, "paused": True}
+    ids = {customer_id for row in game.participants if row.status in {"joined", "confirmed"}
+           for customer_id in (row.customer_id, *row.known_member_ids)}
+    identities = [identity for key in sorted(ids)
+                  if (identity := _owner_table_group_identity(store, customer_id=key, channel=policy.channel)) is not None]
+    names = [safe_text_preview(identity.public_name or "顾客", 80) for identity in identities]
+    customers = [{"customer_id": identity.customer_id,
+                  "label": f"{name}（{identity.external_user_id[-6:]}）" if names.count(name) > 1 else name}
+                 for identity, name in zip(identities, names)]
+    return {"game_id": game.game_id, "room_id": link.room_id, "label": rooms[link.room_id], "customers": customers}
+
+
 def console_state_payload(runtime: AgentRuntime, *, include_room_assignment: bool = False) -> dict:
     """投影控制台常用状态，只读取独立列表和待办计数所需的业务数据。"""
     store = runtime.store
@@ -6985,10 +7324,20 @@ def console_state_payload(runtime: AgentRuntime, *, include_room_assignment: boo
     at = now()
     games = {game.game_id: game for game in store.active_games()}
     assignments = {}
+    table_group_rooms = {}
+    active_group_games = {}
     if include_room_assignment:
         for reservation in store.room_reservations.values():
             if reservation.game_id and reservation.status == "confirmed" and reservation.public_room_label:
                 assignments.setdefault(reservation.game_id, []).append(reservation)
+        table_group_rooms = {
+            item.room_id: label for item in store.list_group_room_policies()
+            if (label := _owner_table_group_room_label(store, item)) is not None
+        }
+        active_group_games = {
+            room_id: {link.game_id for link in store.game_conversation_links(room_id=room_id) if link.game_id in games}
+            for room_id in table_group_rooms
+        }
     for game in games.values():
         seats = game.seat_summary()
         room_assignment = None
@@ -7001,6 +7350,8 @@ def console_state_payload(runtime: AgentRuntime, *, include_room_assignment: boo
                 "available_room_ids": [] if assigned else store.search_room_availability(
                     start_at=max(at, game.planned_start_at), end_at=game.planned_end_at,
                 )["available_room_ids"]}
+        table_group = (_owner_table_group_row(store, game, table_group_rooms, active_group_games)
+                       if include_room_assignment and game.actual_started_at is None else None)
         schedule.append(
             {
                 "requirement": {
@@ -7013,6 +7364,7 @@ def console_state_payload(runtime: AgentRuntime, *, include_room_assignment: boo
                 "recruitment_opens_at": game.recruitment_opens_at.isoformat() if game.recruitment_opens_at else None,
                 "recruitment_status": game.recruitment_status.value,
                 **({"room_assignment": room_assignment} if room_assignment else {}),
+                **({"table_group": table_group} if table_group else {}),
             }
         )
     invite_items = []

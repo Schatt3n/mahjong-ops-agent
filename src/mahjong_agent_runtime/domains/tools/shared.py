@@ -44,14 +44,14 @@ CANDIDATE_REPLY_NEXT_STEP_POLICIES: dict[str, dict[str, Any]] = {
     "accepted": {
         "terminal_for_current_offer": True,
         "instruction": (
-            "This tool has recorded acceptance of the current offer. Reply with a minimal acknowledgement like ok/好/okk. "
+            "This tool has recorded acceptance of the current offer. Reply with a minimal acknowledgement. "
             "Do not restate time, stake, smoke, ready/full status, or arrival instructions unless the user explicitly asked for status."
         ),
     },
     "confirmed": {
         "terminal_for_current_offer": True,
         "instruction": (
-            "This tool has recorded confirmation of the current offer. Reply with a minimal acknowledgement like ok/好/okk. "
+            "This tool has recorded confirmation of the current offer. Reply with a minimal acknowledgement. "
             "Do not restate time, stake, smoke, ready/full status, or arrival instructions unless the user explicitly asked for status."
         ),
     },
@@ -233,20 +233,13 @@ def current_game_search_reply_contract(
                if host_confirmation_count else "")
             + (
             "Omit already clear, unchanged conditions unless needed to identify the option or answer the customer. "
-            "你打吗/可以不/可以吗/来吗 are natural choices for either requester or candidate; no fixed closing is required. "
+            "Use natural wording for the recipient; no fixed closing is required. "
             "An occasional accurate repetition is only a style issue, not a factual or authorization error. "
             "When inviting a customer to join one specific scheduled table, include its agreed duration or end time "
             "if it is known and was not already shared; lifecycle defaults are not an agreement. "
             "Do not expose backend search reasons or private profile sources."
             )
         ),
-        "reply_examples_scope": "以下是客户已知个人条件且无差异时的简短话术参考，不限制未知条件下公开选项的必要事实或合法回复路径。",
-        "good_reply_examples": ["七点三缺一，可以不", "七点三缺一，你打吗？"],
-        # 真实条件的重复只说明风格，不与泄露或虚构事实共用坏例标签。
-        "style_only_echo_examples": ["七点三缺一，0.5无烟杭麻，打吗"],
-        "bad_reply_examples": [
-            "已按你的画像找到七点三缺一",
-        ],
     }
 
 

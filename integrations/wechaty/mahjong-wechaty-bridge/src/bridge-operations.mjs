@@ -9,6 +9,28 @@ export function sourceBuild(files) {
     (all, bytes) => Buffer.concat([all, bytes]), Buffer.alloc(0))).digest('hex')
 }
 
+/** 只接受 Puppet 提供的单人主动退群证据，群主移除、身份缺失和退出本账号都无权释放他人席位。 */
+export function roomMemberDeparturePayload({ room, leavers, actor, occurredAt, listenerId }) {
+  const roomId = room?.id
+  const actorId = actor?.id
+  const memberId = Array.isArray(leavers) && leavers.length === 1 ? leavers[0]?.id : null
+  const validId = value => typeof value === 'string' && Buffer.byteLength(value, 'utf8') <= 256 &&
+    value !== '.' && value !== '..' && /^[^\s\p{Cc}\p{Cs}/\\]+$/u.test(value)
+  if (![roomId, actorId, memberId, listenerId].every(validId) || actorId !== memberId || memberId === listenerId ||
+      !(occurredAt instanceof Date) || !Number.isFinite(occurredAt.getTime()) || occurredAt.getUTCFullYear() < 2000 ||
+      occurredAt.getUTCFullYear() > 9999) return null
+  const eventAt = occurredAt.toISOString()
+  // Puppet 无独立事件号。重试与重放继续使用平台的时间、群号和参与方，采集时间不参与去重。
+  const eventId = 'wechaty-room-leave-' + createHash('sha256')
+    .update(JSON.stringify([roomId, memberId, listenerId, eventAt])).digest('hex')
+  return {
+    event_type: 'room_member_departed', departure_kind: 'voluntary', event_at: eventAt,
+    platform_name: 'wechaty', is_room: true, room: { id: roomId },
+    sender_id: memberId, actor_id: actorId, listener: { id: listenerId }, self_message: false,
+    conversation_id: `wechaty:room:${roomId}`, message_id: eventId, source_message_id: eventId,
+  }
+}
+
 /** 原子保存开关，账号或接入版本不同时不继承已有发送授权。 */
 export function outboundState(file, binding, initial) {
   let state = { ...binding, ...initial }

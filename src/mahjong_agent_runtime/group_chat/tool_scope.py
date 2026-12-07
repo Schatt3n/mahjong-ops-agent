@@ -1,6 +1,30 @@
 """将经持久来源验证的只读询局边界转成工具权限，不参与自然语言识别。"""
 
+from ..models import UserMessage
 from .topic_context import verified_topic_message
+
+
+def is_full_table_notice_trigger(message: UserMessage) -> bool:
+    """按运行时系统消息协议识别满桌通知，普通来话的相同内容不进入该范围。"""
+    metadata = message.metadata if isinstance(message.metadata, dict) else {}
+    trigger = metadata.get("system_trigger")
+    return (
+        metadata.get("input_source") == "system_trigger" and isinstance(trigger, dict)
+        and trigger.get("trigger_type") == "group_game_full"
+        and message.message_id == f"system-trigger:{trigger.get('trigger_id')}"
+    )
+
+
+def waiting_match_notice_game(message: UserMessage) -> dict | None:
+    """只从有系统凭据的候补通知读取唯一对应桌，普通顾客文字不能指定。"""
+    metadata = message.metadata
+    trigger = metadata.get("system_trigger")
+    if (metadata.get("input_source") == "system_trigger" and isinstance(trigger, dict)
+            and trigger.get("trigger_type") == "waiting_demand_match_found"
+            and message.message_id == f"system-trigger:{trigger.get('trigger_id')}"
+            and isinstance(game := trigger.get("game"), dict)):
+        return game
+    return None
 
 
 def unresolved_topic_target(store, record):
@@ -23,12 +47,11 @@ def unresolved_topic_target(store, record):
 
 def tool_execution_scope(store, message):
     """查询或目标不确定时允许读取与记录本人上下文，拒绝占座、建局及外发副作用。"""
-    trigger = message.metadata.get("system_trigger")
-    if (message.metadata.get("input_source") == "system_trigger" and isinstance(trigger, dict)
-            and trigger.get("trigger_type") == "group_game_full"
-            and message.message_id == f"system-trigger:{trigger.get('trigger_id')}"):
+    if is_full_table_notice_trigger(message):
         # 成局是在可信事实下通知已占席者，不能借该收件人的会话另开任何业务动作。
         return "full_table_notice_read_only"
+    if waiting_match_notice_game(message) is not None:
+        return "waiting_match_notice_read_only"
     # Private media has observations but carries no independently typed authorization.
     if message.metadata.get("_trusted_visual_observation_only") is True:
         return "visual_read_only"

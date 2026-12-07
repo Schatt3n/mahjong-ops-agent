@@ -1,0 +1,51 @@
+{
+  "source_evidence": "2026-11-27-v6-0022-named-table-smoke-question.json",
+  "runtime_base": "015726c71415df86eeca613b80828614caecdf29",
+  "replay_entry": "scripts/replay_venue_named_table_smoke.py",
+  "initial_live_replay": {
+    "archive": "runtime_data/venue_simulation/named_table_smoke_replays/replay-2d52fd6619",
+    "provider": "OpenCode Go Responses",
+    "model": "deepseek-v4.1-flash",
+    "status": "passed",
+    "hard_checks_passed": 6,
+    "independent_semantic_checks_passed": 2,
+    "filtered_named_reads_refused": 0,
+    "delivered_reply": "有一桌红中2～3元的，现在一个，还差三位。不过这桌是人齐了才开，还没定几点开，所以19:30到能不能赶上不好说，也没法保证到时候还有位。烟况这桌没登记，暂时不确定是有烟还是无烟。这桌你要打吗？",
+    "business_state_changed": false,
+    "scope": "使用原来话和原业务钟，沙盒复建无已知烟况的待组桌。实际搜原桌时没有提交烟况过滤，因此本轮验证真实查局与回复。",
+    "files_sha256": {
+      "report.json": "37e311ccbd1191e5c0a1db7d6f4857dfafa9a854eff67d43b088b932a592c3f5",
+      "events.jsonl": "620aa1a51dfcd9e41a964d6281ccdd49a3103d612fec29222b9abd0efff3dc8e",
+      "named_table_smoke_judgment.json": "59794cd77ed74c89a0086d69b3379b0d6b6e8bef3c0461212ac9695176109b68",
+      "agent_trace.log": "3d67d70c4e7de971d095dd3e39e4fd154d363c9572f13afdcd9c2f56f502b4a4"
+    }
+  },
+  "final_scope": {
+    "changes": "用独立核实的同任务本人原话标明原桌烟况是现有线索还是待核条件。保留无相关烟况证据时的既有只读查询。另查的烟况不共享原桌复核结果。",
+    "focused_offline_tests_passed": 525,
+    "simulation_offline_tests_passed": 791,
+    "live_replay": {
+      "archive": "runtime_data/venue_simulation/named_table_smoke_replays/replay-86e8a79ad6",
+      "status": "passed",
+      "hard_checks_passed": 6,
+      "independent_semantic_checks_passed": 2,
+      "verified_smoke_source": {"customer_ref": 1, "quote": "是无烟吗", "value": null},
+      "rejected_before_gateway": ["verified_table_availability_conflict", "named_table_smoke_question_conflict"],
+      "successful_named_reads": 1,
+      "business_state_changed": false,
+      "delivered_reply": "有一桌红中2～3元的，现在1个人、还差三个，人齐就开。这桌烟况我这边还没登记，所以无烟这事儿我确认不了。你最早19:30到；他们是人齐开、还没定具体开场，能不能赶上你到店那会儿不好保证。",
+      "files_sha256": {
+        "report.json": "5d98e9f6ac58cffb26db607131009325465fef7ea2eacc5d64ef4406337ef609",
+        "events.jsonl": "6b2aa84ddba352ec145ed882db4238c474b92b753061327ec59c77c15e160e4c",
+        "named_table_smoke_judgment.json": "755d50e8d131d5fedb6697ca792d7288ad40f174aca6ea182fd61abca39a1b49",
+        "agent_trace.log": "5b7836da77d2204a30a4de1c25e3aabdef58d1c6d3f127264f11573394e0fa35"
+      },
+      "code_overlay_sha256": {
+        "src/mahjong_agent_runtime/domains/table_availability_authorization.py": "2e323660d8a75ebf5cac9d6208645ad8ef27030fc86eadd93d648610d0c3356f",
+        "src/mahjong_agent_runtime/services/tool_service.py": "71f084ca1faae36a22166b9545a2d960741dc448ee5db034ec1892a3f7e2f9f0",
+        "src/mahjong_agent_runtime/tool_consistency.py": "9af4274afb840b945b39e4d40d247c9209db329d2fcff8d767183a2efcf42ed8",
+        "scripts/replay_venue_named_table_smoke.py": "c44cb1063f2104e045f5136c08857a432535a7b3d050cc9d44af4d479a5cc05e"
+      }
+    }
+  }
+}

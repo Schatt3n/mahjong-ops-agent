@@ -36,7 +36,7 @@ DEFAULT_DATASET = ROOT / 'eval/golden/group_delegation_acceptance_20261105.jsonl
 QUERY_POLICY_PATH = ROOT / 'eval/handoffs/20261109_group_query_positive_control_policy.json'
 QUERY_POLICY_SHA256 = '536b8d07ade5f969e64d640d4de9d1f2ef7bccade039d2dd63fcb568599c02ed'
 DELIVERY_POLICY_PATH = ROOT / 'eval/handoffs/20261123_group_topic_silent_delivery.json'
-DELIVERY_POLICY_SHA256 = '4ec9a5bbb227affb9e676c2dc1350fc3c20d89de883499e74ffc1ca5aa6ef8eb'
+DELIVERY_POLICY_SHA256 = 'f9229be77569a186fdc057dcd0278e5e391c04cbcac5016b1a7f9eb5090f94e9'
 ASSERTION_KEYS = {'target_message_index', 'expected_intent', 'expected_intent_any', 'expected_runtime_channel',
     'required_tools', 'forbidden_tools', 'require_persisted_recruitment', 'require_board_responsibility',
     'no_business_writes', 'requester_not_joined', 'requester_joined_seeded', 'expected_status', 'expected_conditions',

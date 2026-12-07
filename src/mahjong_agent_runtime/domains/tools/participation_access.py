@@ -19,6 +19,10 @@ def participation_access_source(store: AgentStore, game: Game, *, conversation_i
     if any(draft.recipient_id == sender_id and draft.purpose == "waiting_match_notification"
            and draft.metadata.get("game_id") == game.game_id for draft in store.outbound_message_drafts.values()):
         return "own_waiting_notification"
+    from ...group_chat.waiting_match_delivery import delivered_waiting_game_ids
+
+    if game.game_id in delivered_waiting_game_ids(store, conversation_id=conversation_id, sender_id=sender_id):
+        return "own_waiting_notification"
     if _discovered_in_current_task(store, game.game_id, conversation_id=conversation_id, sender_id=sender_id):
         return "current_task_search_result"
     return None

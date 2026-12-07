@@ -1413,6 +1413,84 @@ def test_owner_room_assignment_http_requires_same_origin_and_is_idempotent(local
     assert context.client.calls == []
 
 
+def test_owner_confirms_voluntary_group_departure_with_exact_table_and_customer(local_agent_http, monkeypatch):
+    """本机老板选定专属群和本人后仅释放这桌一席，网络重试与多桌关联不会扩大范围。"""
+    import json
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    from mahjong_agent_runtime.group_chat.models import ChannelIdentity, GroupRoomPolicy
+
+    context = local_agent_http
+    store = context.runtime.store
+    managed, shared, observed = "table-group@chatroom", "shared-group@chatroom", "observe-group@chatroom"
+    monkeypatch.setenv("MAHJONG_WECHATY_OBSERVE_ONLY_ROOMS_PATH", str(context.store_path.with_suffix(".not-configured")))
+    monkeypatch.setenv("MAHJONG_WECHATY_OBSERVE_ONLY_ROOM_IDS", observed)
+    monkeypatch.delenv("MAHJONG_WECHATY_OBSERVE_ONLY_ROOM_TOPICS", raising=False)
+    for room_id, board_enabled in ((managed, False), (shared, True), (observed, False)):
+        store.upsert_group_room_policy(GroupRoomPolicy(room_id, managed=True, board_enabled=board_enabled,
+                                                     outbound_enabled=False))
+    games = []
+    for suffix in ("a", "b"):
+        game, _ = store.create_game(conversation_id=f"table-group-owner-{suffix}", organizer_id=f"host-{suffix}",
+            organizer_name=f"组局人{suffix}", requirement={"game_type": "hangzhou_mahjong"},
+            known_players=[], trace_id="seed-table-group")
+        store.join_game(game_id=game.game_id, customer_id="booked_guest", display_name="顾客",
+                        trace_id="seed-table-group-seat")
+        games.append(game)
+    target, other = games
+    store.upsert_channel_identity(ChannelIdentity("wechaty", "wxid_guest", "booked_guest", "顾客", "guest-private"))
+    store.upsert_channel_identity(ChannelIdentity("agent-wechat", "wxid_guest", "host-a", "另一接入", "other-private"))
+    headers = {**context.headers, "Origin": context.base}
+
+    def request(path, payload=None, *, request_headers=headers):
+        body = json.dumps(payload).encode() if payload is not None else None
+        with urlopen(Request(context.base + path, data=body, headers=request_headers), timeout=5) as response:
+            assert response.getheader("Cache-Control") == "no-store"
+            return json.load(response)
+
+    def post_error(path, payload, status, *, request_headers=headers):
+        with pytest.raises(HTTPError) as error:
+            request(path, payload, request_headers=request_headers)
+        assert error.value.code == status
+
+    bind, confirm = "/api/table-group/bind", "/api/table-group/confirm-departure"
+    bind_request = {"game_id": target.game_id, "room_id": managed}
+    schedule = request("/api/state?view=console")["active_game_schedule"]
+    assert all(item["table_group"]["choices"] == [{"room_id": managed, "label": managed}] for item in schedule)
+    post_error(bind, bind_request, 403, request_headers={**headers, "Origin": "http://outside"})
+    post_error(bind, {**bind_request, "room_id": observed}, 409)
+    post_error(bind, {**bind_request, "room_id": shared}, 409)
+    for _ in range(2):
+        assert request(bind, bind_request)["ok"]
+    bound, = [item["table_group"] for item in request("/api/state?view=console")["active_game_schedule"]
+              if "table_group" in item]
+    assert bound == {"game_id": target.game_id, "room_id": managed, "label": managed,
+                     "customers": [{"customer_id": "booked_guest", "label": "顾客"}]}
+    departure = {**bind_request, "customer_id": "booked_guest", "request_id": "console-departure-fixed"}
+    post_error(confirm, departure, 403, request_headers=context.headers)
+    post_error(confirm, {**departure, "source": "channel_event"}, 400)
+    post_error(confirm, {**departure, "game_id": other.game_id}, 409)
+    post_error(confirm, {**departure, "customer_id": "host-a"}, 409)
+    with monkeypatch.context() as settings:
+        settings.setenv("MAHJONG_WECHATY_OBSERVE_ONLY_ROOM_TOPICS", "仅看")
+        store.upsert_channel_observation({"channel": "wechaty", "source_message_id": "latest-room-topic",
+            "room_id": managed, "room_topic": "今晚的三号桌（仅看）", "is_room": True})
+        post_error(confirm, departure, 409)
+    before_other = store.require_game(other.game_id).to_dict()
+    reply = request(confirm, departure)
+    assert reply["ok"] and reply["outcome"] == "seat_released" and reply["follow_up"] == "owner_needed"
+    assert not reply["deduplicated"]
+    after = store.require_game(target.game_id).to_dict()
+    assert [(item["customer_id"], item["status"]) for item in after["participants"]] == [
+        ("host-a", "joined"), ("booked_guest", "declined"),
+    ]
+    assert store.require_game(other.game_id).to_dict() == before_other
+    repeated = request(confirm, departure)
+    assert repeated["outcome"] == "seat_released" and repeated["deduplicated"]
+    assert store.require_game(target.game_id).to_dict() == after
+    assert context.client.calls == []
+
+
 def test_wechaty_raw_http_requires_auth_and_preserves_received_evidence(local_agent_http, monkeypatch) -> None:
     from urllib.error import HTTPError
     from urllib.request import Request, urlopen
@@ -2666,7 +2744,7 @@ def _manual_invite_runtime(store):
     )
 
 
-def _seed_manual_invite(store, *, requirement=None, known_players=None):
+def _seed_manual_invite(store, *, requirement=None, known_players=None, text="0.5无烟，打吗？"):
     game, _ = store.create_game(
         conversation_id="invite_delivery_conversation",
         organizer_id="customer_a",
@@ -2681,13 +2759,28 @@ def _seed_manual_invite(store, *, requirement=None, known_players=None):
             {
                 "customer_id": "customer_b",
                 "display_name": "客户B",
-                "message_text": "0.5无烟，打吗？",
+                "message_text": text,
                 "metadata": {"content_review_approved": True, "content_review_trace_id": "trace_review"},
             }
         ],
         trace_id="trace_invite_delivery_setup",
     )
     return game, drafts[0]
+
+
+def test_manual_invite_send_blocks_historical_draft_with_vacancy(tmp_path, monkeypatch) -> None:
+    """即便旧草稿有模型审查凭证，审批出口也不对候选发送缺口。"""
+    app = load_app_module()
+    store = SQLiteAgentStore(tmp_path / "invite_delivery.sqlite3")
+    _, draft = _seed_manual_invite(store, text="今晚8点杭麻，1块，无烟，3小时，三缺一，来吗？")
+
+    def no_bridge(*args, **kwargs):
+        pytest.fail("不应连接外发端")
+
+    monkeypatch.setattr(app, "request_local_json", no_bridge)
+    with pytest.raises(ValueError, match="seat_count.candidate_invite_disclosure"):
+        app.handle_invite_draft_action(_manual_invite_runtime(store), {"draft_id": draft.draft_id, "action": "approve_send"})
+    assert store.invite_drafts[draft.draft_id].status.value == "pending_approval"
 
 
 def test_human_approved_invite_is_sent_once_and_persisted(tmp_path, monkeypatch) -> None:
@@ -2745,7 +2838,7 @@ def test_manual_invite_rechecks_game_scope_before_showing_or_sending(tmp_path, m
         game, draft = _seed_manual_invite(store, requirement={
             "start_time_kind": "scheduled", "planned_start_at": start.isoformat(), "duration_kind": "fixed",
             "duration_hours": 4, "max_duration_hours": 6, "base_stake": 1,
-        })
+        }, text="七点杭麻1块，打4小时，打吗？")
         assert [item["draft_id"] for item in app.console_state_payload(runtime)["invite_drafts"]] == [draft.draft_id]
         if phase == "cancelled":
             store.update_game_status(game_id=game.game_id, status="cancelled", reason="owner_cancelled", trace_id="cancel")
@@ -2907,7 +3000,7 @@ def test_manual_invite_respects_exact_fixed_start_boundary(tmp_path, monkeypatch
     if start_kind == "scheduled":
         requirement["planned_start_at"] = start.isoformat()
     with using_clock(lambda: start - timedelta(minutes=45)):
-        game, draft = _seed_manual_invite(runtime.store, requirement=requirement)
+        game, draft = _seed_manual_invite(runtime.store, requirement=requirement, text="杭麻，打2小时，打吗？")
     calls = []
 
     def fake_bridge(path, *, payload=None, timeout_seconds=3.0):

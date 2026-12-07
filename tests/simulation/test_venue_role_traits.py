@@ -6,9 +6,9 @@ import json
 import pytest
 
 from . import venue_role_traits
-from .venue_actors import ActorContext, generate_personas
+from .venue_actors import ActorContext, generate_personas, read_personas, write_personas
 from .venue_history_seed import DEFAULT_HISTORY_CASE_ID, DEFAULT_HISTORY_DATASET
-from .venue_role_traits import blend_venue_role_traits, load_reviewed_venue_role_traits
+from .venue_role_traits import blend_venue_role_traits, load_reviewed_venue_role_traits, with_venue_speech_examples
 
 
 def test_reviewed_sources_distinguish_questions_quotes_and_unknowns():
@@ -83,3 +83,19 @@ def test_only_selected_actors_receive_hints_and_only_audit_receives_provenance()
     assert target.smoking == model_profile["smoking"]
     with pytest.raises(ValueError, match="已审核来源"):
         blend_venue_role_traits(people, seed=5, traits=traits, target_sender_ids={"wrong-id"})
+
+
+def test_rolling_speech_examples_resume_with_their_persona_without_source_fields(tmp_path):
+    """语录持久随人保存，只把匿名短句与用法交给本人的角色模型。"""
+    people = generate_personas(5, count=4)
+    profiles = with_venue_speech_examples(people, seed=5)
+    assert len({person.speech_examples for person in profiles}) > 1
+    path = tmp_path / "personas.json"
+    write_personas(path, profiles)
+    assert read_personas(path) == profiles
+    for original, profile in zip(people, profiles, strict=True):
+        assert replace(profile, speech_examples=()) == original
+        model = ActorContext(profile, "2026-11-25T19:00:00+08:00").to_dict()["persona"]
+        assert len(model["speech_examples"]) == 2
+        assert all(set(example) == {"text", "use_when"} for example in model["speech_examples"])
+        assert all("你打不打" not in example["text"] for example in model["speech_examples"])

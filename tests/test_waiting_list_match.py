@@ -21,7 +21,7 @@ from mahjong_agent_runtime import (
     handle_waiting_expiration_task,
 )
 from mahjong_agent_runtime.matching import MatchTrigger, waiting_demand_mismatch_reason
-from mahjong_agent_runtime.models import WaitingDemandStatus, now
+from mahjong_agent_runtime.models import OutboundDraftStatus, WaitingDemandStatus, now, using_clock
 
 
 def _store(kind: str, tmp_path, name: str):
@@ -232,9 +232,19 @@ def _create_game_through_runtime(
         conversation_id=conversation_id,
         sender_id=organizer_id,
         sender_name=organizer_id,
-        text="三缺一，今晚七点，0.5无烟",
+        text="三缺一，今晚七点，0.5无烟杭麻",
         message_id=f"create-{conversation_id}",
     )
+    if runtime.tool_execution_service.creation_authorization_client is None:
+        from mahjong_agent_runtime.llm import StaticAgentClient
+
+        runtime.tool_execution_service.creation_authorization_client = StaticAgentClient([
+            json.dumps({
+                "scope": "create", "customer_ref": 1, "shop_offer_ref": None,
+                "party_seat_evidence": {"seat_count": 3, "customer_ref": 1, "quote": "三缺一"},
+            }, ensure_ascii=False)
+        ])
+        runtime.tool_execution_service.creation_authorization_timeout_seconds = 5.0
     return runtime.tool_execution_service.execute_tool_calls(
         action,
         message=message,
@@ -383,6 +393,110 @@ def test_tonight_demand_keeps_its_meaning_across_midnight() -> None:
     )[0]
 
     assert waiting_demand_mismatch_reason(demand, game) == ""
+
+
+_BOUNDED_REGISTRATION_AT = datetime.fromisoformat("2026-11-25T19:00:00+08:00")
+_BOUNDED_OPENING = {"start_at": "2026-11-26T19:00:00+08:00", "end_at": "2026-11-26T21:00:00+08:00"}
+
+
+def _register_bounded_demand(runtime, *, window=None, **overrides):
+    """字段模拟已得到本人确认的开场区间，意图授权另由入站工作流负责。"""
+    return runtime.tool_gateway.execute(ToolCall("register_waiting_demand", {
+        "stake": "1", "game_type": "sichuan_mahjong", "smoke_preference": "不限",
+        "time_preference": "明天晚上七点到九点", "start_time_range": _BOUNDED_OPENING if window is None else window,
+        **overrides,
+    }), trace_id="trace-bounded-registration", conversation_id="conversation-a", sender_id="customer-a",
+        sender_name="顾客甲", step_index=1, source_message_id="bounded-waitlist-consent")
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+@pytest.mark.parametrize("matched_at", list(_BOUNDED_OPENING.values()))
+def test_bounded_waiting_demand_uses_durable_exact_opening_and_only_drafts(kind, matched_at, tmp_path):
+    """同一原话登记后排除今晚、区间之外和未定开场，仅匹配有确定开场的同玩法同档桌。"""
+    store = _store(kind, tmp_path, "future-wait")
+    trace = InMemoryTraceRecorder()
+    runtime = AgentRuntime(llm_client=TriggerAwareClient(), store=store, trace_recorder=trace)
+    with using_clock(lambda: _BOUNDED_REGISTRATION_AT):
+        result = _register_bounded_demand(runtime)
+        assert result.called and result.allowed, result.error
+        demand_id = result.result["waiting_demand"]["demand_id"]
+        assert result.result["waiting_demand"]["expires_at"] == _BOUNDED_OPENING["end_at"]
+        assert _register_bounded_demand(runtime).deduplicated
+    if kind == "sqlite":
+        store._connection.close()
+        store = _store(kind, tmp_path, "future-wait")
+        runtime = AgentRuntime(llm_client=TriggerAwareClient(), store=store, trace_recorder=trace)
+    demand = store.waiting_demand(demand_id)
+    assert demand.demand["start_time_range"] == _BOUNDED_OPENING
+    assert demand.expires_at.isoformat() == _BOUNDED_OPENING["end_at"]
+
+    def table(label, opening, *, stake="1", gameplay="sichuan_mahjong"):
+        """预置店铺业务中的未来桌；登记来源和身份均与候补顾客分开。"""
+        timing = ({"start_time_kind": "scheduled", "planned_start_at": opening} if opening
+                  else {"start_time_kind": "asap_when_full"})
+        game, _ = store.create_game(conversation_id=f"table-{label}", organizer_id=f"host-{label}",
+            organizer_name="开桌人", trace_id=f"table-{label}", known_players=[],
+            requirement={"game_type": gameplay, "stake": stake, "smoke_preference": "no_smoking", **timing})
+        return game
+
+    with using_clock(lambda: _BOUNDED_REGISTRATION_AT):
+        misses = (
+            table("same-day", "2026-11-25T20:00:00+08:00"), table("unknown", None),
+            table("too-early", "2026-11-26T18:59:59+08:00"), table("too-late", "2026-11-26T21:00:01+08:00"),
+            table("wrong-stake", matched_at, stake="2"), table("wrong-game", matched_at, gameplay="red_center_mahjong"),
+        )
+        for game in misses:
+            assert runtime.match_trigger.match_game(game.game_id, trace_id="miss", source_tool="create_game") == []
+        assert store.outbound_message_drafts == {}
+        stale_after_opening = table("stale", "2026-11-26T19:15:00+08:00")
+        with using_clock(lambda: datetime.fromisoformat("2026-11-26T19:16:00+08:00")):
+            assert runtime.match_trigger.match_game(stale_after_opening.game_id, trace_id="stale", source_tool="create_game") == []
+        assert store.outbound_message_drafts == {}
+        matching = table("match", matched_at)
+        assert runtime.match_trigger.match_game(matching.game_id, trace_id="match", source_tool="create_game") == [demand_id]
+        assert runtime.match_trigger.match_game(matching.game_id, trace_id="retry", source_tool="create_game") == []
+    draft, = store.outbound_message_drafts.values()
+    assert draft.status is OutboundDraftStatus.PENDING_APPROVAL and draft.purpose == "waiting_match_notification"
+    assert draft.recipient_id == "customer-a" and draft.conversation_id == "conversation-a"
+    assert draft.metadata["waiting_demand_id"] == demand_id and draft.metadata["game_id"] == matching.game_id
+    assert store.waiting_demand(demand_id).matched_game_id == matching.game_id
+    assert all(member.customer_id != "customer-a" for member in store.require_game(matching.game_id).participants)
+    assert runtime.llm_client.calls[0]["system_trigger"]["waiting_demand"]["start_time_range"] == _BOUNDED_OPENING
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_bounded_waiting_demand_expires_before_opening_if_requested(kind, tmp_path):
+    """提前通知截止允许早于开场，过期即使有合适桌也不会起草通知。"""
+    runtime = AgentRuntime(llm_client=TriggerAwareClient(), store=_store(kind, tmp_path, "future-expiry"))
+    until = datetime.fromisoformat("2026-11-26T18:30:00+08:00")
+    with using_clock(lambda: _BOUNDED_REGISTRATION_AT):
+        registered = _register_bounded_demand(runtime, expires_at=until.isoformat())
+        assert registered.called and registered.result["waiting_demand"]["expires_at"] == until.isoformat()
+        demand_id = registered.result["waiting_demand"]["demand_id"]
+    with using_clock(lambda: until):
+        game, _ = runtime.store.create_game(conversation_id="table", organizer_id="host", organizer_name="店员",
+            trace_id="table", known_players=[], requirement={"game_type": "sichuan_mahjong", "stake": "1",
+                "start_time_kind": "scheduled", "planned_start_at": _BOUNDED_OPENING["start_at"]})
+        assert runtime.match_trigger.match_game(game.game_id, trace_id="expired", source_tool="create_game") == []
+    assert runtime.store.waiting_demand(demand_id).status is WaitingDemandStatus.EXPIRED
+    assert runtime.store.outbound_message_drafts == {}
+
+
+@pytest.mark.parametrize(("window", "expiry"), [
+    ({"start_at": "2026-11-26T19:00:00", "end_at": _BOUNDED_OPENING["end_at"]}, None),
+    ({"start_at": _BOUNDED_OPENING["end_at"], "end_at": _BOUNDED_OPENING["start_at"]}, None),
+    ({"start_at": "2026-11-24T19:00:00+08:00", "end_at": "2026-11-24T21:00:00+08:00"}, None),
+    (_BOUNDED_OPENING, "2026-11-26T18:30:00"),
+    (_BOUNDED_OPENING, "2026-11-25T19:00:00+08:00"),
+    (_BOUNDED_OPENING, "2026-11-26T23:00:00+08:00"),
+])
+def test_invalid_bounded_waiting_window_does_not_register(window, expiry):
+    """拒绝无时区、倒序、已过期及越过末端的候补参数。"""
+    runtime = AgentRuntime(llm_client=TriggerAwareClient(), store=InMemoryAgentStore())
+    with using_clock(lambda: _BOUNDED_REGISTRATION_AT):
+        rejected = _register_bounded_demand(runtime, window=window, **({"expires_at": expiry} if expiry else {}))
+    assert not rejected.called and not rejected.allowed and not rejected.state_transitions
+    assert runtime.store.waiting_demands == {}
 
 
 def test_avoid_player_constraint_blocks_match(tmp_path) -> None:

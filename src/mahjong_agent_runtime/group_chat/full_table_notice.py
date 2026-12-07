@@ -10,18 +10,24 @@ import unicodedata
 from ..customer_visible_contract import customer_visible_text_contract_violations
 from ..customer_visible_review import CUSTOMER_VISIBLE_CONTENT_REVIEW_TOOL_NAME, customer_visible_content_review_approved
 from ..domains.full_table_notice import (
-    FULL_TABLE_NOTICE_TASK_TYPE, full_table_notice_facts, full_table_private_contact, ready_table_fingerprint,
+    DIRECT_FULL_TABLE_NOTICE, FULL_TABLE_NOTICE_TASK_TYPE, full_table_notice_facts, full_table_private_contact,
+    ready_table_fingerprint,
 )
-from ..models import GameStatus, MessageReference, ScheduledAgentTask, SystemTriggerMessage, now
+from ..models import ConversationRole, GameStatus, MessageReference, ScheduledAgentTask, SystemTriggerMessage, now
 from ..scheduled_tasks import ScheduledTaskDeferred
 
 
 # 稳定规则只识别满桌回告中的独立准点断言。计划、带条件的说法和疑问由语义审查判断。
 _START_GUARANTEE_RULE = "full_table_notice.unsupported_start_guarantee"
-_START_REVIEW_GUIDANCE = (
-    "只告知该桌人齐了和已知开场安排。计划时刻可以照实转告。实际开场尚未发生，不能声称已开场，"
+_NOTICE_REPLY_GUIDANCE = (
+    "这条发给已占席顾客的消息本身就是成局回告，一句「这桌人齐了」就够。"
+    "只有顾客还需要知道已安排且尚未告诉他的计划钟点时，才补充计划时刻。"
+    "该顾客正等确认后出发，且有已约定的可开场安排时，可简短告诉他按约定的钟点过来。"
+    "无固定钟点时不重复原来说的人齐开，也不建议现在就开或重新商量。"
+    "实际开场尚未发生，不能声称已开场，"
     "也不能承诺准时开打。审查必须拒绝把计划写成准时保证的稿件，让主 Agent 按计划事实重新表达。"
-    "不提档位、时长、包间、其他顾客或后续承诺。"
+    "另一次开场确定、开打或其他变化后的通知，须有独立覆盖该动作的有效安排。这条成局任务和顾客先前的请求"
+    "不能为另一次通知提供执行依据。只报与这条通知有关的事实，不重述档位、时长、包间或其他顾客。"
 )
 _CLOCK_LABEL = r"(?:\d{1,2}:\d{2}|[零一二两三四五六七八九十\d]{1,3}点(?:半|[零一二两三四五六七八九十\d]{1,3}分)?)"
 _PUNCTUAL_START_DECLARATION = re.compile(
@@ -67,6 +73,28 @@ def verify_full_table_notice_claim(store, task: ScheduledAgentTask):
     return latest[1]
 
 
+def _completion_reply_has_delivered(store, task: ScheduledAgentTask) -> bool:
+    """只承认末席同会话、同一报名轮实际收到的已审成局回执；发出结果不明时不重复发。"""
+    source_trace_id = task.payload.get("completion_reply_trace_id")
+    if not source_trace_id:
+        return False
+    for turn in reversed(store.recent_turns(task.conversation_id, limit=60)):
+        if turn.trace_id != source_trace_id:
+            continue
+        if turn.role == ConversationRole.ASSISTANT and turn.metadata.get(DIRECT_FULL_TABLE_NOTICE) == task.task_id:
+            state = turn.metadata.get("delivery_status")
+            if state in {"pending_operator_send", "dispatching", "needs_review"}:
+                raise ScheduledTaskDeferred("full_table_notice_direct_reply_in_flight", delay_seconds=5)
+            return state == "delivered"
+        if (turn.role == ConversationRole.USER and turn.sender_id == task.subject_id
+                and turn.metadata.get("conversation_version") == store.conversation_version(task.conversation_id)
+                and (receipt_key := turn.metadata.get("input_receipt_key"))
+                and store.idempotent_message_result(receipt_key) is None):
+            # 会话处理中尚无终稿。让正常的即时回执先落库，避免两个发送器争同一通知。
+            raise ScheduledTaskDeferred("full_table_notice_direct_reply_in_flight", delay_seconds=5)
+    return False
+
+
 def handle_full_table_notice(runtime, messenger, task: ScheduledAgentTask, trace_id: str, *, room_paused=None) -> None:
     """只发经过审查的本局满桌消息；失败重新领取，通道重试复用同一个发送键。"""
     from ..runtime import message_idempotency_key
@@ -90,10 +118,19 @@ def handle_full_table_notice(runtime, messenger, task: ScheduledAgentTask, trace
         runtime.trace_recorder.record(trace_id, "full_table_notice_skipped", {"task_id": task.task_id})
         return
     game, identity = contact
+    if _completion_reply_has_delivered(store, task):
+        runtime.trace_recorder.record(trace_id, "full_table_notice_delivered_by_direct_reply", {
+            "task_id": task.task_id, "game_id": task.aggregate_id,
+            "source_trace_id": task.payload["completion_reply_trace_id"],
+        })
+        return
     # 满桌只证明席位齐备。按本触发的有效性条件，还没有真实开场，也没有准点保证。
     facts = full_table_notice_facts(game) | {"actual_started_at": None, "on_time_start_guaranteed": False}
-    payload = {"trigger_summary": "你将通知这位已占席的顾客，他参与的牌局现已满员。", "game": facts,
-               "reply_guidelines": _START_REVIEW_GUIDANCE}
+    payload = {
+        "trigger_summary": "当前这条消息将告知已占席的顾客：他参与的牌局现已满员。",
+        "game": facts,
+        "reply_guidelines": _NOTICE_REPLY_GUIDANCE,
+    }
     if task.last_error == f"RuntimeError: {_START_GUARANTEE_RULE}":
         payload["delivery_review_feedback"] = {
             "rule_id": _START_GUARANTEE_RULE,

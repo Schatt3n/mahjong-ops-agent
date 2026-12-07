@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 from copy import deepcopy
+import datetime as dt
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ for path in (ROOT/'src', ROOT/'scripts'):
 from mahjong_agent_runtime import AgentContextBuilder, InMemoryTraceRecorder, SQLiteAgentStore, ToolCall, ToolGateway
 from mahjong_agent_runtime.env import load_dotenv_defaults
 from mahjong_agent_runtime.llm import OpenAICompatibleAgentClient
+from mahjong_agent_runtime.models import DEFAULT_TZ, using_clock
 import run_real_owner_chat_live_eval as owner
 import run_inquiry_grounding_eval as inquiry
 import reply_money_eval as money
@@ -278,19 +280,30 @@ def run_calibration(client: Any, args: Any, work_dir: Path) -> dict[str, Any]:
             store=SQLiteAgentStore(case_dir/'calibration.sqlite3');trace=InMemoryTraceRecorder();trace_id=f'reply_scope_{index:02d}'
             item={'case_id':case['case_id'],'trace_id':trace_id,'source':deepcopy(case),'status':'failed','db_path':str(store.path)}
             try:
-                scenario=scenarios[case['scenario_id']];scenario.setup(store);message=deepcopy(scenario.message)
-                store.append_user_turn(message,trace_id)
-                gateway=ToolGateway(store=store,trace_recorder=trace)
-                context=AgentContextBuilder(store,gateway).build(message,trace_id=trace_id).payload
-                trace.record(trace_id,'context_built',deepcopy(context))
-                before=sqlite_snapshot(store.path);call=query_call(case['scenario_id'])
-                result=gateway.execute(call,trace_id=trace_id,conversation_id=message.conversation_id,sender_id=message.sender_id,
-                    sender_name=message.sender_name,step_index=1,source_message_id=message.message_id)
-                trace.record(trace_id,'tool_result',result.to_dict())
-                after=sqlite_snapshot(store.path)
-                controlled=SimpleNamespace(final_reply=case['reply'],status='waiting_user',tool_results=[result])
-                evidence=owner.reply_semantic_evidence(controlled,SimpleNamespace(message=message),trace.get_trace(trace_id),store)
-                expectation=owner.reply_semantic_expectation(scenario)
+                # 对时间承诺绝对钟点校准固定在当天下午 14:00，避免晚间运行导致「今晚九点」成为过去时刻。
+                anchor = dt.datetime(2026, 7, 5, 14, 0, tzinfo=DEFAULT_TZ)
+                with using_clock(lambda: anchor):
+                    scenario = scenarios[case['scenario_id']]
+                    scenario.setup(store)
+                    message = deepcopy(scenario.message)
+                    if case['case_id'].startswith('time_commitment_'):
+                        message.sent_at = anchor
+                    store.append_user_turn(message, trace_id)
+                    gateway = ToolGateway(store=store, trace_recorder=trace)
+                    context = AgentContextBuilder(store, gateway).build(message, trace_id=trace_id).payload
+                    trace.record(trace_id, 'context_built', deepcopy(context))
+                    before = sqlite_snapshot(store.path)
+                    call = query_call(case['scenario_id'])
+                    result = gateway.execute(
+                        call, trace_id=trace_id, conversation_id=message.conversation_id,
+                        sender_id=message.sender_id, sender_name=message.sender_name,
+                        step_index=1, source_message_id=message.message_id,
+                    )
+                    trace.record(trace_id, 'tool_result', result.to_dict())
+                    after = sqlite_snapshot(store.path)
+                    controlled = SimpleNamespace(final_reply=case['reply'], status='waiting_user', tool_results=[result])
+                    evidence = owner.reply_semantic_evidence(controlled, SimpleNamespace(message=message), trace.get_trace(trace_id), store)
+                expectation = owner.reply_semantic_expectation(scenario)
                 money_check=money.check_reply_money_facts(client,reply=case['reply'],tool_results=[result],
                     trace_id=trace_id+':money',timeout_seconds=args.timeout_seconds)
                 trace.record(trace_id,'reply_money_fact_check',deepcopy(money_check))

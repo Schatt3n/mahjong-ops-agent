@@ -12,7 +12,9 @@ from typing import Any
 from ..action_contract import validate_fact_scope_contract
 from ..budget import TokenBudget
 from ..domains.context_builders import AgentContextBuilder, BuiltContext
-from ..domains.context_builders.builder import main_agent_system_message_with_packed_tools, main_agent_user_message
+from ..domains.context_builders.builder import (
+    dense_main_agent_system_contract, main_agent_system_message_with_packed_tools, main_agent_user_message,
+)
 from ..domains.context_builders.tool_results import (
     compact_tool_feedback_for_transport,
     reference_duplicate_latest_tool_results,
@@ -63,6 +65,133 @@ _STALE_FACT_SCOPE_RETRY = (
     "从 turn_tool_evidence 的成功回执核对实际状态、档位、余位等再给顾客回复，不照抄上次被拒正文。"
     "缺少真实依据时按原规则核实，不能把回复草稿、计划或当前动作拒绝当成业务结果。"
 )
+
+# 只移除明确属于计数或投影副本的审计字段。将来新增的证据范围、引用规则或权限信息
+# 默认保留，防止诊断压缩误删新的模型上下文字段。
+_BUDGET_DIAGNOSTIC_FIELDS = frozenset({
+    "active_game_visible_summary_count", "checkpoint_customer_sources_retained", "checkpoint_delivered_replies_retained",
+    "conversation_checkpoint_present", "conversation_checkpoint_source_trace_id", "conversation_version",
+    "deduplicated_current_trace_tool_turn_count", "domain_terminology_count", "domain_terminology_term_ids",
+    "estimated_recent_conversation_tokens", "explicit_task_candidate_count", "explicit_task_fact_count",
+    "group_room_board_game_count", "history_query_contract_reference_count", "included_turn_count",
+    "invalidated_turn_count", "latest_tool_result_count", "latest_tool_result_reference_count",
+    "omitted_turn_count", "pending_memory_candidate_count", "quoted_message_business_ref_type",
+    "quoted_message_id", "quoted_message_present", "quoted_message_reference_resolved",
+    "recovered_task_context_count", "recovered_task_context_ids", "recovered_task_turn_count",
+    "reply_constraints_present", "run_current", "run_version", "scheduled_task_context_id",
+    "sender_relationship_count", "shared_query_contract_reference_count", "system_trigger_present",
+    "system_trigger_type", "task_context_id", "task_context_started_at", "task_memory_count",
+    "total_turns_available", "turn_tool_evidence_count",
+})
+
+
+
+_TOOL_EVIDENCE_VALUE_REFERENCE_RULE = (
+    "见 tool_evidence_value_ref 时，先在 turn_tool_evidence[index] 按 path 读取完整字段值；"
+    "该引用只替代相同字段值，各条工具调用、执行状态、客人原话与实际局况仍各自核对。"
+)
+
+
+def _reference_matching_active_games(payload: dict[str, Any], evidence: list[Any]) -> int:
+    """当前局快照与本轮成功回执完全相同时，仅用已有传输引用表示重复值。"""
+    active_games = payload.get("active_games")
+    if not isinstance(active_games, list) or not active_games:
+        return 0
+
+    # 保留工具回执内可展开的原值、工具的来源和执行状态。数据库快照一旦改变，就逐字保留。
+    receipt_games: dict[str, tuple[int, str]] = {}
+    for index, item in enumerate(evidence):
+        if (not isinstance(item, dict) or item.get("called") is not True or item.get("allowed") is not True
+                or not item.get("call_id") or item.get("error") or item.get("deduplicated")):
+            continue
+        result = item.get("result")
+        game = result.get("game") if isinstance(result, dict) else None
+        if isinstance(game, dict) and isinstance(game_id := game.get("game_id"), str) and game_id:
+            receipt_games[game_id] = (index, json.dumps(game, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+    count = 0
+    for index, game in enumerate(active_games):
+        matched = receipt_games.get(game.get("game_id")) if isinstance(game, dict) else None
+        if matched is None:
+            continue
+        value = json.dumps(game, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        reference = {"tool_evidence_value_ref": {"index": matched[0], "path": "result.game"}}
+        if value == matched[1] and estimate_tokens(reference) < estimate_tokens(value):
+            active_games[index] = reference
+            count += 1
+    if count:
+        payload.setdefault("context_budget", {}).setdefault(
+            "tool_evidence_value_ref_rule", _TOOL_EVIDENCE_VALUE_REFERENCE_RULE,
+        )
+    return count
+
+
+def _compact_budget_limited_user_message(
+    message: dict[str, str], *, trace_id: str,
+) -> tuple[dict[str, str], dict[str, int]]:
+    """只收紧已选定的发送副本，避免回退到未发送的工具引用或裁剪现行工具事实。"""
+    try:
+        payload = json.loads(message["content"])
+    except (KeyError, TypeError, ValueError):
+        return message, {}
+    if not isinstance(payload, dict):
+        return message, {}
+
+    diagnostics = payload.get("context_budget")
+    omitted_metrics = 0
+    if isinstance(diagnostics, dict):
+        scoped = {key: value for key, value in diagnostics.items() if key not in _BUDGET_DIAGNOSTIC_FIELDS}
+        omitted_metrics = len(diagnostics) - len(scoped)
+        payload["context_budget"] = scoped
+
+    evidence = payload.get("turn_tool_evidence") or []
+    latest = payload.get("previous_tool_results") or []
+    latest_refs = {
+        item["result_reference"].get("index") for item in latest
+        if isinstance(item, dict) and isinstance(item.get("result_reference"), dict)
+    }
+    # 后一步真实工具已执行，说明更早的动作格式拒绝已不是阻挡当前步骤的反馈。
+    # 只省去那次错误的通用重试长文，保留错误、状态、响应来源和本轮完整证据链。
+    last_execution = max((
+        index for index, item in enumerate(evidence)
+        if isinstance(item, dict) and item.get("called") is True and item.get("allowed") is True
+        and item.get("call_id") and not item.get("error") and not item.get("deduplicated")
+    ), default=-1)
+    omitted_instructions = 0
+    for index, item in enumerate(evidence[:max(0, last_execution)]):
+        if (not isinstance(item, dict) or item.get("name") != "agent_action_contract"
+                or item.get("called") is not False or item.get("allowed") is not False
+                or index in latest_refs or item in latest):
+            continue
+        result = item.get("result")
+        source = compact_model_response_source(result.get("response_source")) if isinstance(result, dict) else None
+        if (not source or not source["http_response_complete"] or source["trace_id"] != trace_id
+                or not isinstance(result.get("instruction"), str)):
+            continue
+        del result["instruction"]
+        omitted_instructions += 1
+
+    omitted_duplicate_errors = 0
+    # 普通拒绝在外层 error 给出全文，部分工具又在结构化拒绝中重复同一个值。
+    # 只有逐字相等才省副本。保留外层原话以及内层代码、字段和不同的说明。
+    for item in (*evidence, *latest):
+        if not isinstance(item, dict) or not isinstance(error := item.get("error"), str) or not error:
+            continue
+        result = item.get("result")
+        validation = result.get("validation_error") if isinstance(result, dict) else None
+        if isinstance(validation, dict) and validation.get("message") == error:
+            del validation["message"]
+            omitted_duplicate_errors += 1
+
+    counts = {
+        "over_budget_diagnostic_fields_omitted": omitted_metrics,
+        "over_budget_obsolete_retry_instructions_omitted": omitted_instructions,
+        "over_budget_duplicate_error_messages_omitted": omitted_duplicate_errors,
+        "over_budget_active_game_references": _reference_matching_active_games(payload, evidence),
+    }
+    if not any(counts.values()):
+        return message, {}
+    return main_agent_user_message(payload, dense=True), counts
 
 
 def _completed_contract_source(item: ToolResult, *, trace_id: str, rejected_step: int) -> dict[str, Any] | None:
@@ -389,6 +518,7 @@ class ContextLifecycleManager:
         compacted_estimated = other_tokens + estimate_tokens(user_message["content"])
         value_count = 0
         schema_count = 0
+        budget_compaction_counts = {}
         packing_limit = min(max_tokens_per_call, summary_threshold_tokens - 1) if summary_threshold_tokens else max_tokens_per_call
         if compacted_estimated > packing_limit:
             dense_user = main_agent_user_message(transport_payload, dense=True)
@@ -399,10 +529,7 @@ class ContextLifecycleManager:
                 if value_count:
                     transport_payload["context_budget"] = {
                         **(transport_payload.get("context_budget") or {}),
-                        "tool_evidence_value_ref_rule": (
-                            "见 tool_evidence_value_ref 时，先在 turn_tool_evidence[index] 按 path 读取完整字段值；"
-                            "该引用只替代相同字段值，各条工具调用、执行状态、客人原话与实际局况仍各自核对。"
-                        ),
+                        "tool_evidence_value_ref_rule": _TOOL_EVIDENCE_VALUE_REFERENCE_RULE,
                     }
                 if schema_count:
                     transport_payload["context_budget"] = {
@@ -429,6 +556,20 @@ class ContextLifecycleManager:
                 system_message = referenced_system
             else:
                 value_count = schema_count = 0
+        if compacted_estimated > max_tokens_per_call:
+            # 用户载荷压缩后仍超硬预算时，原样保留可展开的合同内容，仅省去系统合同的格式空白。
+            dense_system = dense_main_agent_system_contract(system_message)
+            saved = estimate_tokens(system_message["content"]) - estimate_tokens(dense_system["content"])
+            if saved > 0:
+                system_message = dense_system
+                compacted_estimated -= saved
+        if compacted_estimated > max_tokens_per_call:
+            budget_user, removed = _compact_budget_limited_user_message(user_message, trace_id=trace_id)
+            saved = estimate_tokens(user_message["content"]) - estimate_tokens(budget_user["content"])
+            if saved > 0:
+                user_message = budget_user
+                compacted_estimated -= saved
+                budget_compaction_counts = removed
         if user_message == prior_user and system_message == built.messages[0]:
             return built, estimated
         # 另建发送消息和审计，避免内存 trace 的原始 llm_prompt 一起被修改。
@@ -438,6 +579,7 @@ class ContextLifecycleManager:
             **result_counts,
             "tool_evidence_value_reference_count": value_count,
             "shared_tool_schema_reference_count": schema_count,
+            **budget_compaction_counts,
         }
         self.trace_recorder.record(
             trace_id,
@@ -448,6 +590,7 @@ class ContextLifecycleManager:
                 "shared_query_contract_reference_count": contract_count,
                 "tool_evidence_value_reference_count": value_count,
                 "shared_tool_schema_reference_count": schema_count,
+                **budget_compaction_counts,
                 "previous_estimated_tokens": estimated,
                 "compacted_estimated_tokens": compacted_estimated,
                 "saved_estimated_tokens": max(0, estimated - compacted_estimated),

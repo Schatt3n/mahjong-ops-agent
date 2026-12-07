@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 import re
 from typing import TYPE_CHECKING, Any
 
 from .domains.delivered_game_offer import DELIVERED_GAME_OFFER, delivered_reference_matches_game
-from .domains.game_domain import START_KIND_ASAP_WHEN_FULL
+from .domains.game_commitments import active_game_participant_ids
+from .domains.game_domain import OPENING_NOT_BEFORE, START_KIND_ASAP_WHEN_FULL, flexible_opening_not_before
 from .domains.game_participants import participation_table_terms
 from .domains.model_context import has_agreed_game_duration
+from .domains.negotiation_reply_binding import matches_delivered_negotiation_reply
 from .domains.table_availability_authorization import customer_arrival_clock_evidence
 from .models import DEFAULT_TZ, ConversationRole, Game, GameStatus, ScheduledAgentTask, ScheduledTaskStatus, StateTransition, ToolResult, now
 
@@ -22,6 +24,9 @@ if TYPE_CHECKING:
 
 LATE_ARRIVAL_QUESTION_TASK_TYPE = "late_arrival_question"
 LATE_ARRIVAL_UPDATE_TASK_TYPE = "late_arrival_update"
+TABLE_ETA_REMINDER_TASK_TYPE = "table_eta_reminder"
+TABLE_ETA_REMINDER_CONDITIONS = ("not_ready", "no_seat", "not_ready_or_no_seat")
+_ETA_REMINDER_GRACE = timedelta(minutes=10)
 _ACTIVE_QUESTION_STATUSES = {ScheduledTaskStatus.PENDING, ScheduledTaskStatus.PROCESSING, ScheduledTaskStatus.COMPLETED}
 _ORIGIN_LINK_TYPES = {"origin", "private_switch_created", "private_board_created"}
 _ARRIVAL_QUESTION = re.compile(
@@ -36,6 +41,10 @@ class LateArrivalLookupRequired(ValueError):
 
 class LateArrivalClockRequired(ValueError):
     """没有本人支持的同一到店钟点，不能替本人向第三方转述。"""
+
+
+class LateArrivalAlreadySeated(ValueError):
+    """本人已占座，当前工具无需也不能再按新候选人发起征询。"""
 
 
 def _aware(value: Any) -> datetime | None:
@@ -60,8 +69,8 @@ def _private_input(turn, sender_id: str) -> bool:
     ))
 
 
-def _same_turn_search(store, conversation_id: str, sender_id: str, trace_id: str, game_id: str):
-    """查原始工具轮的最新成功精确查局，历史、备选和模型自述都不建立联系资格。"""
+def _same_turn_evidence(store, conversation_id: str, sender_id: str, trace_id: str, game_id: str):
+    """读本人本轮私聊及最新精确查询，单独保留来话以判断已确认席位。"""
     source = None
     latest_search = None
     for turn in reversed(store.recent_turns(conversation_id, limit=60)):
@@ -83,7 +92,9 @@ def _same_turn_search(store, conversation_id: str, sender_id: str, trace_id: str
     matches = result.get("matches") if isinstance(result, dict) and not result.get("selection_truncated") else None
     match = matches[0] if isinstance(matches, list) and len(matches) == 1 else None
     game = match.get("game") if isinstance(match, dict) and match.get("match_kind") == "exact" else None
-    return (source, game) if source is not None and isinstance(game, dict) and game.get("game_id") == game_id else None
+    if not isinstance(game, dict) or game.get("game_id") != game_id:
+        return source, None, None
+    return source, game, result.get("lookup_scope")
 
 
 def _contacts(game: Game) -> list[str]:
@@ -120,7 +131,7 @@ def _terms(game: Game) -> dict:
         [party.contact_id, party.seat_count, sorted(party.known_member_ids)]
         for party in game.parties if party.status in {"joined", "confirmed"}
     )
-    for field in ("duration_hours", "duration"):
+    for field in ("duration_hours", "duration", OPENING_NOT_BEFORE):
         if field in game.requirement:
             value["terms"][field] = game.requirement[field]
     return value
@@ -128,13 +139,18 @@ def _terms(game: Game) -> dict:
 
 def _actionable(game: Game, arrival_at: datetime, at: datetime) -> bool:
     """仍在招募且确实需要商量晚到，过期与实际开打由权威牌局状态保护。"""
-    return bool(game.status in {GameStatus.FORMING, GameStatus.INVITING}
-        and not game.actual_started_at and game.remaining_seats() > 0
-        and game.requirement.get("recruitment_mode") != "board_only"
-        and game.requirement.get("start_time_kind") != START_KIND_ASAP_WHEN_FULL
-        and game.planned_start_at and game.planned_start_at < arrival_at
-        and game.planned_end_at and arrival_at < game.planned_end_at
-        and (game.expires_at is None or game.expires_at > at))
+    if (game.status not in {GameStatus.FORMING, GameStatus.INVITING}
+            or game.actual_started_at or game.remaining_seats() <= 0
+            or game.requirement.get("recruitment_mode") == "board_only"
+            or (game.expires_at is not None and game.expires_at <= at)):
+        return False
+    if game.requirement.get("start_time_kind") == START_KIND_ASAP_WHEN_FULL:
+        opening_floor = flexible_opening_not_before(game.requirement)
+        # 时间下界只说明不早于何时，不能从是否愿意等推导约定开场或散场。
+        return (game.planned_start_at is None and (opening_floor is None or opening_floor < arrival_at)
+                and (game.planned_end_at is None or arrival_at < game.planned_end_at))
+    return bool(game.planned_start_at and game.planned_start_at < arrival_at
+                and game.planned_end_at and arrival_at < game.planned_end_at)
 
 
 def _contact(store, customer_id: str, channel: str, conversation_id: str | None = None):
@@ -148,19 +164,26 @@ def _contact(store, customer_id: str, channel: str, conversation_id: str | None 
     return identity
 
 
-def _route(store, game: Game, candidate_id: str, candidate_conversation_id: str, *, room_id: str | None = None):
-    """同一授权牌局来源渠道须能联系所有责任方，联系不齐便不能给出整桌同意。"""
-    if not game.organizer_id or candidate_id in _contacts(game):
-        return None
+def _candidate_private_routes(store, game: Game, candidate_id: str, conversation_id: str, *, room_id=None):
+    """只借用这桌确有关系且仍授权外发的来源渠道，私聊对象由收件人身份决定。"""
     for link in sorted(store.game_conversation_links(game_id=game.game_id), key=lambda link: link.room_id):
         if link.link_type not in _ORIGIN_LINK_TYPES or room_id is not None and link.room_id != room_id:
             continue
         policy = store.get_group_room_policy(link.room_id)
         if not policy or not policy.managed or not policy.board_enabled or not policy.outbound_enabled:
             continue
-        candidate = _contact(store, candidate_id, policy.channel, candidate_conversation_id)
-        contacts = {account: _contact(store, account, policy.channel) for account in _contacts(game)}
-        if candidate and all(contacts.values()):
+        if candidate := _contact(store, candidate_id, policy.channel, conversation_id):
+            yield policy, candidate
+
+
+def _route(store, game: Game, candidate_id: str, candidate_conversation_id: str, *, room_id: str | None = None):
+    """同一授权牌局来源渠道须能联系所有责任方，联系不齐便不能给出整桌同意。"""
+    accounts = _contacts(game)
+    if not game.organizer_id or candidate_id in accounts:
+        return None
+    for policy, candidate in _candidate_private_routes(store, game, candidate_id, candidate_conversation_id, room_id=room_id):
+        contacts = {account: _contact(store, account, policy.channel) for account in accounts}
+        if all(contacts.values()):
             return policy, candidate, contacts
     return None
 
@@ -177,7 +200,7 @@ def _base_payload(game, policy, candidate, contacts, source, arrival_at: datetim
         **({"arrival_is_estimate": True} if approximate else {}),
     }
     digest = sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    expiry = min(arrival_at, game.planned_end_at, game.expires_at or game.planned_end_at)
+    expiry = min(bound for bound in (arrival_at, game.planned_end_at, game.expires_at) if bound is not None)
     return {**value, "negotiation_id": f"late-arrival:{digest}", "source_message_id": source.metadata["source_message_id"],
             "source_trace_id": source.trace_id, "expires_at": expiry.isoformat()}
 
@@ -229,6 +252,8 @@ def late_arrival_delivery_receipt(store, task: ScheduledAgentTask, *, at: dateti
             or reference.recipient_id != task.subject_id or reference.business_ref_type != task.task_type
             or reference.business_ref_id != task.aggregate_id or reference.created_at > at
             or reference.metadata.get("negotiation_id") != task.payload.get("negotiation_id")
+            or (task.task_type == TABLE_ETA_REMINDER_TASK_TYPE
+                and reference.metadata.get("request_message_id") != task.payload.get("source_message_id"))
             or not reference.metadata.get("delivery_id")):
         return None
     return reference
@@ -263,6 +288,8 @@ def _status(store, questions: list[ScheduledAgentTask], at: datetime) -> tuple[s
 
 def late_arrival_delivery_context(store: AgentStore, task: ScheduledAgentTask, *, at: datetime) -> dict | None:
     """只向工作器提供此任务的收件人与业务事实，已决或过期问题不得迟发。"""
+    if task.task_type == TABLE_ETA_REMINDER_TASK_TYPE:
+        return _eta_reminder_delivery_context(store, task, at)
     live = _live_scope(store, task, at)
     if live is None or task.task_type not in {LATE_ARRIVAL_QUESTION_TASK_TYPE, LATE_ARRIVAL_UPDATE_TASK_TYPE}:
         return None
@@ -270,7 +297,7 @@ def late_arrival_delivery_context(store: AgentStore, task: ScheduledAgentTask, *
     questions = _question_tasks(store, task.payload["negotiation_id"])
     if not questions or sorted(question.subject_id for question in questions) != sorted(contacts):
         return None
-    status, _ = _status(store, questions, at)
+    status, contact_started = _status(store, questions, at)
     if task.task_type == LATE_ARRIVAL_QUESTION_TASK_TYPE:
         recipient = contacts.get(task.subject_id)
         if status in {"accepted", "declined", "unavailable"} or task.payload.get("decision"):
@@ -283,27 +310,38 @@ def late_arrival_delivery_context(store: AgentStore, task: ScheduledAgentTask, *
         return None
     return {"game": game, "policy": policy, "recipient": recipient, "arrival_at": arrival,
             **({"arrival_is_estimate": True} if task.payload.get("arrival_is_estimate") is True else {}),
+            # 仅回告同一协商可引用此前已送达的问题，询问本身和到点提醒均没有这份证据。
+            **({"contact_started": True} if task.task_type == LATE_ARRIVAL_UPDATE_TASK_TYPE and contact_started else {}),
             "decision": task.payload.get("decision"), "status": status}
 
 
 def plan_late_arrival_request(store: AgentStore, *, game_id: str, arrival_at: datetime, sender_id: str,
                               conversation_id: str, trace_id: str, at: datetime):
     """在调用方写锁内校验真实来源、牌局及私聊授权，然后生成全部责任任务。"""
-    query = _same_turn_search(store, conversation_id, sender_id, trace_id, game_id)
-    if query is None:
+    source, observed, lookup_scope = _same_turn_evidence(store, conversation_id, sender_id, trace_id, game_id)
+    if source is None:
         raise LateArrivalLookupRequired("请先按这桌原条件查到同一桌，再安排晚到核实。")
-    source, observed = query
     if source.occurred_at.utcoffset() is None or source.occurred_at > at:
         raise ValueError("请先按这桌原条件查到同一桌，再安排晚到核实。")
     try:
         game = store.require_game(game_id)
     except ValueError as exc:
+        if observed is None:
+            raise LateArrivalLookupRequired("请先按这桌原条件查到同一桌，再安排晚到核实。") from exc
         raise ValueError("该桌目前无法安排晚到核实。") from exc
+    if (game.status in {GameStatus.FORMING, GameStatus.INVITING, GameStatus.READY}
+            and sender_id in active_game_participant_ids(game)):
+        raise LateArrivalAlreadySeated("本人在原桌已有确认席位，晚到询问不会改变原位和开场。")
+    flexible = game.requirement.get("start_time_kind") == START_KIND_ASAP_WHEN_FULL
+    if observed is None or (flexible and lookup_scope != "specific_table"):
+        raise LateArrivalLookupRequired("请先按这桌原条件查到同一桌，再安排晚到核实。")
     route = _route(store, game, sender_id, conversation_id)
     if arrival_at <= at or not _actionable(game, arrival_at, at) or route is None:
         raise ValueError("该桌当前局况、到店时间或联系人授权不足，暂不能完成征询。")
     if _aware(observed.get("planned_start_at")) != game.planned_start_at or _aware(observed.get("planned_end_at")) != game.planned_end_at:
         raise ValueError("该桌时间有变，请重新核实当前局况。")
+    if flexible and _aware((observed.get("requirement") or {}).get(OPENING_NOT_BEFORE)) != flexible_opening_not_before(game.requirement):
+        raise ValueError("该桌的开场下界有变，请重新核实当前局况。")
     policy, candidate, contacts = route
     previous = _latest_candidate_tasks(store, game_id=game_id, candidate_id=sender_id)
     arrival_evidence = customer_arrival_clock_evidence(
@@ -330,6 +368,106 @@ def plan_late_arrival_request(store: AgentStore, *, game_id: str, arrival_at: da
         "late_arrival_question_queued", trace_id) for task in questions]
 
 
+def _latest_eta_reminder(store, *, game_id: str, sender_id: str, conversation_id: str):
+    """依替换链认定同桌同人的最新提醒，同一时刻反复改时间也不复活旧安排。"""
+    tasks = [task for task in store.scheduled_tasks.values() if task.task_type == TABLE_ETA_REMINDER_TASK_TYPE
+             and (task.aggregate_id, task.subject_id, task.conversation_id) == (game_id, sender_id, conversation_id)]
+    replaced = {task.payload.get("previous_reminder_id") for task in tasks}
+    return next((task for task in tasks if task.task_id not in replaced), None)
+
+
+def _eta_reminder_source(store, task):
+    """重查本人原始请求是否仍有效，并维持与当前业务目标的绑定。"""
+    source = store.find_conversation_turn(task.conversation_id, message_id=task.payload["source_message_id"])
+    if not _private_input(source, task.subject_id) or source.trace_id != task.payload.get("source_trace_id"):
+        return False
+    task_context_id = task.payload.get("task_context_id")
+    if not task_context_id:
+        return True
+    context = store.current_task_context(task.conversation_id, task.subject_id)
+    return context is not None and context.task_context_id == task_context_id
+
+
+def plan_table_eta_reminder(store: AgentStore, *, game_id: str, arrival_at: datetime, condition: str, sender_id: str,
+                            conversation_id: str, trace_id: str, at: datetime):
+    """写事务内登记经本轮来源和原桌查询支持的单次私聊提醒。"""
+    if condition not in TABLE_ETA_REMINDER_CONDITIONS or not at < arrival_at <= at + timedelta(days=1):
+        raise ValueError("需要本人说明的未来到店时点及明确的桌况提醒条件。")
+    source, observed, lookup_scope = _same_turn_evidence(store, conversation_id, sender_id, trace_id, game_id)
+    if source is None or source.occurred_at.utcoffset() is None or source.occurred_at > at:
+        raise ValueError("需要当前本人私聊中的提醒请求。")
+    if observed is None or lookup_scope != "specific_table":
+        raise LateArrivalLookupRequired("请先按本轮原条件查到唯一一张原桌，再安排到点提醒。")
+    arrival_evidence = customer_arrival_clock_evidence(source.content, sent_at=source.occurred_at)
+    if arrival_evidence is None or arrival_evidence[0] != arrival_at:
+        raise LateArrivalClockRequired("还没找到本人本轮确认的到店时间，未登记提醒。")
+    game = store.require_game(game_id)
+    route = next(_candidate_private_routes(store, game, sender_id, conversation_id), None)
+    if route is None or not _actionable(game, arrival_at, at) or sender_id in active_game_participant_ids(game):
+        raise ValueError("该桌当前局况或本人私聊渠道不支持提醒。")
+    policy, candidate = route
+    previous = _latest_eta_reminder(store, game_id=game_id, sender_id=sender_id, conversation_id=conversation_id)
+    arrival_text = arrival_at.isoformat()
+    if (previous and previous.payload["arrival_at"] == arrival_text and previous.payload["condition"] == condition
+            and previous.payload["room_id"] == policy.room_id and previous.status in _ACTIVE_QUESTION_STATUSES
+            and _eta_reminder_source(store, previous)):
+        return previous, []
+    source_id = source.metadata["source_message_id"]
+    digest = sha256(json.dumps([game_id, sender_id, conversation_id, source_id, arrival_text, condition]).encode()).hexdigest()
+    task_id = f"table-eta-reminder:{digest}"
+    if existing := store.scheduled_tasks.get(task_id):
+        return existing, []
+    task = ScheduledAgentTask(
+        task_id=task_id, task_type=TABLE_ETA_REMINDER_TASK_TYPE, aggregate_type="game", aggregate_id=game_id,
+        conversation_id=conversation_id, subject_id=sender_id, subject_name=candidate.public_name, due_at=arrival_at,
+        idempotency_key=task_id, payload={
+            "room_id": policy.room_id, "arrival_at": arrival_text, "condition": condition,
+            "source_message_id": source_id, "source_trace_id": source.trace_id,
+            "task_context_id": source.metadata.get("task_context_id"),
+            "expires_at": (arrival_at + _ETA_REMINDER_GRACE).isoformat(),
+            "previous_reminder_id": previous.task_id if previous else None,
+        },
+    )
+    return task, [StateTransition("scheduled_agent_task", task_id, None, task.status.value, "table_eta_reminder_queued", trace_id)]
+
+
+def _eta_reminder_delivery_context(store, task, at):
+    """在本人指定时刻核对同一桌当时状态，只返回命中提醒条件的最小事实。"""
+    expires = _aware(task.payload.get("expires_at"))
+    arrival = _aware(task.payload.get("arrival_at"))
+    condition = task.payload.get("condition")
+    if (task.aggregate_type != "game" or condition not in TABLE_ETA_REMINDER_CONDITIONS
+            or expires is None or arrival is None or not arrival <= at < expires
+            or not _eta_reminder_source(store, task)):
+        return None
+    latest = _latest_eta_reminder(store, game_id=task.aggregate_id, sender_id=task.subject_id,
+                                  conversation_id=task.conversation_id)
+    if latest is None or latest.task_id != task.task_id:
+        return None
+    try:
+        game = store.require_game(task.aggregate_id)
+    except ValueError:
+        return None
+    route = next(_candidate_private_routes(store, game, task.subject_id, task.conversation_id,
+                                          room_id=task.payload["room_id"]), None)
+    if route is None:
+        return None
+    seated = task.subject_id in active_game_participant_ids(game)
+    closed = (game.status in {GameStatus.CANCELLED, GameStatus.FINISHED}
+              or (game.expires_at is not None and game.expires_at <= at))
+    seats = game.remaining_seats()
+    # 本人后来占席只消除了「没位」，原先委托的「人没齐」仍要到点核对。
+    no_seat = not seated and bool(closed or game.actual_started_at or seats == 0)
+    not_ready = not closed and not game.actual_started_at and seats > 0
+    if not (not_ready and condition in {"not_ready", "not_ready_or_no_seat"}
+            or no_seat and condition in {"no_seat", "not_ready_or_no_seat"}):
+        return None
+    policy, recipient = route
+    return {"game": game, "policy": policy, "recipient": recipient, "arrival_at": arrival,
+            "reminder_status": "unavailable" if no_seat else "not_ready",
+            "reminder_seat_reserved": seated, "reminder_remaining_seats": seats if not_ready else 0}
+
+
 def _pending_decision_tasks(store, *, conversation_id: str, sender_id: str, at: datetime):
     """待答只来自已私聊送达的问题，候选人身份、原话和同桌其他人的答复不进入投影。"""
     for task in store.scheduled_tasks.values():
@@ -344,19 +482,8 @@ def _pending_decision_tasks(store, *, conversation_id: str, sender_id: str, at: 
 
 def _validate_reply_binding(store, task, receipt, evidence, *, at: datetime) -> None:
     """多件待答并存时使用原生问题引用，避免把同一句同意写入多份协商。"""
-    quoted = evidence.metadata.get("input_receipt_quoted_message")
-    if isinstance(quoted, dict):
-        if (quoted.get("conversation_id") not in {None, task.conversation_id}
-                or quoted.get("message_id") not in {receipt.message_id, receipt.metadata["delivery_id"]}):
-            raise ValueError("请使用对当前晚到问题的原始答复。")
-        return
-    pending = list(_pending_decision_tasks(store, conversation_id=task.conversation_id, sender_id=task.subject_id, at=at))
-    reused = any(other.task_id != task.task_id and other.subject_id == task.subject_id
-        and other.conversation_id == task.conversation_id
-        and other.payload.get("evidence_message_id") == evidence.metadata.get("source_message_id")
-        for other in store.scheduled_tasks.values() if other.task_type == LATE_ARRIVAL_QUESTION_TASK_TYPE)
-    if len(pending) != 1 or pending[0][0].task_id != task.task_id or reused:
-        raise ValueError("当前存在多条待答，请引用所答复的那条晚到问题。")
+    if not matches_delivered_negotiation_reply(store, task, receipt, evidence, at=at):
+        raise ValueError("请引用本人实际收到的对应协商问题，同一答复只能记录一次。")
 
 
 def _update_task(saved, questions, status, at):
@@ -449,6 +576,9 @@ def late_arrival_seat_status(store: AgentStore, *, game: Game, customer_id: str,
     arrival = _aware(questions[0].payload["arrival_at"])
     if game.planned_start_at is not None and arrival is not None and at <= game.planned_start_at and arrival <= game.planned_start_at:
         return None  # 原来申报的到店时间已赶得上新开场，按正常报名重新核实。
+    if (game.requirement.get("start_time_kind") == START_KIND_ASAP_WHEN_FULL and not game.actual_started_at
+            and arrival is not None and arrival <= at):
+        return None  # 此次等人征询已到期，后来如明确报名，按届时真实空席重新核实。
     return _candidate_status(store, questions, at)
 
 
@@ -475,6 +605,12 @@ def _candidate_request_summary(question: ScheduledAgentTask, status: str) -> dic
     table = payload["table_terms"]
     summary = {"game_id": question.aggregate_id, "arrival_at": payload["arrival_at"],
                "planned_start_at": table["planned_start_at"], "status": status}
+    if type(table.get("claimed_seats")) is int and 0 <= table["claimed_seats"] < 4:
+        summary["remaining_seats"] = 4 - table["claimed_seats"]
+    if table["terms"].get("start_time_kind") == START_KIND_ASAP_WHEN_FULL:
+        summary["start_time_kind"] = START_KIND_ASAP_WHEN_FULL
+        if opening_floor := table["terms"].get(OPENING_NOT_BEFORE):
+            summary[OPENING_NOT_BEFORE] = opening_floor
     if payload.get("arrival_is_estimate") is True:
         summary["arrival_is_estimate"] = True
     arrival = _aware(payload["arrival_at"])
@@ -499,8 +635,18 @@ def late_arrival_context(store: AgentStore, *, conversation_id: str, sender_id: 
     current = [result for game_id in sorted(game_ids) if (result := late_arrival_result_for_candidate(
         store, game_id=game_id, conversation_id=conversation_id, sender_id=sender_id, at=at
     )) is not None and result["status"] != "stale"]
+    reminders = []
+    reminder_games = {task.aggregate_id for task in store.scheduled_tasks.values()
+                      if task.task_type == TABLE_ETA_REMINDER_TASK_TYPE and task.subject_id == sender_id
+                      and task.conversation_id == conversation_id}
+    for game_id in sorted(reminder_games):
+        reminder = _latest_eta_reminder(store, game_id=game_id, sender_id=sender_id, conversation_id=conversation_id)
+        if (reminder and reminder.status in {ScheduledTaskStatus.PENDING, ScheduledTaskStatus.PROCESSING}
+                and at < datetime.fromisoformat(reminder.payload["expires_at"]) and _eta_reminder_source(store, reminder)):
+            reminders.append(_eta_reminder_summary(reminder))
     return {**({"pending_late_arrival_decisions": pending} if pending else {}),
-            **({"current_late_arrival_requests": current} if current else {})}
+            **({"current_late_arrival_requests": current} if current else {}),
+            **({"current_table_eta_reminders": reminders} if reminders else {})}
 
 
 def request_late_arrival(store: AgentStore, call, trace_id, conversation_id, sender_id, sender_name) -> ToolResult:
@@ -529,13 +675,50 @@ def request_late_arrival(store: AgentStore, call, trace_id, conversation_id, sen
                 instruction="没有登记或发送晚到征询，也未占席。顾客只说晚一些时，只问大概几点能到。"
                             "已明确说了具体估计时，用本人原话里的钟点。不要猜分钟或重新征求已经明确的委托。",
             )
+        if isinstance(exc, LateArrivalAlreadySeated):
+            details.update(
+                validation_error={"code": "late_arrival_already_seated", "message": str(exc)},
+                instruction="按本人当前席位和原桌开场回答，无需重查开放局池或重试征询。"
+                            "原席和开场未改，未征询同桌。其他人未确认时如实说明晚到仍待确定。",
+            )
         return ToolResult(name=call.name, called=False, allowed=False, error=str(exc), result=details)
     status, started = _status(store, questions, stamp)
     return ToolResult(name=call.name, called=True, allowed=True, state_transitions=changes,
         result={"late_arrival_request": _candidate_request_summary(questions[0], status),
             "contact_started": started,
-            "instruction": "按该桌实际状态说明进展。排队可以告知仍待确认，不能说已经问到；"
-                           "等牌友答复不要求申请人继续回答。原开场与空席不变。"})
+            "instruction": "按该桌实际状态说明进展。顾客在等确认后出门时，请明说原桌实际缺口、先别跑。"
+                           "排队可以告知仍待确认；等牌友答复不要求申请人继续回答。原开场与空席不变。"})
+
+
+def schedule_table_eta_reminder(store: AgentStore, call, trace_id, conversation_id, sender_id, sender_name) -> ToolResult:
+    """安排同一原桌、本人到店时刻的单次条件提醒，回执只表明登记。"""
+    args = call.arguments
+    arrival = _aware(args["arrival_at"])
+    if arrival is None:
+        return ToolResult(call.name, False, False, error="需要带日期和时区的本人到店时间。")
+    try:
+        task, changes = store.ensure_table_eta_reminder(
+            game_id=args["game_id"], arrival_at=arrival, condition=args["condition"],
+            sender_id=sender_id, conversation_id=conversation_id, trace_id=trace_id, at=now(),
+        )
+    except ValueError as exc:
+        retry = isinstance(exc, LateArrivalLookupRequired)
+        return ToolResult(call.name, False, False, error=str(exc), result={
+            "table_eta_reminder": {"status": "unavailable"}, "retryable_no_effect": retry,
+            "instruction": "尚未登记提醒，不能承诺会主动通知。需要先查清原桌和本人到店时点。",
+        })
+    if task.status not in {ScheduledTaskStatus.PENDING, ScheduledTaskStatus.PROCESSING}:
+        return ToolResult(call.name, False, False, error="该提醒任务已结束，未重新安排。")
+    return ToolResult(call.name, True, True, state_transitions=changes, result={
+        "table_eta_reminder": _eta_reminder_summary(task),
+        "instruction": "只在本人到店时点按此条件复查并在命中时私聊本人。尚未送达提醒，也未留席、报名或改开场。",
+    })
+
+
+def _eta_reminder_summary(task: ScheduledAgentTask) -> dict:
+    """只把本人提醒的条件和有限时点交回本人的规划及话术审查。"""
+    return {"game_id": task.aggregate_id, "due_at": task.payload["arrival_at"],
+            "expires_at": task.payload["expires_at"], "condition": task.payload["condition"], "status": task.status.value}
 
 
 def record_late_arrival_decision(store: AgentStore, call, trace_id, conversation_id, sender_id, sender_name) -> ToolResult:

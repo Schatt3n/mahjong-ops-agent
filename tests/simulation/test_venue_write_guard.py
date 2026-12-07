@@ -159,6 +159,70 @@ def test_current_direct_table_request_keeps_its_scope_after_a_read_only_offer(tm
     assert bool(store.games) is bool(scope_evidence)
 
 
+@pytest.mark.parametrize(("body", "accepted"), [
+    ("重新拉个新局我同意。要多久能凑齐呀？", "重新拉个新局我同意。"),
+    ("重新拉个新局一般多久能凑齐呀？", None),
+    ("如果有两个人已经确定参加，我才同意重新拉个新局。现在有吗？", None),
+    ("行的，多久能凑齐呀？", None),
+])
+def test_named_organizing_consent_is_distinct_from_asking_its_chances(tmp_path, body, accepted):
+    """固定授权结果以验证同一完整来话及真实前文始终受证据约束，并核对落库边界。"""
+    model = Mock()
+    raw = json.loads(permission("organize", accepted)) if accepted else {"permissions": []}
+    model.complete.return_value = json.dumps({
+        "decision_basis": "本轮点名并同意现在组桌。" if accepted else "顾客尚未委托开始组桌。",
+        **raw,
+    }, ensure_ascii=False)
+    guard = VenueWriteGuard(model, tmp_path / "authorization.jsonl")
+    history = [archived("other-table-query", "你问的那桌红中今晚不打了。")]
+    request = inquiry(body)
+    authorization = guard.authorize(request, CONVERSATION, history)
+    prompt, source = model.complete.call_args.args[0]
+    assert "点名组桌并肯定同意店家办理" in prompt["content"]
+    assert "前提仍待确认时也不给当前执行权限" in prompt["content"]
+    assert "依次写 decision_basis、permissions" in prompt["content"]
+    visible = json.loads(source["content"])
+    assert visible["current"]["text"] == body
+    assert visible["history"][0]["message_id"] == "other-table-query"
+    assert authorization.verified_scopes == ({"organize"} if accepted else set())
+    if accepted:
+        auth = authorization.permissions[0]
+        assert (auth.evidence, auth.offer_message_id, auth.offer_evidence) == (accepted, None, None)
+    store = SQLiteAgentStore(tmp_path / "agent.sqlite3")
+    gateway = guard.guarded_gateway(store)
+    result = execute(gateway, new_game())
+    assert result.called is bool(accepted)
+    assert len(store.games) == int(bool(accepted))
+    assert not execute(gateway, ToolCall("reserve_room", {})).called
+
+
+@pytest.mark.parametrize(("decision_basis", "verdict"), [
+    ("本轮顾客允许组桌。", "no_permission"),
+    (["organize"], "invalid"),
+    ("说明" * 121, "no_permission"),
+])
+def test_audited_decision_basis_cannot_authorize_any_action(tmp_path, decision_basis, verdict):
+    """审计说明无法授予权限，字数不改变无授权结果，字段类型仍受合同约束。"""
+    model = StubAuthorizationClient(json.dumps({"decision_basis": decision_basis, "permissions": []}, ensure_ascii=False))
+    guard = VenueWriteGuard(model, tmp_path / "authorization.jsonl")
+    result = guard.authorize(inquiry("现在有局吗？"), CONVERSATION, ())
+    assert result.status == verdict
+    assert not result.verified_scopes
+
+
+@pytest.mark.parametrize(("is_exact", "expected"), [(True, "authorized"), (False, "invalid")])
+def test_long_decision_basis_keeps_authorization_evidence_checks(tmp_path, is_exact, expected):
+    """较长的审计说明不能抹掉有效原话，也不能放过引用不符。"""
+    current = "帮我约一桌六点半的川麻"
+    raw = json.loads(permission("organize", current if is_exact else "帮我约一桌七点半的川麻"))
+    raw["decision_basis"] = "这段说明只用于审计，不是授权证据。" * 10
+    client = StubAuthorizationClient(json.dumps(raw, ensure_ascii=False))
+    guard = VenueWriteGuard(client, tmp_path / "authorization.jsonl")
+    result = guard.authorize(inquiry(current), CONVERSATION, ())
+    assert result.status == expected
+    assert result.verified_scopes == ({"organize"} if is_exact else set())
+
+
 def test_conditional_arrival_without_table_agreement_cannot_claim_a_seat(tmp_path):
     """同一桌的待确认开场不能代替顾客报名的前提，直接留位仍走普通授权。"""
     model = Mock()
@@ -195,6 +259,7 @@ def test_conditional_arrival_without_table_agreement_cannot_claim_a_seat(tmp_pat
 @pytest.mark.parametrize(("signup_text", "expected"), [
     ("我想报名，可以留我一个吗？", True),
     ("我想先问下，现在还有位置、还能报名吗？", False),
+    ("现在能加我一个吗？我最快七点半到，打到十点来钟。", False),
     ("我只能打到十点，能提前走的话麻烦给我留一个。", False),
 ])
 def test_private_request_about_visible_board_distinguishes_polite_signup_from_inquiry(tmp_path, signup_text, expected):
@@ -209,6 +274,7 @@ def test_private_request_about_visible_board_distinguishes_polite_signup_from_in
     decision = guard.authorize(inquiry(text), CONVERSATION, [board])
     prompt = client.complete.call_args.args[0]
     assert "先分清礼貌请求和询问可能性" in prompt[0]["content"]
+    assert "尚未明确委托留位时，只授权查答" in prompt[0]["content"]
     assert json.loads(prompt[1]["content"])["history"] == []
     assert decision.verified_scopes == ({"participate"} if expected else set())
     if expected:
@@ -234,6 +300,8 @@ def test_private_request_about_visible_board_distinguishes_polite_signup_from_in
      "老板，能打到十一点。20:45那桌1块位的，合适就留我一个。", None, True),
     ("20:45那桌时长还没定。你能打到几点？",
      "给我留一位。我想顺便问一下几点散？", None, True),
+    ("有一桌，杭麻无烟，0.5到1.5的，人齐开。现在一个人，加你还差两位。",
+     "那就先算我一个 晚上打到十点半左右", None, True),
 ])
 def test_leave_by_time_is_checked_only_for_conditional_reservation(tmp_path, venue_reply, current, agreed_duration, allowed):
     """确认离场条件凭实际送达的桌况；合法无条件报名和明确可先走的桌照常入席。"""
@@ -339,6 +407,9 @@ def test_gateway_never_waits_for_preflight_or_invokes_network(tmp_path):
     (permission("participate", "给我留个位"), "authorized", {"join_game"}),
     (permission("reserve_room", "请订个包间"), "authorized", {"reserve_room"}),
     (permission("waitlist", "请给我登记候补"), "authorized", {"register_waiting_demand"}),
+    (permission("table_eta_reminder", "我八点到，那桌没位了跟我说"), "authorized", {"schedule_table_eta_reminder"}),
+    (permission("table_smoke_inquiry", "麻烦问问这桌是不是无烟"), "authorized", {"request_table_smoke_confirmation"}),
+    (permission("table_smoke_answer", "这桌就是无烟的"), "authorized", {"record_table_smoke_answer"}),
     ('{"permissions":[]}', "no_permission", set()),
     (permission("organize", "并不存在的委托"), "invalid", set()),
     (TimeoutError("authorization timed out"), "unavailable", set()),
@@ -348,12 +419,13 @@ def test_planner_scope_filters_only_the_dedicated_writes_supported_by_verified_e
     model = StubAuthorizationClient(reply)
     guard = VenueWriteGuard(model, tmp_path / "authorization.jsonl")
     gateway = guard.guarded_gateway(SQLiteAgentStore(tmp_path / "agent.sqlite3"))
-    body = "请新组一桌，给我留个位，请订个包间，请给我登记候补。"
+    body = "请新组一桌，给我留个位，请订个包间，请给我登记候补。我八点到，那桌没位了跟我说。麻烦问问这桌是不是无烟。这桌就是无烟的。"
     authorization = guard.authorize(inquiry(body), CONVERSATION, ())
     assert authorization.status == status
 
     baseline = gateway.tool_specs_for_prompt()
-    dedicated = {"create_game", "create_invite_drafts", "join_game", "reserve_room", "register_waiting_demand"}
+    dedicated = {"create_game", "create_invite_drafts", "join_game", "reserve_room", "register_waiting_demand",
+                 "schedule_table_eta_reminder", "request_table_smoke_confirmation", "record_table_smoke_answer"}
     baseline_names = {spec["name"] for spec in baseline}
     assert dedicated | {"search_current_games", "record_candidate_reply", "record_registered_member_withdrawal",
                         "cancel_waiting_demand"} <= baseline_names
@@ -458,7 +530,8 @@ def test_private_turn_traces_same_preflight_to_planner_and_reply_review(tmp_path
     channel = SandboxChannel(runtime, room_id="venue", identities={CUSTOMER: "模拟客人"},
         archive_path=tmp_path / "chat.sqlite3", write_guard=guard, show_verified_write_scope=True)
 
-    result = channel.send(inquiry(body))
+    with using_clock(lambda: NOW):
+        result = channel.send(inquiry(body))
 
     events = trace.get_trace(result["trace_id"])
     assert result["status"] == status and result["final_reply"] == reply, [
@@ -583,7 +656,9 @@ def test_v7_0402_opening_clarification_uses_delivered_delegation_and_actual_scop
         ["organize"] if known else [])
     rule = payload["game_query_strategy_contract"]["delegation_acceptance"]["progress_review"]["opening_clarification"]
     assert "最早到店时间与牌局开场是两件事" in rule and "当前获准办理时，应按原委托推进" in rule
-    assert "只问仍缺的可行开场属有效承接" in "".join(payload["semantic_fidelity_contract"]["rules"])
+    rules_text = "".join(payload["semantic_fidelity_contract"]["rules"])
+    assert "在已知可用范围内直接提一个钟点请本人确认，仍是有效的开场问题" in rules_text
+    assert "不能仅因同轮未建局判 delegation_not_advanced" in rules_text
     assert "沙盒未给 `organize` 时" in prompted[0]["content"]
     events = trace.get_trace(result["trace_id"])
     receipt, = result["archive_outputs"]
@@ -915,8 +990,8 @@ def test_current_citation_repair_keeps_both_sources_and_shares_the_budget(tmp_pa
     initial_input = json.loads(first.args[0][-1]["content"])
     repair_input = json.loads(repair.args[0][-1]["content"])
     assert list(initial_input) == ["history", "current"]
-    assert list(repair_input) == ["rejected_output", "history", "current"]
-    assert repair_input == {"rejected_output": first_raw, **initial_input}
+    assert list(repair_input) == ["rejected_output", "allowed_repair_scopes", "history", "current"]
+    assert repair_input == {"rejected_output": first_raw, "allowed_repair_scopes": ["organize"], **initial_input}
     audit = json.loads(log.read_text())
     prior, = audit["prior_attempts"]
     for index, row, raw in [(1, prior, first_raw), (2, audit, final_raw)]:
@@ -1017,6 +1092,8 @@ def test_unsafe_citation_repair_stays_invalid_and_never_retries_twice(tmp_path, 
     result = guard.authorize(inquiry("帮我订个包间"), CONVERSATION, ())
     assert result.status == "invalid" and not result.permissions and not guard.healthy()
     assert model.complete.call_count == 2
+    repair_request = json.loads(model.complete.call_args.args[0][-1]["content"])
+    assert repair_request["allowed_repair_scopes"] == ["organize"]
     audit = json.loads(log.read_text())
     assert len(audit["prior_attempts"]) == 1 and audit["status"] == "invalid"
     assert not execute(guard.guarded_gateway(SQLiteAgentStore(tmp_path / "agent.sqlite3")), new_game()).allowed

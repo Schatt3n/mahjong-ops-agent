@@ -27,12 +27,16 @@ PASSTHROUGH_TOOL_RESULT_KEYS = (
     "follow_up",
     # Store已投影为不含群标识的安排证据；必须随真实工具结果回灌主模型和话术审查。
     "board_arrangement",
+    "full_table_notice",
     "stake_confirmation",
+    "table_smoke_inquiry",
+    "table_smoke_answer",
     "closed",
     "requirement",
     "lookup_scope",
     "exploratory_game_type",
     "table_reference_evidence",
+    "reference_tool_name",
     "reference_requirement",
     # 规范化冲突的拒绝原因与同客户来源标识必须回灌，供主模型有据修正断言后重新规划。
     "validation_error",
@@ -63,6 +67,8 @@ PASSTHROUGH_TOOL_RESULT_KEYS = (
     "items",
     "exclude_customer_ids",
     "continuation",
+    # 建局招募窗口策略（open/scheduled）必须透传主模型，避免对定时未来局误调 search_customers。
+    "recruitment_policy",
     "stale_run",
     "current_version",
     "run_version",
@@ -406,7 +412,10 @@ def compact_tool_result_dict(raw: Any) -> dict[str, Any]:
             {
                 "entity_type": item.get("entity_type"),
                 "entity_id": None if (item.get("entity_id") in private_task_ids
-                    or (raw.get("name") in {"request_late_arrival", "record_late_arrival_decision"}
+                    or item.get("reason") == "full_table_notice_registered"
+                    or (raw.get("name") in {"request_late_arrival", "record_late_arrival_decision", "schedule_table_eta_reminder",
+                                           "request_table_condition_negotiation", "record_table_condition_decision",
+                                           "cancel_table_condition_negotiation"}
                         and item.get("entity_type") == "scheduled_agent_task")) else item.get("entity_id"),
                 "from_status": item.get("from_status"),
                 "to_status": item.get("to_status"),
@@ -470,22 +479,35 @@ def compact_tool_payload(payload: Any, *, public_inventory: bool = False, public
     }:
         compact["late_arrival_request"] = {key: late_request[key] for key in (
             "status", "game_id", "arrival_at", "arrival_is_estimate", "planned_start_at", "planned_end_at",
-            "remaining_play_minutes",
+            "remaining_play_minutes", "remaining_seats",
         ) if key in late_request}
         if type(payload.get("contact_started")) is bool:
             compact["contact_started"] = payload["contact_started"]
     late_decision = payload.get("late_arrival_decision")
     if isinstance(late_decision, dict) and late_decision.get("status") in {"pending", "accepted", "declined", "unavailable"}:
         compact["late_arrival_decision"] = {key: late_decision[key] for key in ("status", "game_id") if key in late_decision}
+    for key in ("table_condition_request", "table_condition_decision"):
+        negotiation = payload.get(key)
+        if isinstance(negotiation, dict):
+            # 反馈本人提议和真实进度。其他会话的任务、名单和原话保留在审计账本。
+            compact[key] = {field: negotiation[field] for field in (
+                "status", "game_id", "proposed_conditions", "join_authorized", "remaining_seats", "contact_started", "decision",
+            ) if field in negotiation}
     # 来源只保留固定身份与哈希；完整调用诊断、正文及推理都不能随错误反馈回灌。
     response_source = compact_model_response_source(payload.get("response_source"))
     if response_source is not None:
         compact["response_source"] = response_source
     if "nearby_options" in payload:
         compact["nearby_options"] = [
-            compact_match(item, public_inventory=public_inventory) | {"match_kind": item.get("match_kind"),
-                                   "relative_to_window": item.get("relative_to_window"),
-                                   "offset_minutes": item.get("offset_minutes")}
+            compact_match(item, public_inventory=public_inventory) | {
+                "match_kind": item.get("match_kind"),
+                "relative_to_window": item.get("relative_to_window"),
+                "offset_minutes": item.get("offset_minutes"),
+                **({"requires_duration_confirmation": True,
+                    "requested_duration_hours": item.get("requested_duration_hours"),
+                    "table_duration_hours": item.get("table_duration_hours")}
+                   if item.get("requires_duration_confirmation") is True else {}),
+            }
             for item in (payload.get("nearby_options") or [])[:2] if isinstance(item, dict)
         ]
     if "matches" in payload:

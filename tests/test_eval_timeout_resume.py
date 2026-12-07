@@ -252,3 +252,65 @@ def test_resume_rejects_changed_candidate_or_evidence(isolated_gate, monkeypatch
     assert gate.main() == 1
     assert len(invoked) == 2
     assert json.loads(report_file.read_text()) == initial
+
+
+@pytest.mark.parametrize('has_prior_failure', [False, True])
+def test_resume_continues_interrupted_full_run_when_candidate_unchanged(tmp_path, monkeypatch, has_prior_failure):
+    """无代码/配置变更时，因中断停留在 running/running_with_failures 的全量跑次允许续跑并保留既有结论。"""
+    monkeypatch.setattr(gate, 'ROOT', tmp_path)
+    monkeypatch.setenv('MAHJONG_LLM_API_KEY', 'unit-key-never-in-report')
+    monkeypatch.setenv('MAHJONG_LLM_MODEL', 'unit-model')
+    asset = tmp_path / 'eval' / 'source.json'
+    asset.parent.mkdir()
+    asset.write_text('{}')
+    live_a, live_b = gate.LIVE_SCOPES[0], gate.LIVE_SCOPES[1]
+    monkeypatch.setattr(gate, 'build_eval_plan', lambda args, folder: [
+        {'scope': name, 'command': [name], 'status': 'pending'}
+        for name in ('runtime_boundary', live_a, live_b)
+    ])
+    invoked = []
+    should_crash = [True]
+
+    def run(command, *, log_path, retry_scope, retry_window):
+        invoked.append((command[0], retry_window))
+        log_path.write_text(f'{command[0]} window {retry_window}\n')
+        if command[0] == live_a and has_prior_failure and retry_window == 0:
+            raise subprocess.CalledProcessError(1, command)
+        if command[0] == live_b and should_crash[0]:
+            should_crash[0] = False
+            raise BaseException('simulated server restart mid-scope')
+
+    monkeypatch.setattr(gate, 'run_command', run)
+    monkeypatch.setattr(sys, 'argv', ['run_evals.py', '--full', '--collect-all'])
+    with pytest.raises(BaseException, match='simulated server restart'):
+        gate.main()
+
+    report_file, = tmp_path.glob('runtime_data/eval_runs/*/gate_report.json')
+    interrupted = json.loads(report_file.read_text())
+    expected_mid_status = 'running_with_failures' if has_prior_failure else 'running'
+    assert interrupted['status'] == expected_mid_status
+    assert interrupted['scopes'][0]['status'] == 'passed'
+    assert interrupted['scopes'][1]['status'] == ('failed' if has_prior_failure else 'passed')
+    assert interrupted['scopes'][2]['status'] == 'running'
+
+    # 候选发生任何改动时，仍禁止续跑。
+    asset.write_text('{"modified": true}')
+    monkeypatch.setattr(sys, 'argv', ['run_evals.py', '--resume', interrupted['run_id']])
+    assert gate.main() == 1
+    asset.write_text('{}')
+
+    # 恢复原候选后，允许续跑：跳过已完成范围（含已归档失败），只补跑中断的 live_b。
+    monkeypatch.setattr(sys, 'argv', ['run_evals.py', '--resume', interrupted['run_id']])
+    exit_code = gate.main()
+    assert exit_code == (1 if has_prior_failure else 0)
+    final = json.loads(report_file.read_text())
+    assert final['status'] == ('failed' if has_prior_failure else 'passed')
+    assert final['retry_window'] == 1
+    assert json.loads(report_file.with_name('gate_report.window_000.json').read_text()) == interrupted
+    assert [step for step, _ in invoked] == ['runtime_boundary', live_a, live_b, live_b]
+    assert final['failed_scopes'] == ([live_a] if has_prior_failure else [])
+    assert live_b in final['passed_scopes']
+
+    # 已彻底终态（passed/failed）的跑次不得继续续跑。
+    monkeypatch.setattr(sys, 'argv', ['run_evals.py', '--resume', interrupted['run_id']])
+    assert gate.main() == 1

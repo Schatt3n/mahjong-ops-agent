@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from mahjong_agent_runtime import AgentRuntime, InMemoryAgentStore, StaticAgentClient
-from mahjong_agent_runtime.domains.full_table_notice import FULL_TABLE_NOTICE_TASK_TYPE
+from mahjong_agent_runtime.domains.full_table_notice import DIRECT_FULL_TABLE_NOTICE, FULL_TABLE_NOTICE_TASK_TYPE
 from mahjong_agent_runtime.group_chat import BOARD_TASK_TYPE, BoardEngine, GroupMessage
 from mahjong_agent_runtime.group_chat.full_table_notice import _declares_guaranteed_start
 from mahjong_agent_runtime.input_aggregation import aggregate_pending_input_batch
@@ -28,6 +28,7 @@ from .venue_write_guard import VenueWriteGuard
 MEMBERS = {"a": "阿岚", "b": "阿白", "c": "阿诚"}
 ROOM = "sandbox-room"
 ARCHIVED_START_GUARANTEE = "人齐了，今晚19:00准时开打。"
+ARCHIVED_OPENING_NOTICE_PROMISE = "这桌已经人齐了。目前开场时间还没定，定下来就按你说的叫你。"
 
 
 @pytest.fixture
@@ -653,13 +654,16 @@ def test_full_table_notice_only_blocks_unambiguous_start_guarantees(text, is_gua
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 @pytest.mark.parametrize("changes", [
     "allow", "denied_room", "revoked_contact", "retry", "reopened_before_retry", "ack_lost_then_input", "missing_review",
-    "start_guarantee",
+    "start_guarantee", "unsupported_opening_update", "merged_reply", "withheld_merged_reply", "in_flight_merged_reply",
 ])
-def test_private_last_seat_schedules_and_delivers_only_to_authorized_existing_players(tmp_path, monkeypatch, backend, changes):
-    """私聊第四席与满桌任务同事务提交，真实回执只写入已授权参加者各自的私聊。"""
+def test_private_last_seat_schedules_and_delivers_to_all_authorized_players(tmp_path, monkeypatch, backend, changes):
+    """第四席与通知同事务提交，每位顾客按真实送达和授权路径只收到一次成局回告。"""
 
     notices = []
     reviewed_notices = []
+    review_rejections = []
+    merged_reply = "好，算你一个，这桌人齐了。"
+    merged_reply_scenarios = {"merged_reply", "withheld_merged_reply", "in_flight_merged_reply"}
 
     class NoticeFixture(VenueFixtureAgent):
         def complete(self, messages, *, trace_id, timeout_seconds):
@@ -671,7 +675,20 @@ def test_private_last_seat_schedules_and_delivers_only_to_authorized_existing_pl
                     if not trigger.get("delivery_review_feedback"):
                         return _reply(ARCHIVED_START_GUARANTEE)
                     return _reply("人齐了，原定今晚19:00开打。")
+                if changes == "unsupported_opening_update":
+                    for result in context.get("turn_tool_evidence") or []:
+                        if any("unsupported_follow_up_commitment" in item["violations"]
+                               for item in result.get("result", {}).get("item_reviews", [])):
+                            review_rejections.append(result)
+                            return _reply("这桌人齐了，原来约的人齐开。")
+                    if trigger["sender_id"] == "b":
+                        return _reply(ARCHIVED_OPENING_NOTICE_PROMISE)
+                    return _reply("这桌人齐了，原来约的人齐开。")
                 return _reply("人齐了，按原来约的时间开。")
+            result = (context.get("turn_tool_evidence") or [{}])[-1]
+            if changes in merged_reply_scenarios and result.get("name") == "join_game":
+                assert result["result"]["full_table_notice"]["status"] == "ready"
+                return _reply(merged_reply)
             return super().complete(messages, trace_id=trace_id, timeout_seconds=timeout_seconds)
 
     store_path = tmp_path / "business.sqlite3"
@@ -687,10 +704,22 @@ def test_private_last_seat_schedules_and_delivers_only_to_authorized_existing_pl
             if trigger.get("trigger_type") == "group_game_full":
                 reviewed_notices.append(trigger)
             items = payload["review_items"]
+            if changes == "unsupported_opening_update" and trigger.get("sender_id") == "b":
+                assert trigger["game"]["planned_start_at"] is None
+                assert trigger["game"]["public_requirement"]["start_time_kind"] == "asap_when_full"
+                assert payload["follow_up_commitment_evidence"] == []
+                assert "这条发给已占席顾客的消息本身就是成局回告" in trigger["reply_guidelines"]
+                assert "当前满桌触发不属于它的支持安排" in payload["semantic_fidelity_contract"]["rules"][0]
+            # 即使审查汇总误判为通过，已识别的独立未来责任也因没有安排引用而被后端拒绝。
             return json.dumps({"approved": True, "needs_human": False, "reasoning_summary": "与业务事实相符",
                 "violations": [], "item_reviews": [
                     {"item_id": item["item_id"], "approved": True, "suggested_safe_text": item["text"],
-                     "reasoning_summary": "内容可发", "follow_up_commitments": [], "violations": []}
+                     "reasoning_summary": "内容可发", "violations": [],
+                     "full_table_notice_quote": "这桌人齐了" if item.get("full_table_notice_game_id")
+                     and item["text"] == merged_reply else None,
+                     "follow_up_commitments": [{"quote": "定下来就按你说的叫你", "kind": "finite_recheck",
+                                                "arrangement_ref": None}]
+                     if item["text"] == ARCHIVED_OPENING_NOTICE_PROMISE else []}
                     for item in items
                 ]}, ensure_ascii=False)
 
@@ -714,11 +743,28 @@ def test_private_last_seat_schedules_and_delivers_only_to_authorized_existing_pl
                     return "suppressed:unconfirmed"
             return original_send(messenger, external_user_id, text, metadata=metadata)
         monkeypatch.setattr(SimulationMessenger, "send_private_message", retry_once)
+    delayed_reply = []
+    original_reply = channel._deliver_private_reply
+    if changes in {"withheld_merged_reply", "in_flight_merged_reply"}:
+        def delay_or_withhold(response, conversation_id, source):
+            if source.sender_id == "d":
+                assert response["final_reply"] == merged_reply
+                assert store.claim_assistant_reply_delivery(conversation_id, trace_id=response["trace_id"])
+                if changes == "withheld_merged_reply":
+                    assert store.mark_assistant_reply_delivery_unsuccessful(
+                        conversation_id, trace_id=response["trace_id"], state="withheld")
+                    return
+                delayed_reply.append((response, conversation_id, source))
+                return
+            original_reply(response, conversation_id, source)
+        monkeypatch.setattr(channel, "_deliver_private_reply", delay_or_withhold)
     with using_clock(lambda: stamp):
+        opening = ({"start_time_kind": "asap_when_full"} if changes == "unsupported_opening_update" else
+                   {"planned_start_at": start.isoformat(), "start_time_kind": "scheduled"})
         game, _ = store.create_game(
             conversation_id=channel.private_conversation_id("a"), organizer_id="a", organizer_name=people["a"],
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "planned_start_at": start.isoformat(),
-                         "start_time_kind": "scheduled", "duration_hours": 4, "duration_kind": "fixed"},
+            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "duration_hours": 4,
+                         "duration_kind": "fixed", **opening},
             known_players=[{"customer_id": "a", "display_name": people["a"]}], trace_id="create",
         )
         for participant in ("b", "c"):
@@ -733,6 +779,13 @@ def test_private_last_seat_schedules_and_delivers_only_to_authorized_existing_pl
         sent = channel.send(inbound)
         assert channel.send(inbound)["delivery_deduplicated"]
         assert store.require_game(game.game_id).remaining_seats() == 0
+        if changes == "in_flight_merged_reply":
+            pending_notice, = [task for task in store.scheduled_tasks.values()
+                               if task.task_type == FULL_TABLE_NOTICE_TASK_TYPE and task.subject_id == "d"]
+            assert pending_notice.status.value == "pending" and pending_notice.attempts == 0
+            assert pending_notice.last_error == "full_table_notice_direct_reply_in_flight"
+            assert not [row for row in sent["archive_outputs"] if row["recipient_id"] == "d"]
+            original_reply(*delayed_reply[0])
         if changes in {"retry", "reopened_before_retry", "ack_lost_then_input", "start_guarantee"}:
             retry_task, = [task for task in store.scheduled_tasks.values() if task.task_type == FULL_TABLE_NOTICE_TASK_TYPE
                            and task.subject_id == "b"]
@@ -751,19 +804,42 @@ def test_private_last_seat_schedules_and_delivers_only_to_authorized_existing_pl
         channel.send(replace(inbound, message_id="later", sender_id=sender_id, text="今天先不来", sent_at=retry_at))
     reopened = SQLiteAgentStore(store_path) if backend == "sqlite" else store
     tasks = [task for task in reopened.scheduled_tasks.values() if task.task_type == FULL_TABLE_NOTICE_TASK_TYPE]
-    expected = {"allow": {"a", "b", "c"}, "denied_room": set(), "revoked_contact": {"a", "c"},
-                "retry": {"a", "b", "c"}, "reopened_before_retry": {"a", "c"},
-                "ack_lost_then_input": {"a", "b", "c"}, "missing_review": set(),
-                "start_guarantee": {"a", "b", "c"}}[changes]
-    pending = {"b"} if changes == "ack_lost_then_input" else {"a", "b", "c"} if changes == "missing_review" else set()
-    assert {task.subject_id for task in tasks if task.status.value == "pending"} == pending
+    expected = {
+        "denied_room": set(), "revoked_contact": {"a", "c", "d"},
+        "reopened_before_retry": {"a", "c", "d"}, "missing_review": set(),
+        "merged_reply": {"a", "b", "c"}, "in_flight_merged_reply": {"a", "b", "c"},
+    }.get(changes, {"a", "b", "c", "d"})
+    pending = {"b"} if changes == "ack_lost_then_input" else {"a", "b", "c", "d"} if changes == "missing_review" else set()
+    assert {task.subject_id for task in tasks if task.status.value == "pending"} == pending, [
+        (task.subject_id, task.last_error) for task in tasks if task.status.value == "pending"
+    ]
     outputs = [row for row in channel.events() if row["message_id"].startswith(f"outbound:{FULL_TABLE_NOTICE_TASK_TYPE}:")]
     assert len(outputs) == len(expected)
     assert {row["recipient_id"] for row in outputs} == expected
     assert all(row["kind"] == "private" and row["conversation_id"] == channel.private_conversation_id(row["recipient_id"])
                for row in outputs)
     first_wave = expected - {"b"} if changes in {"retry", "start_guarantee"} else expected
-    assert {row["recipient_id"] for row in sent["archive_outputs"]} == first_wave | {"d"}
+    if changes != "in_flight_merged_reply":
+        first_wave = first_wave | {"d"}
+    assert {row["recipient_id"] for row in sent["archive_outputs"]} == first_wave
+    last_receipts = [row for row in channel.events_for("d") if row["sender_id"] == AGENT_ID and "人齐了" in row["text"]]
+    assert len(last_receipts) == int(changes not in {"denied_room", "missing_review"})
+    if last_receipts:
+        last_task, = [task for task in tasks if task.subject_id == "d"]
+        assert last_task.status.value == "completed"
+        receipt, = last_receipts
+        assert receipt["conversation_id"] == last_task.conversation_id
+        if changes in {"merged_reply", "in_flight_merged_reply"}:
+            assistant_turn, = [turn for turn in reopened.recent_turns(last_task.conversation_id)
+                               if turn.trace_id == receipt["trace_id"] and turn.role.value == "assistant"]
+            assert assistant_turn.metadata[DIRECT_FULL_TABLE_NOTICE] == last_task.task_id
+            assert assistant_turn.metadata["delivery_status"] == "delivered"
+            assert receipt["text"] == merged_reply
+        else:
+            reference = reopened.resolve_message_reference(
+                conversation_id=last_task.conversation_id, message_id=last_task.idempotency_key)
+            assert reference.metadata["delivery_id"] == receipt["message_id"]
+            assert reference.recipient_id == "d" and reference.business_ref_id == game.game_id
     if changes == "start_guarantee":
         rejected, rewritten = [notice for notice in notices if notice["sender_id"] == "b"]
         assert rejected["game"] == rewritten["game"]
@@ -780,6 +856,17 @@ def test_private_last_seat_schedules_and_delivers_only_to_authorized_existing_pl
         assert receipt["text"] == "人齐了，原定今晚19:00开打。"
         assert store.resolve_message_reference(conversation_id=retry_task.conversation_id,
                                                message_id=retry_task.idempotency_key).text == receipt["text"]
+    if changes == "unsupported_opening_update":
+        assert len(review_rejections) == 1
+        assert "本条就是当前的成局回告" in review_rejections[0]["result"]["instruction"]
+        assert all(row["text"] != ARCHIVED_OPENING_NOTICE_PROMISE for row in channel.events())
+        receipt, = [row for row in outputs if row["recipient_id"] == "b"]
+        task, = [task for task in tasks if task.subject_id == "b"]
+        assert receipt["text"] == "这桌人齐了，原来约的人齐开。"
+        assert store.resolve_message_reference(conversation_id=task.conversation_id,
+                                               message_id=task.idempotency_key).text == receipt["text"]
+        assert [(task.task_type, task.subject_id) for task in store.scheduled_tasks.values()
+                if task.subject_id == "b"] == [(FULL_TABLE_NOTICE_TASK_TYPE, "b")]
     if changes == "retry":
         assert len(bridge_attempts) == 2 and bridge_attempts[0] == bridge_attempts[1]
     if changes == "reopened_before_retry":

@@ -104,7 +104,8 @@ def test_group_main_passes_configured_timeout_to_real_agent_client(monkeypatch, 
     assert report["summary"]["passed"] == report["summary"]["total"] == 1
     main_timeouts = [timeout for trace_id, timeout in client.timeouts if trace_id.startswith("trace_main_")]
     classifier_timeouts = [timeout for trace_id, timeout in client.timeouts if not trace_id.startswith("trace_main_")]
-    assert main_timeouts and all(timeout == expected for timeout in main_timeouts)
+    assert main_timeouts and main_timeouts[0] == expected
+    assert all(timeout in {expected, expected * 0.8} for timeout in main_timeouts)
     assert classifier_timeouts and all(timeout == 30 for timeout in classifier_timeouts)
     capsys.readouterr()
 

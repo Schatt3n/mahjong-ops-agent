@@ -6,8 +6,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 from ..models import (
+    ConversationRole,
     Game,
     GameParticipant,
     GameStatus,
@@ -24,6 +26,27 @@ if TYPE_CHECKING:
 
 class ParticipationTermsChangedError(ValueError):
     """占席事务读取的牌桌与本轮审核依据不一致，席位写入未发生。"""
+
+
+CREATION_PARTY_UNCONFIRMED = "party_seats_unconfirmed"
+BOOKED_WITHDRAWAL_CONTRACT = "booked_seat_withdrawal"
+TABLE_GROUP_DEPARTURE_SOURCE = "table_group_departure"
+
+
+class BookedWithdrawalRejected(ValueError):
+    """占用席位的退席授权缺失或已经过期，事务不改原席。"""
+
+    def __init__(self, *, stale: bool = False) -> None:
+        """区分本人尚未授权和授权依据在写入前变化。"""
+        self.code = "booked_withdrawal_scope_changed" if stale else "booked_withdrawal_authorization_required"
+        super().__init__("本轮来话或原桌席位已变化，未退席。" if stale else "未核实顾客明确同意退掉原桌席位，未退席。")
+
+    def feedback(self) -> dict[str, Any]:
+        """当前可独立完成的查局照常推进，保留对原席的明确授权要求。"""
+        return {"validation_error": {"code": self.code, "message": str(self)}, "instruction": (
+            "本次未释放席位。撤回等待请求、赶不上原开场或另问新桌本身不授权退席。"
+            "继续处理顾客另问的新桌。需要确定是否退出时，只问是否撤原桌本人登记的席位。"
+        )}
 
 
 class ParticipationDeadlineRequiresConfirmation(ValueError):
@@ -64,6 +87,55 @@ def participation_table_terms(game: Game) -> dict[str, Any]:
               "start_time_kind", "start_time", "duration_kind")
     return {"game_id": game.game_id, "planned_start_at": game.planned_start_at.isoformat() if game.planned_start_at else None,
             "terms": {key: deepcopy(game.requirement[key]) for key in fields if key in game.requirement}}
+
+
+def booked_withdrawal_state(game: Game, participant: GameParticipant | None) -> dict[str, Any] | None:
+    """冻结当前本人席位和影响退席授权的桌况，供写事务做精确比较。"""
+    if participant is None or participant.status not in {"joined", "confirmed"}:
+        return None
+    return {
+        "table": participation_table_terms(game), "game_status": game.status.value,
+        "planned_end_at": game.planned_end_at.isoformat() if game.planned_end_at else None,
+        "game_updated_at": game.updated_at.isoformat(), "seat": participant.to_dict(),
+    }
+
+
+def booked_withdrawal_source_current(store: AgentStore, source: dict[str, Any]) -> bool:
+    """按持久来源核对同会话同轮的本人来话与当前顺序，撤回或换轮即失效。"""
+    conversation_id = source["conversation_id"]
+    if not source["message_id"] or store.conversation_version(conversation_id) != source["conversation_version"]:
+        return False
+    turn = store.find_conversation_turn(conversation_id, message_id=source["message_id"])
+    return bool(turn and turn.role == ConversationRole.USER and turn.sender_id == source["sender_id"]
+                and turn.trace_id == source["trace_id"] and not turn.metadata.get("context_invalidated")
+                and sha256(turn.content.encode()).hexdigest() == source["message_sha256"])
+
+
+def validate_group_departure_reply(
+    participant: GameParticipant | None, status: str, seat_count: int, *, reported_by: tuple[str, str] | None,
+) -> None:
+    """守住可信自退群的写入标记，原组局联系人代报和未占座回复不能使用。"""
+    if (status != "declined" or reported_by is not None or seat_count != 1 or participant is None
+            or participant.status not in {"joined", "confirmed"} or participant.seat_count != 1
+            or participant.anonymous_seat_count or set(participant.known_member_ids) - {participant.customer_id}):
+        raise ValueError("verified group departure must release exactly the customer's existing seat")
+
+
+def validate_booked_withdrawal(
+    store: AgentStore, game: Game, participant: GameParticipant | None, status: str,
+    authorization: dict[str, Any] | None,
+) -> None:
+    """同一写事务重查当前座位和授权。候选本来没有席位，后来占席时仍先要证据。"""
+    if status != "declined" or authorization is None:
+        return
+    state = booked_withdrawal_state(game, participant)
+    expected = authorization.get("state")
+    if state is None and expected is None:
+        return
+    if state is not None:
+        state["audit_revision"] = store.game_participation_revision(game.game_id, participant.customer_id)
+    if state != expected or not booked_withdrawal_source_current(store, authorization["source"]):
+        raise BookedWithdrawalRejected(stale=True)
 
 
 def validate_current_participation_terms(game: Game, expected_participation_terms: dict[str, Any] | None) -> None:
@@ -116,6 +188,22 @@ def validate_late_participation(store: AgentStore, game: Game, *, customer_id: s
             raise LateParticipationRequiresConfirmation("seat_count_not_approved")
     elif status is not None or planned_start_has_passed(game, at=stamp):
         raise LateParticipationRequiresConfirmation(status or "unverified")
+
+
+def confirmed_candidate_seat_members(
+    *, customer_id: str, seat_count: int, existing_participant: GameParticipant | None,
+) -> tuple[list[str], int]:
+    """把已确认的候选人数分为具名与匿名席，保留此前已核实的成员。
+
+    报名只给人数时只识别本人。要把席位减少到具名人数以下，须先走独立的退席流程。
+    调用方在占席事务内、更新任何邀约或席位前执行校验。
+    """
+    existing_members = existing_participant.known_member_ids if existing_participant is not None else []
+    known_members = list(dict.fromkeys([customer_id, *existing_members]))
+    if seat_count < len(known_members):
+        raise ValueError("本次确认人数少于已登记的具名成员，未修改原席。")
+    return known_members, seat_count - len(known_members)
+
 
 def normalize_game_participants(
     *,

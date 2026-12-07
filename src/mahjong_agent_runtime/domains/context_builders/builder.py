@@ -18,8 +18,11 @@ from ...group_chat.projections import public_group_game_summary
 from ...group_chat.stake_confirmation import pending_board_candidate_decisions
 from ...group_chat.topic_context import topic_context_projection
 from ...knowledge import DomainTerminologyRepository, default_terminology_repository
+from ...knowledge.workflows import game_matching_workflow
+from ...group_chat.smoke_confirmation import ANSWER_SMOKE, smoke_context
 from ...late_arrival import late_arrival_context
-from ..delivered_game_offer import DELIVERED_GAME_OFFER, pending_game_offer_after_idle_reset
+from ..delivered_game_offer import DELIVERED_GAME_OFFER, recent_delivered_game_offer
+from ..table_condition_negotiation import table_condition_context
 from ..tools.gateway import ToolGateway
 from .contracts import output_contract, planning_contract
 from .conversation_context import (
@@ -27,7 +30,7 @@ from .conversation_context import (
     build_conversation_context,
 )
 from .customer_context import build_customer_context
-from .game_context import build_game_context
+from .game_context import build_game_context, recent_own_closed_games
 from .message_context import (
     build_message_reference_contract,
     resolve_quoted_message_context,
@@ -98,6 +101,15 @@ def read_main_agent_system_contract(message: Any) -> dict[str, Any]:
     return contract
 
 
+def dense_main_agent_system_contract(message: dict[str, str]) -> dict[str, str]:
+    """只压缩当前发送合同的 JSON 空白，保留提示词正文、字段顺序及已选工具。"""
+    contract = read_main_agent_system_contract(message)
+    if not contract:
+        return message
+    prompt, header, _ = message["content"].rpartition(_MODEL_CONTRACT_HEADER)
+    return {**message, "content": prompt + header + json.dumps(contract, ensure_ascii=False, separators=(",", ":"))}
+
+
 @dataclass(slots=True)
 class BuiltContext:
     """保存一次模型调用的消息、结构化载荷和可观测审计信息。"""
@@ -156,7 +168,7 @@ class AgentContextBuilder:
         task_context = conversation.task_context
         checkpoint = conversation.checkpoint
         current_version = self.store.conversation_version(message.conversation_id)
-        game_offer = pending_game_offer_after_idle_reset(
+        game_offer = recent_delivered_game_offer(
             self.store, message, task_context=task_context, current_version=current_version,
         )
 
@@ -178,6 +190,10 @@ class AgentContextBuilder:
                 message_metadata.get("source") == "group_private_continuation" or message_metadata.get("internal_event")
             ),
         )
+        closed_games = recent_own_closed_games(
+            self.store, conversation_id=message.conversation_id,
+            sender_id=message.sender_id, at=message.sent_at,
+        ) if private_visibility and not _board_decision_input_excluded(message_metadata) else []
         customer = build_customer_context(
             self.store,
             conversation_id=message.conversation_id,
@@ -195,12 +211,21 @@ class AgentContextBuilder:
         current_message = sanitize_current_message_for_context(message.to_dict())
         if input_window := project_verified_input_window(self.store, message):
             current_message["metadata"]["input_window"] = input_window
+            current_message["metadata"]["input_sequence_guidance"] = (
+                "按受理顺序理解这些片段合起来的来意。静默状态表示输入窗口的进度，是否还缺条件须结合原话判断。"
+            )
+            if delivered_ack := self._delivered_input_ack(message):
+                current_message["metadata"]["delivered_input_ack"] = delivered_ack
         explicit_task_facts = project_explicit_task_facts(
             conversation.recent_conversation,
             current_message,
             checkpoint,
         )
         system_trigger = _system_trigger_context(message)
+        # 首条私聊没有专用意图信号。给主模型一份候选指南，由它结合当下目标决定是否采用。
+        workflow = (
+            game_matching_workflow() if system_trigger is None and not message_metadata.get("internal_event") else None
+        )
         # 引用消息优先按 source_message_id 回查持久化原文及业务引用。
         # 它是恢复旧任务的显式入口，不会因为一段相似文本就把上午任务误带进下午任务。
         quoted_message_context = resolve_quoted_message_context(self.store, message, current_message)
@@ -223,6 +248,58 @@ class AgentContextBuilder:
         board_decision_context = _board_candidate_decision_context(
             self.store, message, conversation.recent_conversation,
         )
+        smoke_decision_context = (
+            smoke_context(self.store, conversation_id=message.conversation_id, sender_id=message.sender_id,
+                          at=now(), recipient_message_at=message.sent_at)
+            if private_visibility and not _board_decision_input_excluded(message_metadata) else {}
+        )
+        active_waiting_demands = (
+            [demand.to_dict() for demand in self.store.list_active_demands(
+                conversation_id=message.conversation_id, sender_id=message.sender_id,
+            )] if private_visibility else []
+        )
+        active_follow_ups = [
+            task.to_dict() for task in self.store.scheduled_tasks.values()
+            if task.task_type == "conversation_follow_up" and task.conversation_id == message.conversation_id
+            and task.subject_id == message.sender_id and task.status.value in {"pending", "processing"}
+        ]
+        active_participation_deadlines = [
+            task.to_dict() for task in self.store.scheduled_tasks.values()
+            if task.task_type == "participation_deadline" and task.conversation_id == message.conversation_id
+            and task.subject_id == message.sender_id and task.status.value in {"pending", "processing"}
+            and not task.payload.get("execution_outcome")
+            and task_context and task.payload.get("task_context_id") == task_context.task_context_id
+        ]
+        late_arrival_ctx = (
+            late_arrival_context(self.store, conversation_id=message.conversation_id,
+                                 sender_id=message.sender_id, at=now())
+            if not _board_decision_input_excluded(message_metadata) else {}
+        )
+        table_condition_ctx = (
+            table_condition_context(self.store, conversation_id=message.conversation_id,
+                                    sender_id=message.sender_id, at=now())
+            if private_visibility and not _board_decision_input_excluded(message_metadata) else {}
+        )
+        available_tools = self.tool_gateway.tool_specs_for_prompt(message_reference_contract=message_reference_contract)
+        # 仅依赖已存在待办/协商记录才能执行的工具，按 Store 确定性状态按需暴露，
+        # 避免空状态轮次携带无效 schema 稀释主模型注意力，也不依赖自然语言猜测意图。
+        state_hidden_tools: set[str] = set()
+        if not smoke_decision_context.get("pending_table_smoke_questions"):
+            state_hidden_tools.add(ANSWER_SMOKE)
+        if not table_condition_ctx.get("pending_table_condition_questions"):
+            state_hidden_tools.add("record_table_condition_decision")
+        if not table_condition_ctx.get("current_table_condition_requests"):
+            state_hidden_tools.add("cancel_table_condition_negotiation")
+        if not board_decision_context.get("pending_board_candidate_decisions"):
+            state_hidden_tools.add("record_board_candidate_decision")
+        if not active_waiting_demands:
+            state_hidden_tools.add("cancel_waiting_demand")
+        if not active_follow_ups:
+            state_hidden_tools.add("cancel_follow_up")
+        if not active_participation_deadlines:
+            state_hidden_tools.add("clear_participation_deadline")
+        if state_hidden_tools:
+            available_tools = [spec for spec in available_tools if spec["name"] not in state_hidden_tools]
         room_board_games = (
             [
                 public_group_game_summary(game)
@@ -273,6 +350,8 @@ class AgentContextBuilder:
             "turn_tool_evidence_complete": True,
             "domain_terminology_count": len(domain_terminology),
             "domain_terminology_term_ids": [item["term_id"] for item in domain_terminology],
+            **({"workflow_reference_id": workflow["workflow_id"], "workflow_reference_version": workflow["version"]}
+               if workflow is not None else {}),
             **recovered_tasks.audit,
         }
 
@@ -294,25 +373,18 @@ class AgentContextBuilder:
             **({DELIVERED_GAME_OFFER: game_offer} if game_offer else {}),
             **({"current_sender_invites": games.current_sender_invites} if games.current_sender_invites else {}),
             # 候补只查询本人当前私聊。审查时再按活动状态、有效期和实际话术范围核对。
-            **({"active_waiting_demands": [demand.to_dict() for demand in self.store.list_active_demands(
-                conversation_id=message.conversation_id, sender_id=message.sender_id,
-            )]} if private_visibility else {}),
+            **({"active_waiting_demands": active_waiting_demands} if private_visibility else {}),
             "domain_terminology": domain_terminology,
+            **({"workflow_reference": workflow} if workflow is not None else {}),
             "explicit_task_facts": explicit_task_facts,
             "group_topic_context": topic_context_projection(self.store, message),
-            "active_follow_ups": [task.to_dict() for task in self.store.scheduled_tasks.values()
-                                  if task.task_type == "conversation_follow_up" and task.conversation_id == message.conversation_id
-                                  and task.subject_id == message.sender_id and task.status.value in {"pending", "processing"}],
+            "active_follow_ups": active_follow_ups,
             # 本人当前目标的截止证据单独投影；其他人截止、已撤销任务不进入上下文。
-            "active_participation_deadlines": [task.to_dict() for task in self.store.scheduled_tasks.values()
-                if task.task_type == "participation_deadline" and task.conversation_id == message.conversation_id
-                and task.subject_id == message.sender_id and task.status.value in {"pending", "processing"}
-                and not task.payload.get("execution_outcome")
-                and task_context and task.payload.get("task_context_id") == task_context.task_context_id],
+            "active_participation_deadlines": active_participation_deadlines,
             **board_decision_context,
-            **(late_arrival_context(self.store, conversation_id=message.conversation_id,
-                                    sender_id=message.sender_id, at=now())
-               if not _board_decision_input_excluded(message_metadata) else {}),
+            **smoke_decision_context,
+            **late_arrival_ctx,
+            **table_condition_ctx,
             "reply_constraints": reply_constraints,
             "group_room_board_games": room_board_games,
             "system_trigger": system_trigger,
@@ -325,17 +397,27 @@ class AgentContextBuilder:
             "recovered_task_contexts": recovered_tasks.items,
             "context_budget": audit,
             "sender_profile": customer.profile,
+            "sender_party_history": customer.party_history,
             "sender_relationships": relationship.relationships,
             "task_memories": customer.task_memories,
             "pending_memory_candidates": customer.pending_memory_candidates,
             "active_games": games.model_contexts,
             "active_game_visible_summaries": games.visible_summaries,
+            # 终态只回答本轮所问的原局，新目标不能继承旧条件或副作用权限。
+            **({"recent_own_closed_games": closed_games,
+                "historical_game_status_contract": (
+                    "recent_own_closed_games 只含该顾客在本私聊委托的已终止桌。"
+                    "当前确实追问其近况时，先按用户原话、日期和桌况对照；能唯一认准就直接说明终态，"
+                    "expired_without_full_table 表示没凑齐、这桌已结束。"
+                    "有多个可能对应的旧桌才问能区分的条件。"
+                    "用户已转到新目标、只提旧桌作为背景或参照时，旧桌提及不等于还在追问；只答当前请求，"
+                    "明确沿用的公开条件可以用来查新局，旧结果不沿用。当前同时明确追问旧局与新局时，才分别回答。"
+                    "旧桌不算当前可加入的库存，也不授权新建、报名或代问。"
+                )} if closed_games else {}),
             "sender_active_game_memberships": games.sender_memberships,
             "active_parties": games.active_parties,
             "outbound_message_drafts": customer.outbound_message_drafts,
-            "available_tools": self.tool_gateway.tool_specs_for_prompt(
-                message_reference_contract=message_reference_contract,
-            ),
+            "available_tools": available_tools,
             "previous_tool_results": [
                 tool_result_for_context(item)
                 for item in latest_tool_results
@@ -380,6 +462,21 @@ class AgentContextBuilder:
             payload=payload,
             audit=audit,
         )
+
+    def _delivered_input_ack(self, message: UserMessage) -> dict[str, str] | None:
+        """只从同批同人的已送达回执恢复之前的接收确认，未发稿不能约束本轮回复。"""
+        delivery = message.metadata.get("delivery_context")
+        if not isinstance(delivery, dict) or delivery.get("mode") != "follow_up_after_immediate_ack":
+            return None
+        window = message.metadata["input_window"]
+        for turn in reversed(self.store.recent_turns(message.conversation_id, limit=24)):
+            bound = turn.metadata.get("input_window") or {}
+            if (turn.role == ConversationRole.ASSISTANT and turn.metadata.get("message_type") == "input_received_ack"
+                    and turn.metadata.get("delivery_status") == "delivered" and turn.metadata.get("recipient_id") == message.sender_id
+                    and bound.get("batch_id") == window["batch_id"] and bound.get("batch_version") == window["batch_version"]):
+                return {"text": turn.content,
+                        "instruction": "这句接收确认已经送达。按原目标办完后接着报实际结果或缺项，省掉重复确认。"}
+        return None
 
     def _resolve_quoted_message_context(
         self,

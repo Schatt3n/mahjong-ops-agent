@@ -11,8 +11,9 @@ from ...models import ToolCall, ToolResult, now
 from ...stores import AgentStore
 from ..customer_domain import HOST_CONFIRMATION_REQUIRED
 from ..game_domain import (
-    current_game_query_start_range, normalize_current_game_query, normalize_requirement, parse_datetime_value,
+    current_game_query_opening_filter, normalize_current_game_query, normalize_requirement, parse_datetime_value,
 )
+from ..invitation_policy import declined_current_invite_customer_ids
 from ..model_context import public_game_lookup_projection
 from ..relationship_domain import task_memory_anchor_ids
 from .continuation import bind_candidate_search_requirement, customer_search_continuation
@@ -20,6 +21,9 @@ from .shared import current_game_search_reply_contract
 
 
 _NEARBY_START_WINDOW = timedelta(minutes=10)
+# 单个目标钟点（start == end，如“约 6:30”）周边半小时内的现成桌（如 7:00 三缺一）
+# 对顾客常有实际决策价值，作为需确认时间的只读备选返回，不改变精确匹配集合。
+_POINT_NEARBY_START_WINDOW = timedelta(minutes=30)
 
 
 def canonical_search_current_games_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -61,7 +65,8 @@ def search_current_games(store: AgentStore, call: ToolCall, trace_id: str, conve
     )
     selection_truncated = len(ranked_games) > limit
     ranked_games = [_public_current_game_option(item) for item in ranked_games[:limit]]
-    window = current_game_query_start_range(requirement)
+    # 同时覆盖区间（start_time_range）与单点开场（planned_start_at），避免单点查局漏掉邻近现成桌。
+    window = current_game_query_opening_filter(requirement)
     nearby = (_nearby_opening_options(store, requirement, window, sender_id=sender_id, conversation_id=conversation_id)
               if window is not None and call.arguments.get("include_nearby") is not False else None)
     matches = [item for item in ranked_games if item.get("match_kind") == "exact"]
@@ -69,6 +74,27 @@ def search_current_games(store: AgentStore, call: ToolCall, trace_id: str, conve
         item for item in ranked_games
         if item.get("match_kind") in {"profile_supported_alternative", "duration_confirmation_required", HOST_CONFIRMATION_REQUIRED}
     ]
+    # 当明确时长条件（如 4 小时）未命中精确桌，但同开场/其余条件兼容的桌仅时长不同（如 5 小时）时，
+    # 作为只读差异备选附入 nearby_options 供老板顺带推荐促成成交，不混入 matches 或 alternatives。
+    if (
+        not matches
+        and call.arguments.get("include_nearby") is not False
+        and any(key in requirement for key in ("duration_hours", "max_duration_hours"))
+    ):
+        duration_nearby = _duration_difference_options(
+            store,
+            requirement,
+            exclude_game_ids={
+                item["game"]["game_id"]
+                for bucket in (ranked_games, nearby or [])
+                for item in bucket
+                if isinstance(item, dict) and isinstance(item.get("game"), dict) and item["game"].get("game_id")
+            },
+            sender_id=sender_id,
+            conversation_id=conversation_id,
+        )
+        if duration_nearby:
+            nearby = [*(nearby or []), *duration_nearby]
     # 排序器会按总分排除候选，新增条件可能提高分数，故过滤查询为空不证明子范围为空。
     # 只额外读取同一请求者/会话的未过滤可用局池是否存在，不把局池内容带入工具结果。
     unfiltered_available_pool_empty = False
@@ -122,17 +148,23 @@ def _nearby_opening_options(
 ) -> list[dict[str, Any]]:
     """从同一只读权限范围查询临近边界的备选，保持真实期待范围内的匹配原样。"""
     start, end = window
+    radius = _POINT_NEARBY_START_WINDOW if start == end else _NEARBY_START_WINDOW
     tick = timedelta(microseconds=1)
     upcoming = now()
     options: list[dict[str, Any]] = []
+    # 构造邻近区间查询前去掉固定单点时间字段，避免与 start_time_range 互斥报错。
+    base_requirement = {
+        key: value for key, value in requirement.items()
+        if key not in {"start_time", "planned_start_at", "start_at", "start_datetime", "start_time_at"}
+    }
     for side, lower, upper, boundary in (
-        ("before", start - _NEARBY_START_WINDOW, start - tick, start),
-        ("after", end + tick, end + _NEARBY_START_WINDOW, end),
+        ("before", start - radius, start - tick, start),
+        ("after", end + tick, end + radius, end),
     ):
         lower = max(lower, upcoming)
         if lower > upper:
             continue
-        query = requirement | {"start_time_range": {"start_at": lower.isoformat(), "end_at": upper.isoformat()}}
+        query = base_requirement | {"start_time_range": {"start_at": lower.isoformat(), "end_at": upper.isoformat()}}
         # 普通查局按适配分数排序，截断后再比较分钟数会漏掉更近的桌。
         matches = store.search_current_games(query, limit=None, sender_id=sender_id, conversation_id=conversation_id)
         ranked: list[tuple[timedelta, dict[str, Any]]] = []
@@ -151,6 +183,47 @@ def _nearby_opening_options(
                 # 座位和时长可以真实可查，区间之外能否参加仍由客户和同桌决定。
                 "requires_timing_confirmation": True,
             })
+    return options
+
+
+def _duration_difference_options(
+    store: AgentStore,
+    requirement: dict[str, Any],
+    *,
+    exclude_game_ids: set[str],
+    sender_id: str,
+    conversation_id: str,
+) -> list[dict[str, Any]]:
+    """保留开场/玩法/档位/烟况等条件，仅放宽时长以查找可顺带推销的差异桌。"""
+    requested_duration = requirement.get("duration_hours") or requirement.get("max_duration_hours")
+    relaxed_requirement = {
+        key: value
+        for key, value in requirement.items()
+        if key not in {"duration_hours", "max_duration_hours", "min_duration_hours"}
+    }
+    candidates = store.search_current_games(
+        relaxed_requirement, limit=5, sender_id=sender_id, conversation_id=conversation_id,
+    )
+    options: list[dict[str, Any]] = []
+    for candidate in candidates:
+        if candidate.get("match_kind") != "exact":
+            continue
+        game = candidate.get("game") or {}
+        game_id = game.get("game_id")
+        table_duration = (game.get("requirement") or {}).get("duration_hours")
+        if not game_id or game_id in exclude_game_ids or table_duration is None:
+            continue
+        if requested_duration is not None and table_duration == requested_duration:
+            continue
+        options.append({
+            **candidate,
+            "match_kind": "duration_difference_option",
+            "requires_duration_confirmation": True,
+            "requested_duration_hours": requested_duration,
+            "table_duration_hours": table_duration,
+        })
+        if len(options) >= 2:
+            break
     return options
 
 
@@ -246,9 +319,13 @@ def search_customers(store: AgentStore, call: ToolCall, trace_id: str, conversat
         set(str(item) for item in call.arguments.get("exclude_customer_ids") or [])
         | set(task_memory_anchor_ids(requirement, sender_id=sender_id))
     )
+    declined_customer_ids = declined_current_invite_customer_ids(
+        store, bound_game, store.invite_drafts_for_game(bound_game.game_id),
+    ) if bound_game is not None else set()
     candidates = store.search_customers(
         requirement,
         exclude_customer_ids=exclude_customer_ids,
+        ineligible_customer_ids=declined_customer_ids,
         limit=int(call.arguments.get("limit") or 8),
         sender_id=sender_id,
         conversation_id=conversation_id,

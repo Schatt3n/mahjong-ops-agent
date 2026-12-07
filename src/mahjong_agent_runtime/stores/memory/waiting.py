@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from ...models import WaitingDemand, WaitingDemandStatus, now
+from ...models import ScheduledAgentTask, StateTransition, WaitingDemand, WaitingDemandStatus, now
 
 
 class InMemoryWaitingDemandStoreMixin:
@@ -65,10 +65,14 @@ class InMemoryWaitingDemandStoreMixin:
         game_id: str,
         *,
         at: datetime | None = None,
+        delivery_task: ScheduledAgentTask | None = None,
+        trace_id: str = "",
     ) -> WaitingDemand | None:
-        """原子领取候补需求match，防止并发消费者重复处理。"""
+        """同一事务认领候补和待发任务，成功重投不会产生第二份通知。"""
         stamp = at or now()
         with self._lock:
+            if delivery_task is not None and delivery_task.task_id in self.scheduled_tasks:
+                return None
             demand = self.waiting_demands.get(str(demand_id))
             if (
                 demand is None
@@ -78,6 +82,10 @@ class InMemoryWaitingDemandStoreMixin:
                 return None
             demand.status = WaitingDemandStatus.MATCHED
             demand.matched_game_id = str(game_id)
+            if delivery_task is not None:
+                self.scheduled_tasks[delivery_task.task_id] = delivery_task
+                self.transitions.append(StateTransition("scheduled_agent_task", delivery_task.task_id, None,
+                    delivery_task.status.value, "waiting_match_notice_queued", trace_id))
             return demand
 
     def release_waiting_demand_match(self, demand_id: str, game_id: str) -> WaitingDemand | None:

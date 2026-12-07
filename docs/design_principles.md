@@ -6,6 +6,8 @@
 
 本项目不是把 DeepSeek 接到聊天窗口，也不是把麻将术语写成一棵越来越大的规则树。目标是让一个 Agent 接受客户消息后，围绕“查局、组局、协商、邀约、确认、归档”等业务目标自主决定下一步，同时让后端保证每个动作可控、可信、可恢复、可审计。
 
+维护者确认过的接待和组局行为，以及对应的训练与验收口径，集中在[老板和运营 Agent 的做事规则](owner_operating_rules.md)。
+
 因此系统采用“模型负责认知和规划，后端负责可信执行”的基本结构：
 
 ```text
@@ -132,6 +134,8 @@ A、B、C 可以在各自隔离的会话里参与同一个 `game_id`。Store 只
 ### 聚合与状态
 
 `Game` 是组局领域的核心聚合之一，但系统还存在 Customer、Conversation/Task Context、Waiting Demand、Outbound Draft 和 Scheduled Task 等独立生命周期对象。不能为了追求“一个聚合根”把所有数据重新塞回 Game JSON。
+
+待组局如何逐位协商条件、确认席位和继续找人，见[四人组局与逐席协商](game_formation_negotiation.md)。
 
 ## 7. 准则五：上下文是有界投影，不是聊天记录全量复制
 

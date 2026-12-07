@@ -10,7 +10,7 @@ import os
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -40,9 +40,11 @@ from eval_retry import (  # noqa: E402
 from mahjong_agent_runtime.group_chat import (  # noqa: E402
     BoardEngine,
     BoardItem,
+    ChannelIdentity,
     ClaimHandler,
     GroupMessage,
     GroupMessageHandler,
+    GroupRoomPolicy,
     GroupSessionClassifier,
     GroupSessionPipeline,
     L1RuleEngine,
@@ -57,6 +59,7 @@ from mahjong_agent_runtime.group_chat import (  # noqa: E402
     SessionMerger,
     SessionRouter,
 )
+from mahjong_agent_runtime.review_config import build_reply_review_client, reply_review_timeout_seconds  # noqa: E402
 from mahjong_agent_runtime.group_chat.models import DEFAULT_PUBLIC_REPLY_MAX_LENGTH  # noqa: E402
 from mahjong_agent_runtime.group_chat.owner_parser import _CHINESE_STAKE  # noqa: E402
 
@@ -309,6 +312,15 @@ def subset_errors(expected: Any, actual: Any, *, path: str = "actual") -> list[s
     if isinstance(expected, list):
         if not isinstance(actual, list):
             return [f"{path}: expected list, got {type(actual).__name__}"]
+        if path.rsplit(".", 1)[-1] == "accepted_stakes":
+            # 按 2026-12-06 维护者决议 4A：accepted_stakes 仅校验完整可接受档位集合，不强绑定模型输出顺序。
+            if len(actual) != len(expected):
+                return [f"{path}: expected {len(expected)} stake options, got {len(actual)}"]
+            expected_norm = sorted(normalize_number(item) for item in expected)
+            actual_norm = sorted(normalize_number(item) for item in actual)
+            if actual_norm != expected_norm:
+                return [f"{path}: expected {expected!r}, got {actual!r}"]
+            return []
         if len(actual) < len(expected):
             return [f"{path}: expected at least {len(expected)} items, got {len(actual)}"]
         errors: list[str] = []
@@ -426,6 +438,25 @@ class RealGroupChatFlowEvaluator:
             }
 
         pipeline = self._pipeline(store, counting, case)
+        room_id = case["source"]["room_alias"]
+        store.upsert_group_room_policy(
+            GroupRoomPolicy(room_id=room_id, managed=True, board_enabled=True, outbound_enabled=True)
+        )
+        if expected.get("preferred_channel_action") == "private_switch":
+            for raw in case["messages"]:
+                if raw.get("role") == "customer" and raw.get("actor_alias"):
+                    alias = str(raw["actor_alias"])
+                    store.upsert_channel_identity(
+                        ChannelIdentity(
+                            channel="wechaty",
+                            external_user_id=alias,
+                            customer_id=f"wechaty:{alias}",
+                            public_name=alias,
+                            private_conversation_id=f"private:{alias}",
+                            is_friend=True,
+                            can_private_message=True,
+                        )
+                    )
         ids: dict[str, str] = {}
         actions: list[str] = []
         outcomes = []
@@ -621,12 +652,29 @@ class RealGroupChatFlowEvaluator:
                 raise ValueError("legacy main replay requires a classified public query")
             session = next(item for item in pipeline.session_router.list_sessions(case["source"]["room_alias"])
                            if item.id == outcome.session_id)
-            source_message = session.messages[-1]
+            last_message = session.messages[-1]
+            # 仅合并同一发送者的碎片消息，既修复跨静默窗只取末条导致的截断 Bug，又严守不拼入他人的隐私隔离边界。
+            same_sender_messages = [
+                item for item in session.messages
+                if item.sender_external_id == last_message.sender_external_id and item.text
+            ]
+            if len(same_sender_messages) > 1:
+                source_message = replace(
+                    last_message,
+                    text="\n".join(item.text for item in same_sender_messages),
+                )
+            else:
+                source_message = last_message
+            llm_config = getattr(llm, "config", None) or getattr(getattr(llm, "delegate", None), "config", None)
+            review_client = build_reply_review_client(llm_config) if llm_config is not None else None
             runtime = AgentRuntime(
                 llm_client=llm, store=store, trace_recorder=trace,
                 # 主循环沿用应用配置；候选 Session 分类的独立入口预算保持原值。
                 llm_timeout_seconds=float(os.getenv("MAHJONG_AGENT_LLM_TIMEOUT_SECONDS", "45")),
-                customer_visible_text_generation_enabled=False, reply_self_review_enabled=False,
+                customer_visible_text_generation_enabled=False,
+                reply_self_review_enabled=review_client is not None,
+                reply_self_review_client=review_client,
+                reply_self_review_timeout_seconds=reply_review_timeout_seconds(),
             )
             capture = _MainAgentCapture(runtime)
             board = BoardEngine(store=store, messenger=messenger)
@@ -660,7 +708,11 @@ class RealGroupChatFlowEvaluator:
             "captured_result_status": getattr(result, "status", None),
             "error": error,
             "final_reply": result.final_reply if result is not None else "",
-            "tool_calls": [item.get("name") for item in tool_results if item.get("called")],
+            "tool_calls": [
+                item.get("name")
+                for item in tool_results
+                if item.get("called") and item.get("allowed") is not False and not item.get("error")
+            ],
             "tool_results": tool_results,
             "trace_steps": [item.step for item in events],
             "trace_events": [item.to_dict() for item in events],

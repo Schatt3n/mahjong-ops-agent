@@ -90,6 +90,36 @@ def schedule_call(due, expires):
             'due_at':due.isoformat(),'expires_at':expires.isoformat(),'review_budget':2},'reason':'仍有已承诺的跟进责任'}
 
 
+def test_slow_turn_anchors_follow_up_min_gap_at_inbound_turn_time(store):
+    """慢请求消耗数分钟时，仍按本轮入站时刻核对 60 秒最小间隔，不把五分钟复查误拒后推漂移。"""
+    from mahjong_agent_runtime import ToolGateway
+    from mahjong_agent_runtime.models import using_clock
+
+    inbound_at = now()
+    requested_due = inbound_at + timedelta(minutes=5)
+    expires = inbound_at + timedelta(hours=1)
+    msg = message("五分钟后再帮我看一眼", "m_slow")
+    msg.sent_at = inbound_at
+    store.append_user_turn(msg, "trace_slow_follow_up")
+    # 模拟模型耗时 4 分 20 秒后在 40 秒前调用 schedule_follow_up：相对入站已满足 5 分钟且仍在未来。
+    with using_clock(lambda: inbound_at + timedelta(minutes=4, seconds=20)):
+        res = ToolGateway(store).execute(
+            ToolCall("schedule_follow_up", schedule_call(requested_due, expires)["arguments"], "按客户要求五分钟后复查"),
+            trace_id="trace_slow_follow_up", step_index=1, conversation_id="c1", sender_id="u1", sender_name="客户",
+        )
+    assert res.called and res.allowed and not res.error
+    # 已过期的 due_at 仍必须拒绝，防止落库无效过去任务。
+    msg2 = message("五分钟后再帮我看一眼", "m_slow_late")
+    msg2.sent_at = inbound_at
+    store.append_user_turn(msg2, "trace_slow_follow_up_late")
+    with using_clock(lambda: inbound_at + timedelta(minutes=5, seconds=1)):
+        late_res = ToolGateway(store).execute(
+            ToolCall("schedule_follow_up", schedule_call(requested_due, expires)["arguments"], "已过时点"),
+            trace_id="trace_slow_follow_up_late", step_index=1, conversation_id="c1", sender_id="u1", sender_name="客户",
+        )
+    assert not late_res.called and "FollowUpTimeWindowError" in (late_res.error or "")
+
+
 def test_timeout_reenters_model_with_fresh_context_and_does_not_repeat(store):
     stamp = now(); due=stamp+timedelta(minutes=3); expires=stamp+timedelta(hours=1)
     client=QueueClient([action(calls=[schedule_call(due,expires)]),action(silent=True), action(reply='今晚还打吗？')])

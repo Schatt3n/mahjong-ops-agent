@@ -749,8 +749,11 @@ def _inquiry_judge_evidence(entry: dict, case: tuple) -> dict:
     state = entry["business_state"]
     return {
         "request": text, "reply": entry["agent"]["reply"],
-        "known_profile": {"preferred_games": [preferred_game] if preferred_game else [],
-                          "preferred_stakes": ["1"] if preferred_game else []},
+        "known_profile": {
+            "preferred_games": [preferred_game] if preferred_game else [],
+            "preferred_stakes": ["1"] if preferred_game else [],
+            "smoke_preference": "any" if preferred_game else None,
+        },
         "public_search_results": [tool["result"] for tool in tools
                                   if tool["name"] == "search_current_games" and tool["allowed"]],
         "tool_results": tools,

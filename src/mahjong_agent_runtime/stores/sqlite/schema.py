@@ -382,6 +382,8 @@ class SQLiteSchemaStoreMixin:
                 ON runtime_conversation_turns(conversation_id, task_context_id, id);
             CREATE INDEX IF NOT EXISTS idx_runtime_turns_source_message
                 ON runtime_conversation_turns(conversation_id, source_message_id);
+            CREATE INDEX IF NOT EXISTS idx_runtime_state_transitions_entity_latest
+                ON runtime_state_transitions(entity_type, entity_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_runtime_task_checkpoints_conversation
                 ON runtime_task_context_checkpoints(conversation_id, updated_at);
             CREATE INDEX IF NOT EXISTS idx_runtime_customer_relationships_a ON runtime_customer_relationships(customer_a_id);

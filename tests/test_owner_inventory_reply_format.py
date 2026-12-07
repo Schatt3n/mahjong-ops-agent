@@ -51,6 +51,9 @@ def test_multi_table_inventory_preserves_one_verified_multiline_prepared_reply(t
         validation, check = single_message_check(result, scenario, events, store)
         assert check["passed"] is True and validation["passed"], [
             item["name"] for item in validation["checks"] if not item["passed"]]
+        queried, = result.tool_results
+        assert queried.result["customer_reply_contract"]["matched_result_summaries"] == []
+        assert validation["recovery_metrics"]["action_contract_error_count"] == 0
         assistants = [turn for turn in store.recent_turns(scenario.message.conversation_id)
                       if turn.role.value == "assistant" and turn.trace_id == result.trace_id]
         assert len(assistants) == 1 and assistants[0].content == LIST_REPLY
@@ -60,7 +63,7 @@ def test_multi_table_inventory_preserves_one_verified_multiline_prepared_reply(t
 
 @pytest.mark.parametrize("fault", ["duplicate_final", "missing_final", "wrong_final", "foreign_final",
                                    "duplicate_turn", "missing_turn", "wrong_turn", "foreign_turn",
-                                   "missing_query_completion", "repeated_table"])
+                                   "missing_query_completion", "repeated_table", "incorrect_inventory_count"])
 def test_inventory_multiline_reply_requires_both_unique_exact_output_sources(tmp_path, fault):
     with runtime_reply(tmp_path, "inventory_all_games_ignores_personal_profile", LIST_REPLY, requirement={}) as replay:
         scenario, result, events, store = replay
@@ -78,9 +81,12 @@ def test_inventory_multiline_reply_requires_both_unique_exact_output_sources(tmp
             store.append_assistant_turn(conversation, LIST_REPLY, result.trace_id)
         elif fault == "missing_query_completion":
             events.remove(next(event for event in events if event.step == "tool_gateway_completed"))
-        elif fault == "repeated_table":
+        elif fault in {"repeated_table", "incorrect_inventory_count"}:
             query = next(tool for tool in result.tool_results if tool.name == "search_current_games")
-            query.result["matches"] = [query.result["matches"][0]] * 2
+            if fault == "repeated_table":
+                query.result["matches"] = [query.result["matches"][0]] * 2
+            else:
+                query.result["customer_reply_contract"]["search_result_semantics"]["returned_game_count"] = 1
             next(event for event in events if event.step == "tool_result"
                  and event.content["name"] == "search_current_games").content = query.to_dict()
         else:

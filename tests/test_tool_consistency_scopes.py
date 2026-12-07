@@ -21,6 +21,7 @@ from mahjong_agent_runtime import (
     ToolGateway,
     UserMessage,
 )
+from mahjong_agent_runtime.domains.creation_authorization import customer_authorization_evidence
 from mahjong_agent_runtime.group_chat.models import ChannelIdentity
 from mahjong_agent_runtime.services import ToolExecutionService
 from mahjong_agent_runtime.task_context import TaskContextManager
@@ -61,6 +62,18 @@ def execute(chain, call, *, facts=None, previous=None, step=1, context_payload=N
     return processed.tool_results[0]
 
 
+def confirm_two_initial_seats(chain, *, party_quote, delegation_quote):
+    """固定独立授权回执，仍让生产执行链核对真实本人引用。"""
+    store, service, message = chain
+    rows = customer_authorization_evidence(store, message)
+    party_ref = next(row["ref"] for row in rows if row["speaker"] == "customer" and party_quote in row["text"])
+    delegation_ref = next(row["ref"] for row in rows if row["speaker"] == "customer" and delegation_quote in row["text"])
+    service.creation_authorization_client = StaticAgentClient([json.dumps({
+        "scope": "create", "customer_ref": delegation_ref, "shop_offer_ref": None,
+        "party_seat_evidence": {"seat_count": 2, "customer_ref": party_ref, "quote": party_quote},
+    }, ensure_ascii=False)])
+
+
 def create_call(requirement, *, seats=1):
     return ToolCall(
         name="create_game",
@@ -69,6 +82,30 @@ def create_call(requirement, *, seats=1):
             "requesting_party": {"contact_id": "customer", "contact_name": "客户", "seat_count": seats},
         },
     )
+
+
+@pytest.mark.parametrize(("game_type", "same_game"), [
+    ("红中麻将", True),
+    ("红中", True),
+    ("川麻", False),
+    ("红中麻将的内部备注", False),
+])
+def test_create_game_preserves_read_game_type_across_registered_alias(chain, game_type, same_game):
+    """已登记别名与规范编码代表同一种玩法，不将复合或其他玩法误判为等价。"""
+    store, _, _ = chain
+    read = execute(chain, ToolCall("search_current_games", {
+        "lookup_scope": "personal", "requirement": {"game_type": "red_center_mahjong", "stake": 1},
+    }))
+    assert read.called and read.allowed
+    created = execute(chain, create_call({"game_type": game_type, "stake": 1}),
+                       previous=[read], step=2)
+    assert created.called is same_game and created.allowed is same_game
+    if same_game:
+        game, = store.games.values()
+        assert game.requirement["game_type"] == "red_center_mahjong"
+    else:
+        assert created.error and "game_type" in created.error
+        assert not store.games
 
 
 def group_delegate(chain, *, party_size=None, text=None):
@@ -212,7 +249,7 @@ def test_nonasserted_count_cannot_support_group_game_creation(chain, uncertain):
 
 
 def test_private_followup_can_confirm_party_for_same_group_delegate_task(chain):
-    delegated = group_delegate(chain)
+    delegated = group_delegate(chain, text="老板，没现成的就帮我组个国标1块无烟的。")
     store, service, source = delegated
     original = build_delegate_context(delegated)
     task_id = original["task_context_window"]["task_context_id"]
@@ -233,6 +270,7 @@ def test_private_followup_can_confirm_party_for_same_group_delegate_task(chain):
     context = build_delegate_context(confirmed_chain)
     assert context["group_topic_context"] is None
     assert context["task_context_window"]["task_context_id"] == task_id
+    confirm_two_initial_seats(confirmed_chain, party_quote="我这边两个人", delegation_quote="帮我组个国标")
     result = execute(confirmed_chain, create_call(requirement, seats=2), facts={"party_size": 2}, step=2,
                      context_payload=context)
     assert result.called and result.allowed and result.error is None
@@ -245,6 +283,12 @@ def test_private_followup_can_confirm_party_for_same_group_delegate_task(chain):
 @pytest.mark.parametrize("stake", [{"stake": "1"}, {"stake_range": {"min": 1, "max": 256}}])
 @pytest.mark.parametrize("party_size", [1, 2])
 def test_target_three_present_query_can_create_a_different_new_game(chain, stake, party_size):
+    if party_size == 2:
+        store, service, message = chain
+        incoming = replace(message, text="我这边两个人，想找杭麻三缺一，没有就帮我组。", message_id="scope-two")
+        store.append_user_turn(incoming, "scope-trace")
+        chain = (store, service, incoming)
+        confirm_two_initial_seats(chain, party_quote="我这边两个人", delegation_quote="没有就帮我组")
     shared = {"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full", **stake}
     facts = {"known_player_count": party_size, "needed_seats": 4 - party_size, **shared}
     query = execute(chain, ToolCall(name="search_current_games", arguments={"requirement": {
@@ -337,7 +381,12 @@ def test_create_cannot_hide_a_customer_count_change_in_another_argument(chain, c
 
 
 def test_separately_named_companion_is_part_of_the_confirmed_initial_count(chain):
-    call = create_call({"stake": "1", "known_player_count": 2, "needed_seats": 2}, seats=1)
+    store, service, message = chain
+    incoming = replace(message, text="我跟小周俩人，帮我组一块的杭麻。", message_id="scope-named-companion")
+    store.append_user_turn(incoming, "scope-trace")
+    chain = (store, service, incoming)
+    confirm_two_initial_seats(chain, party_quote="我跟小周俩人", delegation_quote="帮我组")
+    call = create_call({"game_type": "hangzhou_mahjong", "stake": "1", "known_player_count": 2, "needed_seats": 2}, seats=1)
     call.arguments["known_players"] = [{"customer_id": "friend", "display_name": "同行朋友", "seat_count": 1}]
     result = execute(chain, call, facts={"known_player_count": 2, "needed_seats": 2})
     assert result.allowed and result.called

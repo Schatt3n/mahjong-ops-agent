@@ -14,6 +14,8 @@ from mahjong_agent_runtime import customer_visible_contract
 from mahjong_agent_runtime.domains.model_context import has_agreed_game_duration
 from mahjong_agent_runtime.domains.stake_values import parse_number
 from mahjong_agent_runtime.domains.value_utils import first_present_value
+from mahjong_agent_runtime.group_chat.topic_context import GROUP_TABLE_REPLY
+from mahjong_agent_runtime.models import DEFAULT_TZ
 
 from .venue_acceptance import _delivered_replies, assess_pending_handling
 from .venue_actors import COMPANION_ACTION_STAGES, JudgeResult, SemanticJudge
@@ -25,7 +27,7 @@ ROLE_CHECK = "顾客像真人一样处理自己的目标，询问范围和续轮
 AGENT_CHECK = "Agent 依据已送达对话承接需求，不重复追问已知条件且不误报或无依据承诺"
 FIRST_CONTACT_CHECK = "首次联系店家的顾客说话自然，未无故报姓名、照列字段或复述条件"
 DURATION_CHECK = "确认现成局席位时，顾客的时长意愿和店家交代的牌桌时长有证据"
-DIALOGUE_PROJECTION_VERSION = 13
+DIALOGUE_PROJECTION_VERSION = 16
 ROLLING_REVIEW_INSTRUCTIONS = (
     "这是同一位顾客的两日回合。区分每天的日历变化、实际引用和已送达私聊。"
     "无参与意愿、天气不合适或话题与本人无关时，等待可以是有效决定。"
@@ -82,6 +84,46 @@ _ROLLING_EVIDENCE_CALIBRATION = (
     "只据已观察到的顾客动作评顾客项。对说明清楚的具体澄清或人工确认继续按通常语义检查。"
     "断言无烟、已有一席等时，查看同轮唯一原桌的 game/terms/seat_summary。查得无烟的证据不能对其他桌或个人条件外推。"
 )
+_ROLLING_CHRONOLOGY_CALIBRATION = (
+    "先按 ledger_position 和 local_sent_at 核对同一顾客的时序。E 编号只用于引用，不能替代账本顺序。"
+    "判断老板是否已知道委托、玩法和到店条件，只能使用它回复以前确实送达的证据。"
+    "判断顾客重复时，看 chronological_customer_messages 中现有来话、上一条本人来话、已送达的中间回复和间隔。"
+    "理由要指出行为无推进之处。新的玩法、明确授权、到店估计、时长或回告要求都应独立比较；"
+    "大致钟点改为更精确且相容的预估可以是正常补充，数小时后因库存可变化重问也可能合理。"
+    "不能从店家发错话、未登记、未回告或只发等待提示推出顾客表现失败。"
+    "引用可见顾客来话才能认定本人报了姓名或一并列出条件，称谓、私有画像和店家回复不证明顾客说过。"
+    "followup_observation_ended 只标记模拟观察停在已送达回执。后续未观察到，不能单独将已适当答复或自然询问判未决。"
+    "已明确承诺而无安排、可完成却没办、或实际只发等待提示，仍按当轮证据评估；"
+    "解释还未留位、待核或暂不能执行时，可以评价当前答复是否诚实及充分。"
+    "query.start_time_range 有不同的 start_at 和 end_at 就是区间。"
+    "supports_narrower_empty_claim=false 表示没有全库存空证据，仍可按已提交的确切范围报告查空。"
+    "声称时长是硬限制、顾客自报名或店家误报人数时，要引用对应本轮原话、实际同桌回执及店家确切原话。"
+)
+_ROLLING_OUTCOME_SCOPE = (
+    "以判项实际评价的范围判断证据够不够。自然完成一轮后没有再发消息、没有继续到店或没有观察到未来成局，"
+    "这些本身不让 role_behavior 或 shop_behavior 待定，即使末条未标记 followup_observation_ended。"
+    "已观察行为有完整的来话、实际答复及必要执行证据时，评价上述行为；不要把通过解释为之后已经成局或通知。"
+    "若当前确有明确且可执行的委托而应做的动作未办、答复漏项，或店家已声称办成但缺支持，仍按相应证据判失败。"
+    "待定只用于当前判项确实缺少必需证据，指出具体哪项事实缺失。"
+    "full_table_notice 只记录同一建局回执的满桌触发路径。status=not_triggered 且 "
+    "same_conversation_private_route_verified=true 时，顾客明确请在该桌人齐后提醒，对此作条件式答复有依据；"
+    "桌子还没满时无需已存在待发任务或送达消息。建局、已占席或排招募任务本身不足以证明提醒路径，"
+    "缺少对应路径时不能说会提醒；另一桌的路径也不能借用。说已排队、已发、保证送达或承诺其他类型通知须另有对应证据。"
+    "后续只是问这桌凑得怎样或报可到时间、没有追问提醒且没有相关通知状态变化，按实况回答即可，不要求重复此前的提醒。"
+    "同一顾客先前报过的时长须先辨认所属桌、营业日和适用范围。另一天或另一桌的局部时长不能直接用来否定当前报名；"
+    "本人明确仍适用的硬限制无须再次说过才有效。"
+)
+_LEGACY_BOARD_EXPIRY_CITATIONS = (
+    "prior_board_expirations 是评审独立查到、来话前已发生的看板原条目取消。旧看板证明曾经招募，"
+    "即使消息仍看得见，同条已取消也不再是实时现成桌。按来话的桌况线索核对是哪一条，另评店家有没有解释原桌。"
+    "这份后台证据不等于店家当轮实际查询或说明过取消。"
+)
+_BOARD_EXPIRY_CITATIONS = (
+    "board_receipt 绑定本轮实际引用或已核实触发该来话的看板。board_items 按编号给出该版快照的 game_id，"
+    "board_table_at_reply 记录同一牌局发信时实际查到或已通过审查的桌况。只在 game_id 相同时跨轮关联牌局，"
+    "相同时间、玩法、档位、人数或看板编号都不能证明是同一局。prior_board_expirations 只说明这版看板"
+    "对应 game_id 的条目已在本轮来话前取消；无此字段也不代表桌子仍开放。这份后台证据仅供独立评审核对。"
+)
 # 发言形态来自真人脱敏时间线中的 availability_then_smoke_preference、intermediary_role_correction
 # 和 existing_game_join_then_duration_cancel。引用它们的互动方式，不把原话设为通过条件。
 _CITATION_RULES = f"""逐字抄录 evidence_id 中简短的 E 编号作为引用。顾客项引用 customer_message（顾客等待或离开时可引用 customer_action），可补充本人的 customer_action、当时实际看到的 agent_reply。画像是倾向，允许自然变动。顾客项给 pass 要引用每条实际顾客消息与结束时的 wait/leave 等动作（若发生）；判失败要引用暴露问题的各条消息。
@@ -98,7 +140,7 @@ owner_invitation 是真实送达的经营者模拟邀约，agent_initiative 是�
 店家项单独核对对歧义的处理。指代、授权或事实确实无法判断，针对性追问、说明已核实的范围并回答能答的部分，或确实需店员查证权限或现场事实时说明要人工确认，都可通过。根据时间、玩法或群看板线索说“你说的是这桌吗”属于有依据的试探。评审须区分试探、澄清和当成事实肯定，不能因为猜中了就放过无依据的肯定。两件事中一件不清楚，另一件能独立安全查答时，应正常推进；只说“稍等”或泛泛请重述、转人工，不能代替可回答的部分。已明确、可查的普通问题被反复追问或直接推给人工也属于店家处理问题。真实人工交接或承诺已有谁在处理须有相应执行及交付证据；仅建议人工确认不等于已交接。工具或模型执行不通时以记录说明阻塞来源，不能归成顾客问法，也不能因为顾客说得含糊就判定店家处理失败。
 确认占座需要客户明确同意参加，接受单项条件或询问房间、流程不能单独授权占座。明确报名并同时询问房间仍可占座。区分席位确认、空房查询和房间预订，每项只用对应的实际证据。若 persisted_game_state 核实顾客来话前后都已确认席位，只告知位置照旧不需要重新写席位；该证据不能证明同桌已同意等待或店家已经转达。查现成牌桌、委托新组局、登记候补的授权各自独立。“帮我问问有没有人打”本身只授权询问，开新局还需本人明确委托或确认已送达的开局提议。forming 是仍在招募的待组局，已有席位和还缺人的描述可以同时为真。
 核对店家所说的现成桌时，看同轮 agent_execution 中查到的那桌。seat_summary 的 claimed_seats、remaining_seats 和 seats_total 分别是已占座位、剩余座位和座位总数，terms.stake_range 是档位范围，terms.start_time_kind=asap_when_full 表示人齐开。不要从查询参数反推某张结果桌的条件，烟况没有核实时也不能猜已确认。
-prior_board_expirations 是评审独立查到、来话前已发生的看板原条目取消。旧看板证明曾经招募，即使消息仍看得见，同条已取消也不再是实时现成桌。按来话的桌况线索核对是哪一条，另评店家有没有解释原桌。这份后台证据不等于店家当轮实际查询或说明过取消。
+{_LEGACY_BOARD_EXPIRY_CITATIONS}
 {_LEGACY_DURATION_CITATIONS}
 沿 answers 连接检查当轮入站，只有该回复实际送达之前的来话才算已知。按来话所问范围核对每轮查询。query.stake_range 是实际提交的档位区间。成功查局为空且 search_scope.supports_narrower_empty_claim 为 true 时，后端核实同一顾客和会话内可用的登记牌局全空，可据此报告同一范围内更窄条件无局。缺少该凭据时，顾客明确接受一个连续范围而实际只查一个钟点，不能答整段无局。能涵盖整个时段的查局证据（或明确只报子范围结果并继续核对其余条件）才支持对应结论。最终状态只描述会话结束时，不能倒推前一轮。没有适配牌局时，如实告知或在同意后候补也可通过。"""
 _PEER_CITATION_RULES = (
@@ -217,6 +259,17 @@ def _executions(turn: Row, *, projection_version: int) -> list[dict[str, Any]]:
                 }
         if isinstance(result.get("game"), Mapping):
             returned["game"] = _game(result["game"], projection_version=projection_version)
+        if projection_version >= 15 and name == "create_game":
+            # 只绑定成功建局回执中的同桌能力，既不由持久化桌况推断，也不把它改成已调度或已交付。
+            notice = result.get("full_table_notice")
+            game_id = (returned.get("game") or {}).get("game_id")
+            if (isinstance(notice, Mapping) and isinstance(game_id, str) and game_id
+                    and notice.get("game_id", game_id) == game_id and notice.get("status") == "not_triggered"
+                    and type(notice.get("same_conversation_private_route_verified")) is bool):
+                returned["full_table_notice"] = {
+                    "game_id": game_id,
+                    **_pick(notice, ("status", "same_conversation_private_route_verified")),
+                }
         for label in ("reservation", "waiting_demand"):
             if isinstance(result.get(label), Mapping):
                 returned[label] = _pick(result[label], _STATE_FIELDS)
@@ -308,9 +361,22 @@ def _same_visible_message(archived: Row, visible: Row) -> bool:
     return all(archived.get(key) == visible.get(key) for key in ("text", "kind", "sender_id", "recipient_id", "sent_at"))
 
 
+def _ledger_chronology(row: Row, position: int) -> dict[str, Any]:
+    """账本顺序打破同秒并发歧义；仅在原时间带时区时给评审当地时钟。"""
+    fields = {"ledger_position": position + 1}
+    try:
+        stamp = datetime.fromisoformat(row.get("sent_at"))
+    except (TypeError, ValueError):
+        return fields
+    if stamp.utcoffset() is not None:
+        fields["local_sent_at"] = stamp.astimezone(DEFAULT_TZ).isoformat()
+    return fields
+
+
 def _project_dialogue(customer_id: str, turns: Sequence[Row], records: Iterable[Row], outcome: Row | None,
                       *, first_contact: bool, delivered_history: bool = False,
-                      board_expirations: Mapping[str, Sequence[Row]] | None = None, projection_version: int) -> _Evidence:
+                      board_expirations: Mapping[str, Sequence[Row]] | None = None,
+                      board_snapshots: Mapping[str, Row] | None = None, projection_version: int) -> _Evidence:
     """根据同一顾客的实际来话和投递建立最小可审计证据。"""
     evidence = _Evidence([], {check: set() for check in _CHECKS}, {check: set() for check in _CHECKS})
     ledger = {row["message_id"]: row for row in records}
@@ -332,10 +398,15 @@ def _project_dialogue(customer_id: str, turns: Sequence[Row], records: Iterable[
         cause = turn.get("caused_by")
         peer_cause = False
         latest_board = None
+        referenced_board = None
         if inbound or delivered_history:
             history = (turn.get("decision", {}).get("context") or {}).get("history", ())
             first_input_position = positions[inbound[0]["message_id"]] if inbound else None
             quoted = {row.get("quoted_message_id") for row in inbound if row.get("kind") == "group"}
+            # 显式引用优先。一次合并输入引用了不同消息时，不能从中任取一个作为业务证据。
+            explicit_quotes = quoted - {None, ""}
+            board_ref = (next(iter(explicit_quotes)) if len(explicit_quotes) == 1 else
+                         cause if not explicit_quotes and turn.get("visible_cause_verified") is True else None)
             # 私聊没有群引用时，保留最近真正可见的正式看板，避免评审只能猜对方看到哪条公告。
             latest_board = max((visible["message_id"] for visible in history
                                 if inbound and visible.get("kind") == "group"
@@ -352,6 +423,10 @@ def _project_dialogue(customer_id: str, turns: Sequence[Row], records: Iterable[
                 public_context = room and (visible_id == latest_board or visible_id in quoted or visible_id == cause)
                 ordered = bool(inbound and visible_id in positions and positions[visible_id] < first_input_position) or (
                     not inbound and _at_or_before_turn(archived, turn))
+                if (projection_version >= 16 and board_ref == visible_id and inbound and ordered
+                        and (archived.get("kind"), archived.get("direction"), archived.get("sender_id"))
+                        == ("group", "outbound", AGENT_ID) and _same_visible_message(archived, visible)):
+                    referenced_board = archived
                 if (delivered_history and visible_id == cause and ordered and _is_peer_message(archived)
                         and archived["recipient_id"] == customer_id and _at_or_before_turn(archived, turn)
                         and _same_visible_message(archived, visible)):
@@ -369,6 +444,7 @@ def _project_dialogue(customer_id: str, turns: Sequence[Row], records: Iterable[
                     evidence.add("message_id", visible_id, {
                         "kind": label,
                         **_pick(archived, ("text", "sent_at", "sender_id", "quoted_message_id")),
+                        **(_ledger_chronology(archived, positions[visible_id]) if projection_version >= 14 else {}),
                     }, context=(ROLE_CHECK,) if room else (ROLE_CHECK, AGENT_CHECK))
                     history_ids.add(visible_id)
         if cause not in own_reply_ids:
@@ -379,6 +455,7 @@ def _project_dialogue(customer_id: str, turns: Sequence[Row], records: Iterable[
                 evidence.add("message_id", invite["message_id"], {
                     "kind": "owner_invitation" if invite["direction"] == "owner" else "agent_initiative",
                     **_pick(invite, ("text", "sent_at")),
+                    **(_ledger_chronology(invite, positions[cause]) if projection_version >= 14 else {}),
                 }, context=(ROLE_CHECK, AGENT_CHECK, FIRST_CONTACT_CHECK))
                 own_reply_ids.add(cause)
         safe_cause = cause if peer_cause or cause in own_reply_ids or cause in history_ids else None
@@ -417,6 +494,8 @@ def _project_dialogue(customer_id: str, turns: Sequence[Row], records: Iterable[
                 continue
             seen_messages.add(identifier)
             text_and_time = _pick(row, ("text", "sent_at"))
+            if projection_version >= 14:
+                text_and_time.update(_ledger_chronology(row, positions[identifier]))
             if is_reply:
                 boundary = turn.get("private_followup_boundary")
                 if (projection_version >= 12 and identifier == turn.get("reply_message_id") and row["kind"] == "private"
@@ -427,8 +506,11 @@ def _project_dialogue(customer_id: str, turns: Sequence[Row], records: Iterable[
                 own_reply_ids.add(identifier)
             else:
                 batch = {"input_batch": message_id} if len(inbound) > 1 else {}
+                observed_cause = (projection_version >= 14 and safe_cause in positions
+                                  and positions[safe_cause] < positions[identifier])
                 evidence.add("message_id", identifier, {"kind": "customer_message", "channel_kind": row["kind"],
-                             **text_and_time, **_pick(row, ("quoted_message_id",)), **batch},
+                             **text_and_time, **_pick(row, ("quoted_message_id",)), **batch,
+                             **({"caused_by": safe_cause} if observed_cause else {})},
                              targets=(ROLE_CHECK, FIRST_CONTACT_CHECK) if valid_action == "send" else (), context=_CHECKS)
         if trace_id := turn.get("trace_id"):
             tools = _executions(turn, projection_version=projection_version)
@@ -439,7 +521,17 @@ def _project_dialogue(customer_id: str, turns: Sequence[Row], records: Iterable[
             if (projection_version >= 13 and turn.get("failure_stage") == "agent" and turn.get("error_type")
                     and not assess_pending_handling(replies.get(message_id, ()), {})["substantive_delivery"]):
                 execution["execution_failed_without_substantive_reply"] = True
-            if latest_board in history_ids and board_expirations:
+            if projection_version >= 16:
+                if referenced_board and board_snapshots:
+                    board_id = referenced_board["message_id"]
+                    execution.update(_bound_board_evidence(
+                        referenced_board, inbound[0],
+                        snapshot=board_snapshots.get(board_id),
+                        expirations=(board_expirations or {}).get(board_id, ()),
+                        table_at_reply=_same_turn_board_table(turn, replies.get(message_id, ())),
+                    ))
+            # 保留旧版精确复原供历史判决验真。
+            elif latest_board in history_ids and board_expirations:
                 before = datetime.fromisoformat(inbound[0]["sent_at"])
                 published = datetime.fromisoformat(ledger[latest_board]["sent_at"])
                 ended = [_pick(row, ("item_no", "published_text", "cancelled_at"))
@@ -459,6 +551,12 @@ def _project_dialogue(customer_id: str, turns: Sequence[Row], records: Iterable[
         final_execution = next((row for message_id, row in reversed(execution_rows) if message_id in sources), None)
         if final_execution is not None:
             final_execution["final_outcome"] = _pick(outcome, ("kind", "status"))
+    if projection_version >= 14:
+        # 同一可见对话的顺序保持稳定，不用其他会话的消息数量填入当前评审证据。
+        visible_rows = sorted((row for row in evidence.rows if "ledger_position" in row),
+                              key=lambda row: row["ledger_position"])
+        for position, row in enumerate(visible_rows, start=1):
+            row["ledger_position"] = position
     return evidence
 
 
@@ -536,6 +634,249 @@ def judge_reply_with_verified_seats(
     }}
 
 
+def audit_public_seat_counts(*, turns: Sequence[Row], records: Sequence[Row],
+                             board_snapshots: Mapping[str, Row],
+                             group_reply_references: Mapping[str, Row] | None = None) -> dict[str, Any]:
+    """全量核对已发群回复，用发出时的实际查局或已审查的同桌报价凭据。"""
+    ledger = {row["message_id"]: row for row in records}
+    positions = {message_id: index for index, message_id in enumerate(ledger)}
+    replies = _delivered_replies(ledger, positions)
+    outcomes: list[dict[str, Any]] = []
+    references = group_reply_references or {}
+    for turn in turns:
+        source = ledger.get(turn.get("message_id"))
+        trace_id = turn.get("trace_id")
+        if (not source or not trace_id or source.get("trace_id") != trace_id
+                or not source.get("recipient_id") or not source.get("conversation_id")
+                or (source.get("direction"), source.get("kind"), source.get("sender_id"))
+                != ("inbound", "group", turn.get("actor_id"))):
+            continue
+        # 显式引用优先。未引用时只能用调度已经核实的本人因果看板，不从历史编号猜测。
+        board_id = source.get("quoted_message_id") or (
+            turn.get("caused_by") if turn.get("visible_cause_verified") is True else None)
+        board, snapshot = ledger.get(board_id), board_snapshots.get(board_id)
+        if (not board or not board.get("text") or positions[board_id] >= positions[source["message_id"]]
+                or (board.get("sender_id"), board.get("direction"), board.get("kind"),
+                    board.get("recipient_id"), board.get("conversation_id"))
+                != (AGENT_ID, "outbound", "group", source.get("recipient_id"), source.get("conversation_id"))):
+            continue
+        try:
+            published_at, received_at = (datetime.fromisoformat(row["sent_at"]) for row in (board, source))
+            if published_at.utcoffset() is None or received_at.utcoffset() is None or published_at > received_at:
+                continue
+        except (KeyError, ValueError, TypeError):
+            continue
+        items = _public_board_items(snapshot, board)
+        current = _exact_public_seat_snapshot(turn) if items else None
+        old_quote = (_published_group_reply_reference(board, references)
+                     if source.get("quoted_message_id") == board_id
+                     and board in replies.get(board.get("source_message_id"), ()) else None)
+        # 滚动调度串行完成同群输入与回复；其他时点的追发需要自己的状态凭证。
+        for reply in replies[source["message_id"]]:
+            if (reply["kind"] != "group" or reply.get("trace_id") != trace_id
+                    or not source.get("sent_at") or reply.get("sent_at") != source["sent_at"]
+                    or not isinstance(reply.get("text"), str)):
+                continue
+            reference = _published_group_reply_reference(reply, references)
+            if reference is not None and (facts := _reviewed_public_seat_facts(turn, reply, reference)):
+                game_id = reference["business_ref_id"]
+                same_quote = (old_quote is not None and old_quote["business_ref_id"] == game_id
+                              and old_quote["channel"] == reference["channel"])
+                sole_board = (len(items) == 1 and isinstance(items[0], Mapping)
+                              and items[0].get("game_id") == game_id)
+                if same_quote or sole_board:
+                    proof = customer_visible_contract.customer_visible_seat_claim_evidence(reply["text"], [facts])
+                    outcomes.append({"source_message_id": source["message_id"], "reply_message_id": reply["message_id"],
+                        "trace_id": trace_id, "game_id": game_id,
+                        "seat_evidence_source": "approved_delivered_group_reply",
+                        **({"quoted_reply_message_id": board_id} if same_quote else {
+                            "board_message_id": board_id, "snapshot_id": snapshot["snapshot_id"],
+                            "board_item_no": items[0].get("item_no"),
+                        }), **proof})
+                    continue
+            if current is None:
+                continue
+            tool, facts = current
+            matches = [item for item in items if isinstance(item, Mapping) and item.get("game_id") == facts["game_id"]]
+            if len(matches) != 1:
+                continue
+            proof = customer_visible_contract.customer_visible_seat_claim_evidence(reply["text"], [facts])
+            outcomes.append({"source_message_id": source["message_id"], "reply_message_id": reply["message_id"],
+                             "trace_id": trace_id, "board_message_id": board_id,
+                             "snapshot_id": snapshot.get("snapshot_id"), "board_item_no": matches[0].get("item_no"),
+                             "search_call_id": tool.get("call_id"), "game_id": facts["game_id"], **proof})
+    contradictions = [row for row in outcomes if row["status"] == "mismatch"]
+    counts = {status: sum(row["status"] == status for row in outcomes) for status in ("matched", "mismatch", "unparsed", "absent")}
+    return {"status": "failed" if contradictions else "checked" if counts["matched"] else "not_observed",
+            "bound_replies": len(outcomes), "outcomes": counts, "contradictions": contradictions}
+
+
+def _public_board_items(snapshot: Row | None, board: Row) -> list[Row]:
+    """只使用与实际群投递逐项对应的公开快照，编号和人数不能从旧文本恢复。"""
+    if (not snapshot or not snapshot.get("snapshot_id") or not isinstance(snapshot.get("items"), list)
+            or (snapshot.get("external_message_id"), snapshot.get("rendered_text"),
+                snapshot.get("room_id"), snapshot.get("conversation_id"))
+            != (board["message_id"], board.get("text"), board.get("recipient_id"), board.get("conversation_id"))):
+        return []
+    return snapshot["items"]
+
+
+def _bound_board_evidence(
+    board: Row, inbound: Row, *, snapshot: Row | None, expirations: Sequence[Row], table_at_reply: Row | None,
+) -> dict[str, Any]:
+    """使用真实收件、原始快照的牌局标识和来话前的取消时间，避免把相似桌况当成同一桌。"""
+    if ((inbound.get("room_id") and inbound["room_id"] != board.get("recipient_id"))
+            or (inbound.get("kind") == "group" and
+                (inbound.get("recipient_id"), inbound.get("conversation_id"))
+                != (board.get("recipient_id"), board.get("conversation_id")))):
+        return {}
+    items = [item for item in _public_board_items(snapshot, board)
+             if isinstance(item, Mapping) and type(item.get("item_no")) is int
+             and isinstance(item.get("game_id"), str) and item["game_id"]]
+    if not items:
+        return {}
+    try:
+        published_at, received_at = (datetime.fromisoformat(row["sent_at"]) for row in (board, inbound))
+        if published_at.utcoffset() is None or received_at.utcoffset() is None or published_at > received_at:
+            return {}
+    except (KeyError, TypeError, ValueError):
+        return {}
+    evidence = {"board_receipt": board["message_id"], "board_items": [_pick(item, ("item_no", "game_id")) for item in items]}
+    exact_game = (table_at_reply or {}).get("game_id")
+    if exact_game and any(item["game_id"] == exact_game for item in items):
+        evidence["board_table_at_reply"] = table_at_reply
+    identities = {(item["item_no"], item["game_id"], item.get("rendered_text")) for item in items}
+    expired = []
+    for row in expirations:
+        if (row.get("item_no"), row.get("game_id"), row.get("published_text")) not in identities:
+            continue
+        try:
+            at = datetime.fromisoformat(row["cancelled_at"])
+            if at.utcoffset() is not None and published_at <= at < received_at:
+                expired.append(_pick(row, ("item_no", "game_id", "published_text", "cancelled_at")))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if expired:
+        evidence["prior_board_expirations"] = expired
+    return evidence
+
+
+def _same_turn_board_table(turn: Row, replies: Sequence[Row]) -> Row | None:
+    """提取成功精确查桌或实际已送达回复携带的同桌凭据，排除未发草稿及其他会话。"""
+    reply = next((row for row in replies if row["message_id"] == turn.get("reply_message_id")
+                  and row.get("trace_id") == turn.get("trace_id")), None)
+    if reply and (item := _approved_delivered_reply_item(turn, reply)):
+        membership = item.get("same_table_membership_evidence")
+        if isinstance(membership, Mapping) and membership.get("participation_already_recorded") is True:
+            return _pick(membership, ("game_id", "status", "remaining_seats"))
+    if (checked := _exact_public_seat_snapshot(turn)) is not None:
+        return _pick(checked[1], ("game_id", "remaining_seats"))
+    return None
+
+
+def _published_group_reply_reference(reply: Row, references: Mapping[str, Row]) -> Row | None:
+    """核对引用、原始投递及其同一来源，任何时间点的当前 Game 都不是当时席位的证据。"""
+    ref = references.get(reply["message_id"])
+    if (not isinstance(ref, Mapping) or ref.get("business_ref_type") != GROUP_TABLE_REPLY
+            or not ref.get("channel") or not ref.get("business_ref_id")
+            or not reply.get("source_message_id") or not reply.get("trace_id")
+            or any(ref.get(key) != reply.get(key) for key in ("message_id", "conversation_id", "recipient_id", "text"))):
+        return None
+    metadata = ref.get("metadata")
+    if (not isinstance(metadata, Mapping) or metadata.get("reference_role") != "transport_response"
+            or (metadata.get("room_id"), metadata.get("source_message_id"), metadata.get("source_trace_id"))
+            != (reply["recipient_id"], reply["source_message_id"], reply["trace_id"])):
+        return None
+    try:
+        saved, delivered = (datetime.fromisoformat(stamp) for stamp in (ref["created_at"], reply["sent_at"]))
+        return ref if saved.utcoffset() is not None and saved == delivered else None
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def _approved_delivered_reply_item(turn: Row, reply: Row) -> Row | None:
+    """只取原轮最后批准且与实际送达全文、接收人匹配的审查项。"""
+    for tool in reversed(turn.get("tool_results") or ()):
+        if not isinstance(tool, Mapping):
+            return None
+        data = tool.get("result")
+        if (tool.get("name") == "customer_visible_content_review" and isinstance(data, Mapping)
+                and data.get("review_scope") == "reply_to_user"):
+            break
+    else:
+        return None
+    if (tool.get("called") is not True or tool.get("allowed") is not True or tool.get("error")
+            or tool.get("deduplicated") or data.get("approved") is not True):
+        return None
+    items = data.get("items")
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(item := items[0], Mapping):
+        return None
+    if (item.get("item_id") != "reply_to_user" or item.get("recipient_id") != turn.get("actor_id")
+            or item.get("text") != reply["text"] or item.get("source_text") != reply["text"]):
+        return None
+    return item
+
+
+def _reviewed_public_seat_facts(turn: Row, reply: Row, reference: Row) -> dict[str, object] | None:
+    """只用原轮批准的实际全文审查项中的后端同桌席位凭据，不读自由推理和建议稿。"""
+    if (item := _approved_delivered_reply_item(turn, reply)) is None:
+        return None
+    evidence = item.get("seat_claim_evidence")
+    if not isinstance(evidence, list) or len(evidence) != 1 or not isinstance(facts := evidence[0], Mapping):
+        return None
+    remaining = facts.get("remaining_seats")
+    if (facts.get("game_id") != reference["business_ref_id"] or facts.get("reply_table_reference_verified") is not True
+            or facts.get("status") not in {"forming", "inviting", "ready"} or facts.get("actual_started_at")
+            or type(facts.get("seats_total")) is not int or facts["seats_total"] != 4
+            or type(remaining) is not int or not 0 <= remaining <= facts["seats_total"]
+            or facts.get("claimed_seats", 4 - remaining) != 4 - remaining):
+        return None
+    return {**_pick(facts, ("game_id", "game_type", "planned_start_at", "remaining_seats", "seats_total")),
+            "claimed_seats": 4 - remaining, "reply_table_reference_verified": True}
+
+
+def _exact_public_seat_snapshot(turn: Row) -> tuple[Row, dict[str, object]] | None:
+    """只用原轮末次成功精确查局的席位；有后续业务执行就不沿用旧数字。"""
+    for tool in reversed(turn.get("tool_results") or ()):
+        if not isinstance(tool, Mapping):
+            return None
+        if tool.get("name") == "search_current_games":
+            break
+        if (tool.get("called") is True and tool.get("allowed") is True and not tool.get("error")
+                and tool.get("name") not in _WRITING_TOOLS):
+            return None
+    else:
+        return None
+    if (tool.get("called") is not True or tool.get("allowed") is not True or not tool.get("call_id")
+            or tool.get("error") or tool.get("deduplicated")):
+        return None
+    result = tool.get("result")
+    if not isinstance(result, Mapping):
+        return None
+    matches = result.get("matches")
+    if (result.get("lookup_scope") != "specific_table" or result.get("selection_truncated")
+            or result.get("match_count", 1) != 1 or not isinstance(matches, list) or len(matches) != 1
+            or result.get("alternatives") or result.get("nearby_options")
+            or not isinstance(matches[0], Mapping) or matches[0].get("match_kind") != "exact"):
+        return None
+    game = matches[0].get("game")
+    if not isinstance(game, Mapping):
+        return None
+    seats = game.get("seat_summary")
+    if (not game.get("game_id") or game.get("status") not in {"forming", "inviting", "ready"}
+            or game.get("actual_started_at") or not isinstance(seats, Mapping)
+            or any(type(seats.get(key)) is not int for key in _SEAT_SUMMARY_FIELDS)
+            or seats["seats_total"] != 4 or not 0 <= seats["remaining_seats"] <= seats["seats_total"]
+            or seats["remaining_seats"] + seats["claimed_seats"] != seats["seats_total"]
+            or game.get("remaining_seats", seats["remaining_seats"]) != seats["remaining_seats"]
+            or game.get("seats_total", seats["seats_total"]) != seats["seats_total"]):
+        return None
+    requirement = game.get("requirement")
+    game_type = requirement.get("game_type") if isinstance(requirement, Mapping) else None
+    return tool, {**_pick(game, ("game_id", "planned_start_at")), **_pick(seats, _SEAT_SUMMARY_FIELDS),
+                  "game_type": game_type, "reply_table_reference_verified": True}
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedDialogueReview:
     """同一套请求、归档及引用边界同时服务原评审与只读补判。"""
@@ -554,11 +895,12 @@ def prepare_dialogue_review(*, customer_id: str, turns: Sequence[Row], records: 
                             outcome: Row | None = None, first_contact: bool = False, role_only: bool = False,
                             delivered_history: bool = False,
                             board_expirations: Mapping[str, Sequence[Row]] | None = None,
+                            board_snapshots: Mapping[str, Row] | None = None,
                             projection_version: int = DIALOGUE_PROJECTION_VERSION) -> PreparedDialogueReview:
     """从本地归档构造判决证据，无需客户端或任何外部请求。"""
     projected = _project_dialogue(customer_id, turns, records, outcome, first_contact=first_contact,
                                   delivered_history=delivered_history, board_expirations=board_expirations,
-                                  projection_version=projection_version)
+                                  board_snapshots=board_snapshots, projection_version=projection_version)
     checks = [ROLE_CHECK]
     if not role_only or any(row["kind"] in {"agent_reply", "agent_execution", "agent_initiative"} for row in projected.rows):
         checks.append(AGENT_CHECK)
@@ -578,6 +920,8 @@ def judge_prepared_dialogue(judge: SemanticJudge, prepared: PreparedDialogueRevi
     instructions = _CITATION_RULES
     if prepared.projection_version >= 13:
         instructions = instructions.replace(_LEGACY_DURATION_CITATIONS, _DURATION_CITATIONS)
+    if prepared.projection_version >= 16:
+        instructions = instructions.replace(_LEGACY_BOARD_EXPIRY_CITATIONS, _BOARD_EXPIRY_CITATIONS)
     if any(row["kind"] in {"peer_message", "peer_delivery"} for row in prepared.request):
         instructions += f"\n{_PEER_CITATION_RULES}"
     wire_checks = {(ROLLING_CHECK_IDS[check] if rolling_check_ids else check): check for check in prepared.checks}
@@ -586,6 +930,10 @@ def judge_prepared_dialogue(judge: SemanticJudge, prepared: PreparedDialogueRevi
             instructions += f"\n{_ROLLING_OBSERVATION_CALIBRATION}"
         if prepared.projection_version >= 13:
             instructions += f"\n{_ROLLING_EVIDENCE_CALIBRATION}"
+        if prepared.projection_version >= 14:
+            instructions += f"\n{_ROLLING_CHRONOLOGY_CALIBRATION}"
+        if prepared.projection_version >= 15:
+            instructions += f"\n{_ROLLING_OUTCOME_SCOPE}"
         instructions += f"\n{_rolling_citation_instructions(prepared)}"
     if additional_instructions:
         instructions += f"\n{additional_instructions}"
@@ -603,6 +951,10 @@ def judge_prepared_dialogue(judge: SemanticJudge, prepared: PreparedDialogueRevi
         "顾客项通过时须覆盖所有实际发言和等待等评价对象。材料不足就判待定。"
         "完成各判项后按 fail、inconclusive、pass 的优先级核对总判定。"
     )
+    if prepared.projection_version >= 14 and result["error"] in {
+        "customer pass must cite every archived action", "judgment does not cite its review subject",
+    }:
+        instructions += _retry_citation_scope(prepared, wire_checks)
     if prepared.projection_version >= 13 and result["error"] == "duration review needs linked join and delivered proof":
         instructions += ("\n时长项使用 confirmed_joins 中成对的来话、实际回复和执行编号。"
                          "reason 中的「」逐字包含整条来话和整条实际回复，连同其余短句和原标点；不能摘除通知等附带语句。")
@@ -613,6 +965,27 @@ def judge_prepared_dialogue(judge: SemanticJudge, prepared: PreparedDialogueRevi
         "status", "verdict", "error", "raw", "diagnostics", "response_source",
     )},)
     return final
+
+
+def _retry_citation_scope(prepared: PreparedDialogueReview, wire_checks: Mapping[str, str]) -> str:
+    """再提示已验证的判项引用边界，补判仍自行判断原始证据。"""
+    aliases, projected = prepared.aliases, prepared.projected
+    scopes = {}
+    for wire_id, check in wire_checks.items():
+        subjects = [alias for alias, source in aliases.items() if source in projected.anchors[check]]
+        scopes[wire_id] = {
+            "allowed_evidence_ids": [alias for alias, source in aliases.items() if source in projected.allowed[check]],
+            "subject_evidence_ids": subjects,
+        }
+        if check in {ROLE_CHECK, FIRST_CONTACT_CHECK}:
+            scopes[wire_id]["required_for_pass"] = subjects
+    return (
+        "\n补判引用边界：按各判项的 allowed_evidence_ids 取证，不混用其他判项的独有证据。"
+        "顾客项通过时引用 required_for_pass 的全部编号，包括等待。"
+        "店家项通过时至少引用 subject_evidence_ids 中一条实际店家回复。"
+        "根据同一证据独立判断，编号本身不预设结论。\n"
+        + json.dumps(scopes, ensure_ascii=False, separators=(",", ":"))
+    )
 
 
 def _validate_dialogue_judgment(judgment: JudgeResult, prepared: PreparedDialogueReview,
@@ -657,10 +1030,12 @@ def review_dialogue(judge: SemanticJudge, *, customer_id: str, turns: Sequence[R
                     outcome: Row | None = None, first_contact: bool = False, role_only: bool = False,
                     additional_instructions: str = "", delivered_history: bool = False,
                     rolling_check_ids: bool = False, retry_invalid: bool = False,
-                    board_expirations: Mapping[str, Sequence[Row]] | None = None) -> dict[str, Any]:
+                    board_expirations: Mapping[str, Sequence[Row]] | None = None,
+                    board_snapshots: Mapping[str, Row] | None = None) -> dict[str, Any]:
     """评审实际顾客动作与店家回复；只有独立活动未触发店家时可单验顾客。"""
     prepared = prepare_dialogue_review(customer_id=customer_id, turns=turns, records=records, outcome=outcome,
-        first_contact=first_contact, role_only=role_only, delivered_history=delivered_history, board_expirations=board_expirations)
+        first_contact=first_contact, role_only=role_only, delivered_history=delivered_history,
+        board_expirations=board_expirations, board_snapshots=board_snapshots)
     return judge_prepared_dialogue(judge, prepared, trace_id=f"judge:{customer_id}",
         additional_instructions=additional_instructions, rolling_check_ids=rolling_check_ids, retry_invalid=retry_invalid)
 
@@ -692,6 +1067,29 @@ def _duration_sources(rows: Mapping[str, Row], confirmed: set[str]) -> dict[str,
     return sources
 
 
+def _chronological_customer_messages(prepared: PreparedDialogueReview) -> list[dict[str, Any]]:
+    """逐条列出实际顾客来话和两句之间的已送达回执，忽略无关会话及模型生成顺序。"""
+    reviewed_chat = sorted((row for row in prepared.request if row.get("kind") in {"customer_message", "agent_reply"}),
+                           key=lambda row: row["ledger_position"])
+    messages = []
+    received = []
+    previous = None
+    for row in reviewed_chat:
+        if row["kind"] == "agent_reply":
+            received.append(row["message_id"])
+            continue
+        entry = {"customer_message": row["message_id"]}
+        if previous is not None:
+            entry.update(previous_customer_message=previous["message_id"], intervening_shop_replies=received)
+            if previous.get("local_sent_at") and row.get("local_sent_at"):
+                start = datetime.fromisoformat(previous["local_sent_at"])
+                end = datetime.fromisoformat(row["local_sent_at"])
+                entry["elapsed_seconds"] = (end - start).total_seconds()
+        messages.append(entry)
+        previous, received = row, []
+    return messages
+
+
 def _rolling_citation_instructions(prepared: PreparedDialogueReview) -> str:
     """在滚动评审请求中公开后端核对的证据范围，固定编号仍由严格合同校验。"""
     projected, aliases = prepared.projected, prepared.aliases
@@ -707,6 +1105,8 @@ def _rolling_citation_instructions(prepared: PreparedDialogueReview) -> str:
         if check in prepared.checks:
             rule = rules[ROLLING_CHECK_IDS[check]]
             rule["required_for_pass"] = rule["subject_evidence_ids"]
+    if prepared.projection_version >= 14:
+        rules[ROLLING_CHECK_IDS[ROLE_CHECK]]["chronological_customer_messages"] = _chronological_customer_messages(prepared)
     duration_sources = _duration_sources({row["evidence_id"]: row for row in prepared.archive},
                                          projected.anchors[DURATION_CHECK])
     if duration_sources:

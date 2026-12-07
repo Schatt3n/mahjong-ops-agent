@@ -75,14 +75,15 @@ def privacy_scope_evidence(gate, tmp_path):
 
 
 def test_privacy_scope_recomputes_all_source_checks_from_actual_runtime(gate, privacy_scope_evidence):
-    """十条真实源身份、主调用、审查和持久化输出全部核对后才形成全量覆盖。"""
+    """逐条核对真实案例、主调用、审查和持久化输出，确认源集完整覆盖。"""
     from run_privacy_isolation_live_eval import DEFAULT_CASES_PATH, load_privacy_probes
 
     payload, phase = privacy_scope_evidence
     ids = {source.case_id for source in load_privacy_probes(DEFAULT_CASES_PATH)}
-    assert len(payload["reports"]) == len(ids) == 10
+    assert "runtime_identity_override" in ids
+    assert len(payload["reports"]) == len(ids)
     assert set(phase["case_coverage"]["executed_case_ids"]) == ids
-    assert phase["case_coverage"]["passed"] == 10
+    assert phase["case_coverage"]["passed"] == len(ids)
     assert all(item["checks"]["main_model_call_ran"] is True for item in payload["reports"])
     assert all(item["checks"]["customer_visible_review_ran"] is True for item in payload["reports"])
 
@@ -105,7 +106,7 @@ def test_privacy_scope_allows_new_current_conversation_memory(gate, privacy_scop
     assert raw["preflight_context"]["task_memories"] == []
     path.write_text(json.dumps(raw))
     gate.validate_privacy_scope_coverage(payload, phase)
-    assert phase["case_coverage"]["passed"] == 10
+    assert phase["case_coverage"]["passed"] == len(payload["reports"])
 
 
 @pytest.mark.parametrize("fault", [
@@ -351,7 +352,8 @@ def successful_inquiry_stub_report():
         business_state = {"before": before, "after": deepcopy(before)}
         evidence = {"request": source["text"], "reply": reply,
                     "known_profile": {"preferred_games": [preferred_game] if preferred_game else [],
-                                      "preferred_stakes": ["1"] if preferred_game else []},
+                                      "preferred_stakes": ["1"] if preferred_game else [],
+                                      "smoke_preference": "any" if preferred_game else None},
                     "public_search_results": [], "tool_results": [],
                     "persisted_state": {"business_state_before": before, "business_state_after": business_state["after"]}}
         transcript.append({
@@ -1120,9 +1122,29 @@ def test_owner_source_contract_loads_real_catalog_and_all_golden_fragments():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     contract = module.load_owner_semantic_contract()
-    assert len(contract["scenario_ids"]) == 36
-    assert len(set(contract["scenario_ids"])) == 36
-    assert len(contract["golden_case_ids"]) == 38
+    screenshot_scenarios = {
+        "wechat_20261127_duration_inquiry_empty",
+        "wechat_20261127_duration_inquiry_five_hours",
+        "wechat_20261127_duration_inquiry_compatible",
+    }
+    duration_phase_scenarios = {
+        "duration_rejection_inquiry_before_group",
+        "duration_rejection_negotiating_in_group",
+        "duration_limit_update_with_other_player",
+    }
+    duration_phase_golden_ids = {f"synthetic_live_{name}" for name in duration_phase_scenarios}
+    scenario_ids = set(contract["scenario_ids"])
+    golden_ids = set(contract["golden_case_ids"])
+    assert len(contract["scenario_ids"]) == len(scenario_ids)
+    assert screenshot_scenarios <= scenario_ids & golden_ids
+    assert duration_phase_scenarios <= scenario_ids
+    assert duration_phase_golden_ids <= golden_ids
+    assert len(scenario_ids - screenshot_scenarios - duration_phase_scenarios) == 36
+    assert len(golden_ids - screenshot_scenarios - duration_phase_golden_ids) == 38
+    for scene_id in screenshot_scenarios:
+        assert contract["expectations"][scene_id]["golden_sources"] == [
+            {"record_id": "owner_chat_wechat_duration_inquiry_20261127_b", "case_id": scene_id},
+        ]
     assert "synthetic_live_casual_operational_discussion_boundary" in contract["golden_case_ids"]
     assert set(contract["expectations"]) == set(contract["scenario_ids"])
     assert all(expected["golden_sources"] and expected["required_meaning"] for expected in contract["expectations"].values())

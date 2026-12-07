@@ -18,6 +18,7 @@ from .validation import validate_schema
 from .participation_access import participation_access_source
 from ..game_domain import OPENING_NOT_BEFORE, planned_game_start_at
 from ..game_participants import (
+    BOOKED_WITHDRAWAL_CONTRACT, CREATION_PARTY_UNCONFIRMED, BookedWithdrawalRejected,
     LateParticipationRequiresConfirmation, ParticipationDeadlineRequiresConfirmation, ParticipationTermsChangedError,
     validate_current_participation_terms,
     validate_game_accepts_confirmation, validate_late_participation,
@@ -151,6 +152,24 @@ class ToolGateway:
                 self._record(trace_id, "tool_authorization_checked", {"tool_name": call.name, "allowed": False,
                     "error": board_claim_error, "rule_id": "GROUP_BOARD_CLAIM_TARGET"}, level="WARN")
                 return self._complete(trace_id, step_index, result, outcome="blocked")
+            withdrawal_scope = None
+            if BOOKED_WITHDRAWAL_CONTRACT in (message_reference_contract or {}):
+                withdrawal_scope = message_reference_contract[BOOKED_WITHDRAWAL_CONTRACT]
+                source = withdrawal_scope.get("source", {}) if isinstance(withdrawal_scope, dict) else {}
+                if (call.name != "record_candidate_reply" or call.arguments.get("status") != "declined"
+                        or call.arguments.get("customer_id") != sender_id
+                        or not isinstance(withdrawal_scope, dict)
+                        or withdrawal_scope.get("game_id") != call.arguments.get("game_id")
+                        or not isinstance(source, dict) or any(source.get(key) != value for key, value in {
+                            "conversation_id": conversation_id, "sender_id": sender_id, "message_id": source_message_id,
+                            "trace_id": trace_id,
+                        }.items())):
+                    rejection = BookedWithdrawalRejected(stale=True)
+                    result = ToolResult(name=call.name, called=False, allowed=False, error=str(rejection),
+                                        result=rejection.feedback(), idempotency_key=idempotency_key)
+                    self._record(trace_id, "tool_authorization_checked", {"tool_name": call.name, "allowed": False,
+                        "error": str(rejection), "rule_id": "BOOKED_WITHDRAWAL_SOURCE_BINDING"}, level="WARN")
+                    return self._complete(trace_id, step_index, result, outcome="blocked")
             if call.name == "create_game" and "game_creation_authorization" in (message_reference_contract or {}):
                 creation_scope = message_reference_contract["game_creation_authorization"]
                 if creation_scope != "create":
@@ -166,8 +185,19 @@ class ToolGateway:
                         "不要原样重提这次写入。"
                     )
                     rule_id = "CREATE_GAME_CUSTOMER_AUTHORIZATION"
+                    code = "create_game_authorization_required"
+                    if creation_scope == CREATION_PARTY_UNCONFIRMED:
+                        rule_id = "CREATE_GAME_CUSTOMER_PARTY_EVIDENCE"
+                        code = "create_game_party_seats_unconfirmed"
+                        error = "还缺顾客本人这次实际占几席的证据。"
+                        instruction = (
+                            "本次未建局、未占席。保留顾客原有委托及已核实条件，按本人这边实际参加的人数创建。"
+                            "顾客只是组一桌、没有说带人或代约时，按本人一席，继续找另外三位。"
+                            "己方人数确实有歧义时，只问这边几个人，别把整桌几席、要找几人或以后可能来的人填为已占。"
+                            "不要原样重提本次写入。"
+                        )
                     result = ToolResult(name=call.name, called=False, allowed=False, error=error, idempotency_key=idempotency_key,
-                        result={"validation_error": {"code": "create_game_authorization_required", "message": error},
+                        result={"validation_error": {"code": code, "message": error},
                                 "instruction": instruction})
                     self._record(trace_id, "tool_authorization_checked", {"tool_name": call.name, "allowed": False,
                                  "error": error, "rule_id": rule_id}, level="WARN")
@@ -175,11 +205,11 @@ class ToolGateway:
             # 每轮作用域由已核验的输入来源生成，不能修改共享 gateway 的全局权限。
             # 先检查再复用幂等结果，避免旧动作缓存绕过当前的询局边界。
             visual_read_only = execution_scope == "visual_read_only"
-            full_table_notice = execution_scope == "full_table_notice_read_only"
+            proactive_notice = execution_scope in {"full_table_notice_read_only", "waiting_match_notice_read_only"}
             read_or_audit = definition.execution_mode in {"read_only", "audit_write"}
             if execution_scope is not None and not (
                 (visual_read_only and read_or_audit)
-                or (full_table_notice and definition.execution_mode == "read_only")
+                or (proactive_notice and definition.execution_mode == "read_only")
                 or (execution_scope == "query_only" and (
                     read_or_audit or call.name in {"record_user_memory", "update_context_checkpoint"}
                 ))
@@ -188,12 +218,15 @@ class ToolGateway:
                     "本轮只有图片或表情，可以查询或澄清。请让客户用文字确认后再执行业务变更。"
                     if visual_read_only else
                     "成局回告只读，同一回合的通知不授权任何业务写入。"
-                    if full_table_notice else
+                    if execution_scope == "full_table_notice_read_only" else
+                    "候补提醒只告知匹配结果，不授权代报名或执行业务写入。"
+                    if proactive_notice else
                     "本轮是只读询局或目标未确定：可以查询、记录本人条件或澄清，不得建局、占座、邀约或改变业务状态。"
                 )
                 rule_id = {
                     "visual_read_only": "WECHAT_MEDIA_NO_BUSINESS_WRITE",
                     "full_table_notice_read_only": "FULL_TABLE_NOTICE_NO_BUSINESS_WRITE",
+                    "waiting_match_notice_read_only": "WAITING_MATCH_NOTICE_NO_BUSINESS_WRITE",
                 }.get(execution_scope, "GROUP_QUERY_NO_BUSINESS_WRITE")
                 result = ToolResult(name=call.name, called=False, allowed=False, error=error, idempotency_key=idempotency_key)
                 self._record(trace_id, "tool_scope_checked", {"tool_name":call.name, "scope":execution_scope,
@@ -233,9 +266,22 @@ class ToolGateway:
             except LateParticipationRequiresConfirmation as exc:
                 authorization_error = str(exc)
                 validation_details = {"validation_error": exc.validation_error()}
+            except ParticipationTermsChangedError as exc:
+                validation_details = _participation_terms_feedback(call, exc)
+                authorization_error = validation_details["validation_error"]["message"]
             except ParticipationDeadlineRequiresConfirmation as exc:
                 authorization_error = str(exc)
                 validation_details = _participation_deadline_feedback(exc)
+            if authorization_error is None and tool_confirms_seat(call):
+                from ..table_condition_negotiation import table_condition_inquiry_join_feedback
+
+                inquiry_feedback = table_condition_inquiry_join_feedback(
+                    self.store, game_id=call.arguments["game_id"], conversation_id=conversation_id,
+                    sender_id=sender_id, source_message_id=source_message_id, trace_id=trace_id, at=now(),
+                )
+                if inquiry_feedback is not None:
+                    validation_details = inquiry_feedback
+                    authorization_error = inquiry_feedback["validation_error"]["message"]
             if authorization_error is None and call.name == "create_game":
                 # 只核对尚未执行的新建。已经真实建过的同一操作在前面的幂等分支复用旧收据。
                 checked_at = now()
@@ -325,8 +371,16 @@ class ToolGateway:
                     # 审查依据来自后端；跨会话改期可发生在幂等键领取和业务写入之间。
                     result = definition.handler(call, trace_id, conversation_id, sender_id, sender_name,
                                                 expected_participation_terms=seat_proof)
+                elif withdrawal_scope is not None:
+                    result = definition.handler(call, trace_id, conversation_id, sender_id, sender_name,
+                                                booked_withdrawal_authorization=withdrawal_scope)
                 else:
                     result = definition.handler(call, trace_id, conversation_id, sender_id, sender_name)
+            except BookedWithdrawalRejected as exc:
+                self._record(trace_id, "booked_withdrawal_blocked_before_write", {
+                    "tool_name": call.name, "step_index": step_index, "code": exc.code,
+                }, level="WARN")
+                result = ToolResult(name=call.name, called=False, allowed=False, error=str(exc), result=exc.feedback())
             except LateParticipationRequiresConfirmation as exc:
                 # 预检后可能刚过开场或协商已变更，Store 在写锁内拒绝仍有同样可恢复的反馈。
                 self._record(trace_id, "late_participation_blocked_before_write", {
@@ -339,7 +393,7 @@ class ToolGateway:
                     "tool_name": call.name, "step_index": step_index, "idempotency_key": idempotency_key,
                 }, level="WARN")
                 result = ToolResult(name=call.name, called=False, allowed=False, error=str(exc),
-                                    result={"validation_error": {"code": "participation_terms_changed", "message": str(exc)}})
+                                    result=_participation_terms_feedback(call, exc))
             except ParticipationDeadlineRequiresConfirmation as exc:
                 self._record(trace_id, "participation_deadline_blocked_before_write", {
                     "tool_name": call.name, "step_index": step_index, **exc.validation_error(),
@@ -523,13 +577,9 @@ class ToolGateway:
                                 return None  # 保持过期或终态由原来的事务内状态机处理。
                             validate_late_participation(self.store, game, customer_id=sender_id,
                                                         seat_count=call.arguments.get("seat_count", 1))
-                            try:
-                                validate_current_participation_terms(
-                                    game, _expected_participation_terms(message_reference_contract or {}),
-                                )
-                            except ParticipationTermsChangedError as exc:
-                                return (f"{exc} 按顾客原话说明待确认的条件，"
-                                        "或向本人确认是否现在留位。")
+                            validate_current_participation_terms(
+                                game, _expected_participation_terms(message_reference_contract or {}),
+                            )
                         return None
                     return (
                         "tool participation access required: first search current games in this customer's "
@@ -576,6 +626,14 @@ def _participation_deadline_feedback(exc: ParticipationDeadlineRequiresConfirmat
         "instruction": "未占席。按顾客原话保留离店界限，先说明实际约定的散场时间或散场未定。"
                        "需要先离席时确认同桌能否协调，或按该界限找其它桌。不要重复提交同一报名。",
     }
+
+
+def _participation_terms_feedback(call: ToolCall, exc: ParticipationTermsChangedError) -> dict[str, Any]:
+    """将占席未执行与实际授权范围送回规划和回复审查，两处拒绝共用同一回执。"""
+    return {"validation_error": {"code": "participation_terms_changed", "scope": "participate",
+             "game_id": call.arguments["game_id"], "message": str(exc)},
+            "instruction": "本次没有为本人登记或预留席位。按同桌已核实情况说明是哪项仍待确认，"
+                           "有必要时只向本人澄清相应条件，不能代为占席或承诺后续照看。"}
 
 
 def backend_tool_idempotency_key(

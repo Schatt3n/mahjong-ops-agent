@@ -367,6 +367,7 @@ def test_stack_launches_runtime_and_adapter_with_local_wechat(
     online = tmp_path / "wechat-online"
     qr_path_receipt = tmp_path / "qr-path"
     closed_windows = tmp_path / "closed-qr-windows"
+    workspace_receipt = tmp_path / "opened-owner-workspace"
     refresh_requested = tmp_path / "refresh-qr"
     login_cancelled = tmp_path / "login-cancelled"
     login_strategy = tmp_path / "login-strategy"
@@ -411,11 +412,25 @@ def test_stack_launches_runtime_and_adapter_with_local_wechat(
         encoding="utf-8",
     )
     wx.chmod(0o700)
+    runtime_port, adapter_port = available_ports()
     viewer = tmp_path / ("osascript" if sys.platform == "darwin" else "xdg-open")
     viewer.write_text(
         f"#!{sys.executable}\n"
         "import signal, sys\n"
         "from pathlib import Path\n"
+        "from urllib.request import urlopen\n"
+        "if sys.argv[-1].startswith('http://'):\n"
+        "    if sys.platform == 'darwin':\n"
+        "        assert sys.argv[1:3] == ['-a', 'Google Chrome']\n"
+        f"    assert Path({str(online)!r}).is_file()\n"
+        f"    assert sys.argv[-1] == 'http://127.0.0.1:{runtime_port}/'\n"
+        f"    with urlopen('http://127.0.0.1:{adapter_port}/health', timeout=2) as response:\n"
+        "        assert response.status == 200\n"
+        f"    qr_receipt = Path({str(qr_path_receipt)!r})\n"
+        "    assert not qr_receipt.exists() or not Path(qr_receipt.read_text()).exists()\n"
+        f"    with Path({str(workspace_receipt)!r}).open('a') as receipt:\n"
+        "        receipt.write(sys.argv[-1] + '\\n')\n"
+        "    sys.exit(0)\n"
         "qr = Path(sys.argv[-1])\n"
         "if sys.platform == 'darwin':\n"
         "    assert sys.argv[1:3] == ['-l', 'JavaScript']\n"
@@ -436,12 +451,16 @@ def test_stack_launches_runtime_and_adapter_with_local_wechat(
         encoding="utf-8",
     )
     viewer.chmod(0o700)
+    if sys.platform == "darwin":
+        (tmp_path / "open").symlink_to(viewer)
     bootstrap_log = tmp_path / "bootstrap-tools"
     if bootstrap:
         system_bin = tmp_path / "system-bin"
         system_bin.mkdir()
         (system_bin / "bash").symlink_to(shutil.which("bash"))
         (system_bin / viewer.name).symlink_to(viewer)
+        if sys.platform == "darwin":
+            (system_bin / "open").symlink_to(viewer)
         (checkout / "scripts/bootstrap_wechat_tool.sh").write_text(
             "#!/bin/bash\n"
             f"printf '%s\\n' \"$1\" >> {shlex.quote(str(bootstrap_log))}\n"
@@ -450,7 +469,6 @@ def test_stack_launches_runtime_and_adapter_with_local_wechat(
             encoding="utf-8",
         )
 
-    runtime_port, adapter_port = available_ports()
     with mock_wechat(online) as wx_port:
         env = {
             "HOME": str(tmp_path),
@@ -517,7 +535,7 @@ def test_stack_launches_runtime_and_adapter_with_local_wechat(
                                 assert closed_windows.read_text(encoding="utf-8").splitlines() == ["login.png"]
                             online.touch()
                     adapter = get_health(adapter_port, "/health")
-                    if adapter:
+                    if adapter and workspace_receipt.exists():
                         break
                     time.sleep(0.05)
 
@@ -526,12 +544,14 @@ def test_stack_launches_runtime_and_adapter_with_local_wechat(
                     stop_stack("已停止本次启动的服务。")
                     process.wait(timeout=5)
                     assert login_cancelled.exists()
+                    assert not workspace_receipt.exists()
                     assert not qr.parent.exists()
                     assert not (checkout / "data" / "agent_runtime.sqlite3").exists()
                     if sys.platform == "darwin":
                         assert closed_windows.read_text(encoding="utf-8").splitlines() == ["login.png"]
                 else:
                     assert adapter, log.read_text(encoding="utf-8")
+                    assert workspace_receipt.read_text(encoding="utf-8").splitlines() == [f"http://127.0.0.1:{runtime_port}/"]
                     assert adapter["account_id"] == "test-account"
                     assert adapter["send_channel_enabled"] is False
                     assert adapter["auto_send_reply"] is False

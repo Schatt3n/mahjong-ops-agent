@@ -8,9 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from mahjong_agent_runtime import AgentRuntime, InMemoryAgentStore, SQLiteAgentStore, StaticAgentClient, UserMessage
+from mahjong_agent_runtime import AgentAction, AgentRuntime, InMemoryAgentStore, SQLiteAgentStore, StaticAgentClient, UserMessage
 from mahjong_agent_runtime.domains.context_builders.builder import read_main_agent_system_contract
-from mahjong_agent_runtime.domains.delivered_game_offer import DELIVERED_GAME_OFFER, delivered_offer_matches_game
+from mahjong_agent_runtime.domains.delivered_game_offer import (
+    DELIVERED_GAME_OFFER, delivered_offer_matches_game, game_offer_for_review, seat_facts_for_reply,
+)
 from mahjong_agent_runtime.models import using_clock
 
 from tests.test_agent_runtime import action_json
@@ -62,6 +64,193 @@ def _join_tool(game_id):
         "name": "join_game", "arguments": {"game_id": game_id, "customer_id": "guest", "display_name": "客户"},
         "reason": "客户明确同意并已查到同一桌，登记本人一席",
     }])
+
+
+@pytest.mark.parametrize(("next_scope", "executed", "mixed", "keeps_reference"), [
+    ("personal", False, False, True), ("specific_table", False, False, False),
+    ("personal", True, False, False), ("personal", False, True, False),
+])
+def test_denied_wrong_scope_cannot_erase_the_actual_table_lookup(next_scope, executed, mixed, keeps_reference):
+    """本轮真正查过的原桌仍可审查；未完成的正当查询和确实执行的改查不能借用旧结果。"""
+    store = InMemoryAgentStore()
+    message = _message("那桌档位是多少？", "quote", "19:05")
+    with using_clock(lambda: message.sent_at):
+        game, _ = store.create_game(conversation_id="host", organizer_id="host", organizer_name="牌友",
+            requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full", "stake": 1},
+            known_players=[], trace_id="seed")
+        lookup = {"name": "search_current_games", "called": True, "allowed": True,
+                  "result": {"lookup_scope": "specific_table", "matches": [{"game": game.to_dict()}]}}
+        following = {"name": "search_current_games", "called": executed, "allowed": executed,
+                     "result": {"lookup_scope": next_scope, "matches": []}}
+        if not executed:
+            following["error"] = "核对查局范围"
+            following["result"].update(validation_error={"code": "verified_table_availability_conflict"},
+                table_availability_evidence={"lookup_scope": "specific_table", "also_requests_personal_options": mixed})
+        action = AgentAction("回答原桌档位", "waiting_user", "核对原桌条件", reply_to_user="一块的。")
+        assert bool(game_offer_for_review(store, message, action, [lookup, following])) is keeps_reference
+        assert bool(seat_facts_for_reply(store, message, [lookup, following], trace_id="quote")) is keeps_reference
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("has_bounds", [False, True])
+def test_conditional_signup_needs_an_actual_opening_question_before_reply_delivery(tmp_path, backend, has_bounds):
+    """已定位原桌但开场仍待问时，无实质时间问题的错误放行不能送达。"""
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "conditional-opening.sqlite3")
+    incoming = ("我八点前能到，八点半之前能开的话我就打，九点半得走。" if has_bounds else
+                "这桌大概什么时候能开？我能打到九点半，时间合适就给我留位。")
+    bad = "这桌还缺三位，打多久也没约，你要留吗？"
+    good_question = "八点开你行吗？" if has_bounds else "最晚几点开你还能打？"
+    good = "人齐开，现在还差三位。" + good_question
+    terms = {"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "asap_when_full"}
+    read = action_json(objective_status="needs_tool", tool_calls=[{
+        "name": "search_current_games", "arguments": {"lookup_scope": "specific_table", "requirement": terms},
+        "reason": "核对顾客所指原桌",
+    }])
+    availability = StaticAgentClient([json.dumps({
+        "clock_role": "other" if has_bounds else "play_until", "lookup_scope": "specific_table", "opening_window": None,
+        "accepted_stake_range": None, "known_cap_score": None, "has_fixed_opening_authority": False,
+        "current_ref": 1, "supporting_customer_refs": [1], "conditional_opening_quote": incoming,
+        **({"clock_roles": [{"clock_ref": 1, "role": "arrival_by"}, {"clock_ref": 2, "role": "opening"},
+                            {"clock_ref": 3, "role": "departure_deadline"}], "opening_bounds_supplied": True}
+           if has_bounds else {}),
+    })])
+    fabricated = json.loads(_review(bad))
+    fabricated["item_reviews"][0]["opening_progress_quote"] = good_question
+    approved = json.loads(_review(good))
+    approved["item_reviews"][0]["opening_progress_quote"] = good_question
+    reviewer = StaticAgentClient([json.dumps(fabricated), json.dumps(approved)])
+    planner = StaticAgentClient([read, action_json(objective_status="waiting_user", reply_to_user=bad),
+                                action_json(objective_status="waiting_user", reply_to_user=good)])
+    runtime = AgentRuntime(llm_client=planner, store=store, table_availability_client=availability,
+                           reply_self_review_enabled=True, reply_self_review_client=reviewer)
+    with using_clock(lambda: _at("19:05")):
+        game, _ = store.create_game(conversation_id="host", organizer_id="host", organizer_name="牌友",
+                                    requirement=terms, known_players=[], trace_id="seed")
+        result = runtime.handle_user_message(_message(incoming, "clock-dependent", "19:05"), trace_id="answer")
+        assert result.final_reply == good
+        assert store.mark_assistant_reply_delivered("guest-private", trace_id="answer")
+        assert store.require_game(game.game_id).remaining_seats() == 3
+    checked = [item for item in result.tool_results if item.name == "customer_visible_content_review"]
+    assert [item.result["approved"] for item in checked] == [False, True]
+    assert "semantic_fact_loss" in checked[0].result["item_reviews"][0]["violations"]
+    payload = json.loads(reviewer.calls[0]["messages"][1]["content"])
+    assert payload["review_items"][0]["opening_clarification"] is True
+    assert bool(payload["review_items"][0].get("opening_bounds_supplied")) is has_bounds
+    if isinstance(store, SQLiteAgentStore):
+        store._connection.close()
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("delivery", ["reference", "offer", "pending", "changed"])
+def test_joinable_flexible_table_reference_survives_the_immediate_next_turn(tmp_path, backend, delivery):
+    """人齐开也能成为已送达的同桌定位证据，未送达或条件过时的引用不生效。"""
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "flexible.sqlite3")
+    terms = {"game_type": "hangzhou_mahjong", "stake_range": {"min": 0.5, "max": 1.5},
+             "smoke_preference": "no_smoking", "start_time_kind": "asap_when_full"}
+    reply = "无烟杭麻，人齐开，还缺三位。"
+    with using_clock(lambda: _at("19:05")):
+        game, _ = store.create_game(conversation_id="host-private", organizer_id="host",
+            organizer_name="桌内私有称呼", requirement=terms, known_players=[], trace_id="seed")
+        assert game.planned_start_at is None
+        runtime, _, reviewer = _runtime(store, [
+            action_json(objective_status="needs_tool", tool_calls=[{
+                "name": "search_current_games", "arguments": {"lookup_scope": "specific_table", "requirement": terms},
+                "reason": "核对同一张待组桌",
+            }]),
+            action_json(objective_status="waiting_user", reply_to_user=reply),
+        ], [_review(reply, **({"reference_id": game.game_id} if delivery == "reference" else {"game_id": game.game_id}))])
+        result = runtime.handle_user_message(_message("无烟杭麻那桌现在缺人吗？", "inquiry", "19:05"), trace_id="offer")
+        assert result.final_reply == reply
+        item = json.loads(reviewer.calls[0]["messages"][1]["content"])["review_items"][0]
+        assert item["game_offer_candidate"]["game_id"] == game.game_id
+        assert item["game_offer_candidate"]["terms"]["planned_start_at"] is None
+        if delivery != "pending":
+            assert store.claim_assistant_reply_delivery("guest-private", trace_id="offer")
+            assert store.mark_assistant_reply_delivered("guest-private", trace_id="offer")
+        if delivery == "changed":
+            store.update_game_requirement(game_id=game.game_id, requirement_patch={"smoke_preference": "any"},
+                                          reason="改变原桌条件", trace_id="alter")
+        first_task = store.current_task_context("guest-private", "guest")
+
+    with using_clock(lambda: _at("19:07")):
+        next_reply = "你最早几点能到？"
+        runtime, model, _ = _runtime(store, [action_json(objective_status="waiting_user", reply_to_user=next_reply)],
+                                     [_review(next_reply)])
+        runtime.handle_user_message(_message("这桌算我一个", "confirm", "19:07"), trace_id="confirm")
+    assert store.current_task_context("guest-private", "guest").task_context_id == first_task.task_context_id
+    payload = json.loads(model.calls[0]["messages"][1]["content"])
+    assert payload["active_games"] == []
+    reference = payload.get(DELIVERED_GAME_OFFER)
+    if delivery in {"reference", "offer"}:
+        assert reference["game_id"] == game.game_id
+        assert reference["terms"]["start_time_kind"] == "asap_when_full"
+        assert bool(reference.get("game_reference_only")) == (delivery == "reference")
+        assert "桌内私有称呼" not in json.dumps(reference, ensure_ascii=False)
+    else:
+        assert reference is None
+    assert store.require_game(game.game_id).remaining_seats() == 3
+    if isinstance(store, SQLiteAgentStore):
+        store._connection.close()
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize(("prior_delivery", "confirmed"), [
+    ("delivered", True), ("delivered", False), ("pending", True), ("none", True),
+])
+def test_terminal_reply_preserves_an_independently_confirmed_original_table_signup(tmp_path, backend, prior_delivery,
+                                                                                   confirmed):
+    """只有已送达原桌的明确报名触发补办；初次咨询或未送达时不以终态纠偏推动占席。"""
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "pending-signup.sqlite3")
+    terms = {"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "no_smoking",
+             "start_time_kind": "asap_when_full"}
+    incoming = ("这桌先算我一个，晚上七点半到，打到十点左右。" if confirmed
+                else "这桌几点开？合适的话算我一个。")
+    should_replan = prior_delivery == "delivered" and confirmed
+    redundant = "还在凑，你要我给你留一位吗？" if confirmed else "开场还没定，你几点到合适？"
+    accepted = "给你记上了，还差两位。"
+    with using_clock(lambda: _at("19:05")):
+        game, _ = store.create_game(conversation_id="host", organizer_id="host", organizer_name="牌友",
+                                    requirement=terms, known_players=[], trace_id="seed")
+        read = action_json(objective_status="needs_tool", tool_calls=[{
+            "name": "search_current_games", "arguments": {"lookup_scope": "specific_table", "requirement": terms},
+            "reason": "核对顾客所指原桌",
+        }])
+        if prior_delivery != "none":
+            intro = "无烟杭麻一块的，人齐开，还缺三位。"
+            initial, _, _ = _runtime(store, [read, action_json(objective_status="waiting_user", reply_to_user=intro)],
+                                     [_review(intro, reference_id=game.game_id)])
+            initial.handle_user_message(_message("无烟杭麻一块那桌还缺人吗？", "ask", "19:05"), trace_id="prior")
+            if prior_delivery == "delivered":
+                assert store.claim_assistant_reply_delivery("guest-private", trace_id="prior")
+                assert store.mark_assistant_reply_delivered("guest-private", trace_id="prior")
+        message = _message(incoming, "enrollment", "19:07")
+        early_reply = action_json(objective_status="waiting_user", reply_to_user=redundant, objective_state={
+            "active_game_id": game.game_id, "request_scope": {"kind": "specific_game_choice",
+                "source_message_ids": [message.message_id], "explicit_limits": []},
+        })
+        responses = [read, early_reply]
+        if should_replan:
+            responses.extend([_join_tool(game.game_id), action_json(objective_status="completed", reply_to_user=accepted)])
+        model = StaticAgentClient(responses)
+        verifier = StaticAgentClient([json.dumps({
+            "scope": "direct_now" if confirmed else "unconfirmed", "customer_ref": 3 if confirmed else None,
+            "shop_offer_ref": None,
+        })])
+        reviewer = StaticAgentClient([_review(accepted if should_replan else redundant)])
+        runtime = AgentRuntime(llm_client=model, store=store, participation_authorization_client=verifier,
+                               reply_self_review_enabled=True, reply_self_review_client=reviewer)
+        with using_clock(lambda: _at("19:07")):
+            result = runtime.handle_user_message(message, trace_id="enrollment")
+
+    names = [tool.name for tool in result.tool_results]
+    assert ("pending_same_table_signup" in names) is should_replan
+    assert ("join_game" in names) is should_replan
+    assert result.final_reply == (accepted if should_replan else redundant)
+    assert len(verifier.calls) == (1 if prior_delivery == "delivered" else 0)
+    assert store.require_game(game.game_id).remaining_seats() == (2 if should_replan else 3)
+    assert len(store.games) == 1
+    if isinstance(store, SQLiteAgentStore):
+        store._connection.close()
 
 
 def _offer(store, *, review_id="actual", deliver=True, metadata=None, add_second_match=False, include_proposal_id=True,

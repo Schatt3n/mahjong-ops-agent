@@ -285,11 +285,42 @@ class TaskStore(Protocol):
         """验证同桌当前查询，原子登记这次晚到征询的全部责任联系人。"""
         ...
 
+    def ensure_table_eta_reminder(
+        self, *, game_id: str, arrival_at: datetime, condition: str, sender_id: str, conversation_id: str,
+        trace_id: str, at: datetime,
+    ) -> tuple[ScheduledAgentTask, list[StateTransition]]:
+        """独立登记同桌到店时点的条件提醒，重复请求复用既有安排。"""
+        ...
+
     def resolve_late_arrival_question(
         self, task_id: str, *, sender_id: str, conversation_id: str, decision: str,
         evidence_message_id: str, trace_id: str, at: datetime,
     ) -> tuple[ScheduledAgentTask, list[StateTransition], str]:
         """凭准确送达及本人答复推进行程协商，结论已定时原子登记回告。"""
+        ...
+
+    def ensure_smoke_request(self, **kwargs: Any) -> tuple[dict, list[StateTransition]]:
+        """原子保存烟况代问与回告任务，不修改桌况。"""
+        ...
+
+    def ensure_table_condition_questions(self, **kwargs: Any) -> tuple[list[ScheduledAgentTask], list[StateTransition]]:
+        """锁内核验同桌条件和申请人，原子登记各已报名方的独立问话。"""
+        ...
+
+    def resolve_table_condition_question(
+        self, task_id: str, **kwargs: Any,
+    ) -> tuple[ScheduledAgentTask, list[StateTransition], str]:
+        """按一致同意和本人有权报名，原子提交新桌况、新席和回告。"""
+        ...
+
+    def cancel_table_condition_proposal(
+        self, proposal_id: str, **kwargs: Any,
+    ) -> tuple[ScheduledAgentTask, list[StateTransition]]:
+        """只按原询局人本轮的真实授权撤销同一份提案。"""
+        ...
+
+    def resolve_smoke_question(self, **kwargs: Any) -> tuple[dict, list[StateTransition]]:
+        """凭本人答复推进原烟况征询，只回告原询局人。"""
         ...
 
     def save_participation_deadline(self, **kwargs: Any) -> tuple[ScheduledAgentTask, list[StateTransition]]:
@@ -380,6 +411,16 @@ class TaskStore(Protocol):
         retry_delay_seconds: int = 60, at: datetime | None = None,
     ) -> tuple[ScheduledAgentTask | None, StateTransition | None]:
         """不耗用失败预算地暂停当前领取，保留持久任务意图以待权限或通道恢复。"""
+        ...
+
+    def handoff_scheduled_task_to_owner(
+        self, task_id: str, *, trace_id: str, reason: str, expected_attempts: int, expected_lease_until: datetime,
+    ) -> bool:
+        """停止当前领取的自动执行，保留一条独立店家待办。"""
+        ...
+
+    def acknowledge_scheduled_owner_task(self, task_id: str, *, trace_id: str) -> bool:
+        """仅确认店家已接手该待办，不写入任何客户送达回执。"""
         ...
 
     def upsert_pending_input_fragment(self, **kwargs: Any) -> PendingInputBatch:

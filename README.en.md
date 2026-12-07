@@ -529,7 +529,7 @@ python scripts/run_agent_app.py
 
 This launcher uses `agent-wechat`. In Codex, select **启动棋牌室运营** from the Run menu. On macOS, you can double-click [`启动棋牌室运营.command`](启动棋牌室运营.command) in the repository root in Finder, or run `bash ./启动棋牌室运营.command` from a terminal.
 
-The launcher checks that agent-wechat, the Python main agent, and the Node.js adapter are ready, then prints the console URL. WeChat reuses existing sessions and tries saved device trust from the selected data directory before falling back to QR login. If a scan is needed, the launcher shows the QR code in its own macOS window. After login succeeds, the window closes automatically and the adapter connects. Already-running services can be reused if their configuration passes validation.
+The launcher checks that agent-wechat, the Python main agent, and the Node.js adapter are ready and prints the owner workbench URL. WeChat reuses existing sessions and tries saved device trust from the selected data directory before falling back to QR login. If a scan is needed, the launcher shows the QR code in its own macOS window. The window closes when login succeeds. Once the adapter connects, macOS opens the new owner workbench in Google Chrome. The launcher also opens the workbench when it reuses already-running services that pass configuration checks.
 
 To quit, select **停止棋牌室运营** in Codex, open [`停止棋牌室运营.command`](停止棋牌室运营.command) in Finder, or press `Ctrl-C` in the launch terminal. The launcher shuts down the adapter, main agent, and agent-wechat processes that it started, in that order. Services started separately retain their original lifecycle controls.
 

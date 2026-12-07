@@ -6,6 +6,7 @@ from mahjong_agent_runtime import (
     AgentContextBuilder, InMemoryAgentStore, SQLiteAgentStore, ToolCall, ToolGateway, UserMessage,
 )
 from mahjong_agent_runtime.domains.query_contract import game_query_strategy_contract
+from mahjong_agent_runtime.knowledge.workflows import game_matching_workflow
 
 
 @pytest.fixture(params=['memory', 'sqlite'])
@@ -43,6 +44,17 @@ def test_unknown_need_inventory_reads_and_planning_share_one_strategy_contract(o
     assert not option_store.invite_drafts and not option_store.outbound_message_drafts and not option_store.scheduled_tasks
 
 
+
+def test_named_table_lookup_reuses_unique_verified_match_before_participation():
+    """原桌单一匹配只办结定位，继续报名仍须有本人授权及真实桌况。"""
+    lookup = game_query_strategy_contract()["named_table_lookup"]
+    assert "未截断且只有一条可核实的精确匹配" in lookup
+    assert "复用该局 game_id" in lookup and "不要重复查同一桌" in lookup
+    assert "本人本轮明确报名" in lookup
+    assert "独立授权和当前桌况、容量校验" in lookup
+    assert "适配条件仍冲突或确需确认" in lookup
+
+
 def test_strategy_contract_instances_do_not_share_mutable_consumer_state():
     """审查或生成阶段修改自己的载荷不能污染下一次规划的权威策略。"""
     original = game_query_strategy_contract()
@@ -67,7 +79,7 @@ def test_empty_personal_matching_default_and_reporting_share_the_same_authority(
     assert '用户未拒绝继续服务' in default and 'waiting_user' in default
     assert '不要提议没有执行路径的代联系或提醒' in default
     assert '不套用纯公开盘点、明确不需招募或已有招募委托' in default
-    assert 'empty_personal_matching_default' in planning_contract()['tool_selection_hints']['new_matching_goal']
+    assert 'empty_personal_matching_default' in game_matching_workflow()['guidance']
 
 
 def test_shared_strategy_separates_declined_options_from_nonempty_inventory():

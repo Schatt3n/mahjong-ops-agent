@@ -120,6 +120,7 @@ class SQLiteCustomerStoreMixin:
         requirement: dict[str, Any],
         *,
         exclude_customer_ids: list[str] | None = None,
+        ineligible_customer_ids: set[str] | None = None,
         limit: int = 8,
         sender_id: str | None = None,
         conversation_id: str | None = None,
@@ -132,6 +133,8 @@ class SQLiteCustomerStoreMixin:
         # 无论模型是否重复传入排除列表都必须成立。
         excluded.update(anchor_ids)
         excluded.update(self.task_memory_excluded_customer_ids(conversation_id, anchor_ids))
+        # 续招时已经拒绝的候选不在桌上，只排除本人，不影响其他人的关系匹配。
+        excluded.update(ineligible_customer_ids or ())
         self._expire_stale_games(trace_id="system_lifecycle")
         active_games = [
             game

@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Protocol
 
-from ..models import WaitingDemand, WaitingDemandStatus
+from ..models import ScheduledAgentTask, WaitingDemand, WaitingDemandStatus
 
 
 class WaitingDemandStore(Protocol):
@@ -47,8 +47,10 @@ class WaitingDemandStore(Protocol):
         game_id: str,
         *,
         at: datetime | None = None,
+        delivery_task: ScheduledAgentTask | None = None,
+        trace_id: str = "",
     ) -> WaitingDemand | None:
-        """原子领取候补需求match，防止并发消费者重复处理。"""
+        """原子认领候补和已授权路线的通知任务，防止并发重复或已匹配却丢任务。"""
         ...
 
     def release_waiting_demand_match(self, demand_id: str, game_id: str) -> WaitingDemand | None:

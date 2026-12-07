@@ -76,6 +76,8 @@ def output_contract() -> dict[str, Any]:
                 "optional array of {field,value,role:current|condition|quoted|uncertain,source_message_id}; "
                 "current means a still-applicable user assertion in this task, including prior user turns with their original source_message_id; "
                 "not current_message-only, a lexical match or a desired future state. "
+                "Use the same canonical JSON type for value as the corresponding requirement field. "
+                "For stake_range use {min:number,max:number}; the original wording belongs in the cited message. "
                 "已确认的己方座位数用 seat_count 绑定本人原话，requesting_party.seat_count 和 party_size 为同义字段；桌况总人数使用 known_player_count。"
                 "Optional scope:{call_id:string} binds a fact to one tool call in this action; scope:{game_id:string} binds an existing game. "
                 "For multiple plans with different times, scope every differing field; unscoped facts apply to all calls. "
@@ -144,7 +146,10 @@ def output_contract() -> dict[str, Any]:
             "objective_plan.step_id and tool_calls.call_id are separate namespaces; tool depends_on may reference only call_id values from the same action",
             "missing graph metadata keeps backward-compatible sequential execution; the model cannot mark a tool parallel-safe because that permission comes from ToolGateway",
             "badcase must be null; badcase/eval writes must use record_badcase tool_call",
-            "terminal reply must answer only current_message or an explicitly unresolved confirmation; do not append adjacent active-game facts, shortage, time, or calls to action that the user did not ask for",
+            "Keep terminal replies within current_message or an explicitly unresolved confirmation. "
+            "Omit unrelated active-game facts, shortage, time, and calls to action. An opt-in offer may be added after an empty personal search "
+            "only when planning_contract.game_query_strategy_contract.empty_personal_matching_default allows it. "
+            "Use waiting_user for the offer and wait for customer authorization before executing the offered service.",
             "write the final natural customer reply directly with the same communication intent as objective_status and the pending plan; do not rely on a later wording generation stage",
             "casual-chat replies may use business state for continuity but must not surface that state unless current_message explicitly refers to it",
         ],
@@ -170,7 +175,7 @@ def planning_contract() -> dict[str, Any]:
         ],
         "context_scope": {
             "active_games": (
-                "仅包含当前会话、发送者组织/参与、邀约或候补通知相关局，不是全局局池。"
+                "仅包含当前会话、发送者组织或参与的局，以及本人已收到的邀约或候补通知所关联的局。"
                 "空列表不能证明没有可拼局；全局匹配结论须来自实际 search_current_games 结果。"
             ),
             "requested_inventory_scope": (
@@ -186,24 +191,8 @@ def planning_contract() -> dict[str, Any]:
                 "已明确且未变化的条件默认不复述，包括介绍具体局选项时；只保留真正的新信息、条件差异、"
                 "识别选项所必需的锚点及本目标仍需客户回答的问题。原稿或工具公开字段不产生逐项复述义务。"
                 "未确认或与需求不同的选项条件不能当作已知回声删除，用户明确要求核对时如实回答。"
-                "自然的你打吗、可以不等表达都可用，不绑定唯一句式；偶尔复述准确条件是风格瑕疵，"
+                "自然表达不绑定唯一句式；偶尔复述准确条件是风格瑕疵，"
                 "不等于事实、隐私或执行错误。最终文字与 waiting_user/completed 及计划待办须一致。"
-            ),
-            "new_matching_goal": (
-                "新的撮合/组局目标在条件足以检索时，默认先 search_current_games；"
-                "用户明确排除拼现成局或要求独立新开时，尊重该目标，按新开需求规划，"
-                "不强制检索或推荐现成局，仍须满足写入条件与权限。"
-                "本轮同条件且仍有效的成功查询应复用，不重复。"
-                "默认检索有匹配先提供公开选项；仅查询且无有效找人或组局委托时，可纯告知 completed，也可征询选择 waiting_user；"
-                "已有有效委托按原目标推进，加入仍须确认，实际待答选择保留 waiting_user；检索无匹配或明确独立新开时，"
-                "按 delegation_acceptance 核对原话授权范围；完整寻找协调委托且写入条件足够，应建立或复用待组需求及看板发布责任，"
-                "不重新征询同一服务。create_game 后按真实招募窗口及候选结果决定是否 search_customers/create_invite_drafts，"
-                "没有匹配好友允许由持久群看板责任承接，不强制私聊邀约。只找现成等限制优先，缺项仅问缺项。"
-                "无现成局时先按 game_query_strategy_contract.request_scope_contract 保持原目标范围，"
-                "再决定推进、必要追问或服务提议；"
-                "符合 empty_personal_matching_default 时按其有条件默认征询，不把空查询当成招募授权。"
-                "纯盘点、明确拒绝继续服务或目标已结束时不追加提议。"
-                "已有局的参加、拒绝、协商或状态反馈继续按已有局规则处理，不因此重查局池。"
             ),
             "read_vs_write_preconditions": (
                 "查询与缺项策略引用 game_query_strategy_contract；未知己方人数不阻断只读检索，"
@@ -224,16 +213,6 @@ def planning_contract() -> dict[str, Any]:
                 "同一未完成目标的委托范围与来源也须保留；老板追问条件、空查询或参数纠错不撤销原委托，"
                 "不能因最后一轮是补槽就要求客户重复授权。用户改目标或撤销时再重判。"
                 "保留多值和冲突来源，是否澄清按 game_query_strategy_contract 判断。"
-            ),
-            "attendance_profile_default": (
-                "sender_profile.attendance_preference 来自这位顾客多次实际到店并散场的一致条件。"
-                "熟客只给组局时间而没重复常打条件时，个人查局和已授权组局可沿用其中玩法、档位、烟况；"
-                "在工具参数实际提交这些值，不要求客户重复。当前来话及本任务约束优先；"
-                "没有这份证据、多种选择或真实冲突时保持不确定。组局权限来自本次来话；时长和通知按本次实际约定。"
-            ),
-            "personal_organization_party_default": (
-                "按 game_query_strategy_contract.requesting_party_evidence 判断一席默认和未回答的人数。"
-                "默认成立且授权新开四人桌时按 173，别再追问几个人。"
             ),
             "source_interpretation_consistency": (
                 "同一来源的已知己方人数须贯穿查询和建局：先解释人数角色，再分别投影查询座位与建局参与者，"
@@ -264,7 +243,8 @@ def planning_contract() -> dict[str, Any]:
                 "指定从某时刻玩一段时长可同时传 start_at。完整明确区间按原值提交；部分明确且无法得到完整区间时才澄清。"
                 "读取实际 start_at/end_at 和 next_step_policy.query_window_source；backend_now_plus_4h 是后端默认，"
                 "explicit_interval 是明确起止，explicit_duration 是明确时长。"
-                "默认窗口不代表客户预约或指定开场，不据此占房，也不能回答未经查询的未来或更宽时段；reserve_room 仍须完整参数和真实授权。"
+                "查房回执的起止时刻只说明查询窗口。房态、摘要或待办里即使有相同钟点，也须另核当事人约定或已确认局况才能报开场。"
+                "默认窗口不代表客户预约，不据此占房，也不能回答未经查询的未来或更宽时段；reserve_room 仍须完整参数和真实授权。"
                 "只在未询问房态、仅处理无固定时段组局时可暂不查房，不能据此省略新撮合的现成局检索。"
             ),
             "time_constraint_revision": (
@@ -278,14 +258,9 @@ def planning_contract() -> dict[str, Any]:
                 "时长满足只说明时间算得过来，是否仍可入席、安排等候或更改整桌时间须有实际局况和同意依据。"
                 "结束时间的时段不能修饰前面的另一个钟点；只说能打到晚上不会授权按通宵创建。"
                 "顾客当天多个时段均可时，让一次查询覆盖已知可行的时段；到店上界不意味着只能查这一个钟点。"
-                "人齐开不会自动等到顾客到店。还没选定开场，只能登记可持久限制开场的真实窗口；当前工具表达不了必要界限时，保留组局委托并问一个开场时间，不能把估计到店写成已约开场。"
+                "未选定开场时，仅在后端可落实必要开场界限时登记人齐开。原条件与上一查局窗口有冲突时先核对各自来源，"
+                "只在原话支持时修正临时查询范围。仍无法登记时保留组局委托，提一个可行开场给本人确认。"
                 "已确认的固定时刻须把日期和时区实际写入工具 planned_start_at，不能只存在模型已知事实中。"
-            ),
-            "search_current_games 返回空 + 用户明确表示愿意等": (
-                "调用 register_waiting_demand 登记本次需求；登记只代表等待后续匹配，不代表已经入局。"
-            ),
-            "用户明确表示算了、不打了或不再等待": (
-                "调用 cancel_waiting_demand 取消当前客户拥有的等待需求。"
             ),
             "participation_deadline": (
                 "本人明确给出到点未成就退出的截止条件时，用 set_participation_deadline(game_id,deadline_at)"
@@ -299,7 +274,6 @@ def planning_contract() -> dict[str, Any]:
             "match_found": {
                 "必须": "结合该收件人已明确条件，仅展示新增局况、真实差异和识别选项必要的公开锚点，并征求是否参加；已知且未变的档位、烟况等不必重述。",
                 "禁止": "不得直接调用 join_game，不得替用户确认参加，不得泄露参与者身份或后台过程。",
-                "话术参考": "有个X点X档X烟的三缺一，你要打吗？",
                 "下一步": "本轮以 waiting_user 结束；只有客户后续明确确认，普通用户消息才可调用 join_game。",
             }
         },

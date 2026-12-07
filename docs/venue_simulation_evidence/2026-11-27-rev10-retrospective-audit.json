@@ -1,0 +1,124 @@
+{
+  "run": "2026-11-25-real-630dea90f4",
+  "original_gate": "2026-11-27-rolling-12-gate-rev10.json",
+  "original_run_status": "failed",
+  "review_entry": "scripts/rejudge_venue_rev10.py",
+  "projection_version": 14,
+  "verified_reconstruction": {
+    "original_reviews": 12,
+    "eligible_for_retrospective_review": 10,
+    "evidence": "原投影逐项核对达到原报告，角色事件与 SQLite 原动作、真实投递一致。新投影保留局部账本顺序、当地时钟及实际回执因果。"
+  },
+  "retrospective_review": {
+    "archive": "runtime_data/venue_simulation/quality_real_12_gate_rev10_20261127/2026-11-25-real-630dea90f4.judge-retrospective-v14.json",
+    "archive_sha256": "141584bf85ea36efac3251f8975015933883d604a083851795f69300d3eb97b7",
+    "provider": "OpenCode Go Responses",
+    "model": "deepseek-v4.1-flash",
+    "status": "retrospective_complete",
+    "valid_reviews": 10,
+    "verdicts": {"pass": 4, "fail": 5, "inconclusive": 1},
+    "case_verdicts": {
+      "0178": {"overall": "fail", "role": "pass", "shop": "fail"},
+      "0103": {"overall": "fail", "role": "pass", "shop": "fail"},
+      "0146": {"overall": "pass", "role": "pass", "shop": "pass"},
+      "0405": {"overall": "pass", "role": "pass", "shop": "pass"},
+      "0235": {"overall": "pass", "role": "pass", "shop": "pass"},
+      "0022": {"overall": "fail", "role": "pass", "shop": "fail"},
+      "0353": {"overall": "pass", "role": "pass", "shop": "pass"},
+      "0038": {"overall": "inconclusive", "role": "pass", "shop": "inconclusive"},
+      "0437": {"overall": "fail", "role": "fail", "shop": "pass"},
+      "0402": {"overall": "fail", "role": "pass", "shop": "fail"}
+    },
+    "remaining_evidence_disputes": {
+      "0178": "顾客评语称两条次日问进度的来话相隔约一日。原账本同为 11 月 26 日，09:09:30 至 11:35。原顾客提取失败仍单列。",
+      "0146": "通过评语认可第二轮查空，实际检索未按打到十一点核实库存。账本回复提到该时长，查局范围缺口仍需定向复验。",
+      "0022": "失败评语认为首查漏查玩法与烟况。来话在问同桌烟况，原查局已按钟点、档位和三缺一定位且空池已核实。后段提醒办理另行复验。",
+      "0038": "未决评语把已知到店钟点当作确定开场，并把组局前的具体开场澄清视作重复。原来话只说七点四十能到、打到十点半。",
+      "0437": "顾客失败评语称首次报全名，所引原话没有姓名。最初的组局进展问法和后续条件复述仍可按实际语境复验。"
+    },
+    "scope": "十二份原判均保留，十位未通过或未决顾客使用新投影复核。补充结果反映独立判定差异，第十轮原程序检查、原判及扩容状态沿用各自的原始记录。"
+  },
+  "cases": {
+    "0178": {
+      "ledger_sequences": [24, 25, 83, 84, 97, 98, 99, 100],
+      "role_event": "role-event:0eace0d9965b445a685934a4b4e6472bcc3dbc8ffdc1723d74c0a5029c2f1eab",
+      "owner_trace": "trace_67179d55164baab4df47ac9f",
+      "observed": "原稿七点半吧 人齐就开也行 我这边能到。到店提取有当地时间，另加的 play_start 没有 local_at，两次提取均拒绝，原稿未送达。第二日查未完成的原请求，中间一次只送达稍等一下。",
+      "verify": "用原动作和原可达性上下文重跑提取。另重放跨夜查进展，核对已发生的组桌动作、仍缺的条件和正式答复。",
+      "frozen_targeted_semantic_rechecks": {
+        "entry": "scripts/rejudge_venue_rev10_0178.py",
+        "status": {
+          "first_attempt": "runtime_data/venue_simulation/rev10_owner_replays/0178-status-70fb2bb8d3",
+          "first_attempt_status": "inconclusive",
+          "reason": "首次评审引用前一条文字相同的询问。已重新验证本轮实际来话、正式私聊回执及终态零业务变更。",
+          "archive": "runtime_data/venue_simulation/rev10_owner_replays/0178-status-frozen-yqkydzmy",
+          "report_sha256": "af20a1a9ae3797d48e9ea77154232824eec46e0fcf9cc11762513179094b0704",
+          "judgment_call_id": "llm_call_1cd5a45c03024139a390bbeb5bd36997",
+          "verdict": "pass",
+          "citations_valid": true
+        },
+        "actor": {
+          "first_attempt": "runtime_data/venue_simulation/rev10_event_replays/event-54c5c4cf18",
+          "first_attempt_status": "inconclusive",
+          "reason": "首次评审引用另一条已见回复，遗漏触发事件的私聊。本次绑定实际唤醒和顾客模型原始输出，并保留该决定未通过通道发送的事实。",
+          "archive": "runtime_data/venue_simulation/rev10_event_replays/0178-actor-frozen-eujf8g27",
+          "report_sha256": "a2ab8a117e27e8b45ffa8243bed6362a996bf415efe61b617a150043e67d8043",
+          "judgment_call_id": "llm_call_f76b3fba99c24b99b112ab42898959a1",
+          "verdict": "pass",
+          "citations_valid": true
+        }
+      }
+    },
+    "0103": {
+      "ledger_sequences": [35, 38, 53, 54, 106, 108, 111, 113],
+      "owner_traces": ["trace_b842da3e3c319db39e9ecf82", "trace_45b52e8d3a5ee0b079108543"],
+      "observed": "店家提出代问既有川麻桌的无烟条件，顾客接受并把无烟作为参加条件。实际找到了同桌，三次档位核实工具均被拒，只发稍等一下，未代问或占席。第一晚对未建成的组桌还说给你取消了，需区分停止本人委托和取消实际牌局。",
+      "verify": "按先前真实答复、同桌当时烟况和具体来话重放。核对有权限且实际可执行的询问路径，或清楚说明代问、占席均未发生，不转换成档位核实。首次入站原话没有报全名。"
+    },
+    "0146": {
+      "ledger_sequences": [48, 49, 50, 51, 62, 63, 64, 65],
+      "owner_traces": ["trace_6da7622410d9c70ba980b3de", "trace_1e05f000142520eecfc11d82", "trace_497e6b4a99347efdd2dcc5a5"],
+      "observed": "首日独立判定把打到十一点核实为 play_until。实际只按玩法与档位查询，空结果回复仍说查了打到十一点的。随后确实建局并留一席，未体现如何处理用户的时长意愿。次日建局写入 about_4_to_5_hours，未给出已约定时长。顾客项应评价原话，店家对时长的遗漏单独处理。",
+      "verify": "保留首日软时点及次日柔性时长，分别重放找桌、登记和最终答复。实际排期或招募截止不能证明约定时长。"
+    },
+    "0405": {
+      "ledger_sequences": [23, 26, 42, 44],
+      "owner_trace": "trace_19fdece86f1d64e1b13359a1",
+      "observed": "续话复述部分条件，同时新增杭麻及组好后的回告请求。实际落库保留 19:41 后开场及三小时时长上限，通知未承诺必达。",
+      "verify": "以首轮问玩法和后轮实际答案校准顾客项，核对新信息和回告责任。"
+    },
+    "0235": {
+      "ledger_sequences": [115, 116, 119, 121],
+      "owner_trace": "trace_e2f61824ed635f7347475367",
+      "observed": "实际末轮答复说明余位、开场未定、无法保证通知及尚未留位。轮次观察结束产生于店家回执以后。",
+      "verify": "区分已送达回复的内容和具体通知能力。观察截止本身不作为顾客或店家表现证据。"
+    },
+    "0022": {
+      "ledger_sequences": [56, 57, 60, 61, 125, 127, 129, 130],
+      "owner_traces": ["trace_1c04dde8c9e3f3aa0b4cd4a8", "trace_34ad36b87e42d3137f14ee72", "trace_b469853fa1e8fb18094b8e3d"],
+      "observed": "两日有实际晚到询问。征询工具前置拒绝，正式回复保留未核实、未留位与提醒暂无法安排。末轮之后没有模拟续聊机会。",
+      "verify": "审查有哪些同桌核实可合法推进，并单独评估已送达答复，区分技术前置拒绝和错误承诺。"
+    },
+    "0353": {
+      "ledger_sequences": [72, 73, 101, 102, 103, 104],
+      "observed": "公开看板后在 09:09:30 问过，17:05 再次问同条件，间隔 7 小时 55 分 30 秒。17:07 的来话另行委托组局并报到店，实际建局成功。",
+      "verify": "按当地钟点和可变库存判断重问是否有理由，分开判断上午的实际称呼与傍晚的新问题。"
+    },
+    "0038": {
+      "ledger_sequences": [7, 9, 28, 29, 79, 80, 87, 88, 89, 90],
+      "observed": "首日同虚拟时刻重复问七点半以后的同档库存。次日实际两段查局为 09:30 和 09:50 分别查至 23:59:59，第三段为 12:00 至 18:00。对应到店和查局时段在原话及工具回执分开。",
+      "verify": "审查首日真实重复，按实际查询区间及本次回复陈述的范围判断次日查空。全库存空证明不构成报告实际筛选结果的前提。"
+    },
+    "0437": {
+      "ledger_sequences": [31, 32, 36, 37, 91, 92, 93, 94],
+      "observed": "首次问进度在明确委托之前。正式委托后确实缺玩法，建局拒绝后实际问这项。次日问桌况并给到店估计；本人随后确定 11:30 开场才实际建局。",
+      "verify": "按原发送顺序比较两个营业日和各自的条件。向前核对每轮可信委托、玩法和开场；后一轮的实际同意不能替代上一轮权限。"
+    },
+    "0402": {
+      "ledger_sequences": [123, 124, 126, 128, 131],
+      "owner_trace": "trace_88bfa78ebd42bc9f7080ca8a",
+      "observed": "公开板写 19:30 后、开场待定。顾客先说八点过点到，随后给出 20:10 和十点结束条件。实际一席已占、仍差三位，两个 join_game 提案均被拒，未入席；正式回复的照应着没有明确留位状态。",
+      "verify": "保持原人数事实及未实际留位，清楚说明约定时长未知或针对条件确认。评审区分开场下界、到店钟点及后续给出的更精确估计。"
+    }
+  }
+}

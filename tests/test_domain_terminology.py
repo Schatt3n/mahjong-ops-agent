@@ -71,6 +71,33 @@ def test_opaque_venue_code_is_retrieved_without_invented_semantics() -> None:
     assert "封顶" not in match.term.canonical
 
 
+def test_current_model_request_retrieves_only_relevant_stake_cap_knowledge() -> None:
+    """核对本轮实际下发的档位释义、来源以及跨会话的召回边界。"""
+    store = InMemoryAgentStore()
+    builder = AgentContextBuilder(store, ToolGateway(store))
+    for conversation, text, expected in (
+        ("stake-inquiry", "川麻 10-32 是什么档位？", True),
+        ("full-width-stake", "川麻１０－３２是什么档位？", True),
+        ("different-stake", "川麻 110-320 是什么档位？", False),
+        ("longer-number-code", "川麻 10-32-64 是什么档位？", False),
+        ("unrelated", "晚上好", False),
+    ):
+        built = builder.build(
+            UserMessage(conversation_id=conversation, sender_id="customer", sender_name="顾客", text=text),
+            trace_id=conversation,
+        )
+        packed = json.loads(built.messages[-1]["content"])
+        terms = {term["term_id"]: term for term in packed["domain_terminology"]}
+        assert ("stake_cap_10_32" in terms) is expected
+        assert ("stake_cap_10_32" in built.audit["domain_terminology_term_ids"]) is expected
+        assert not packed["turn_tool_evidence"] and not packed["active_games"]
+        if expected:
+            recalled = terms["stake_cap_10_32"]
+            assert recalled["canonical"] == {"base_stake": 10, "cap_score": 32, "stake": "10-32", "stake_label": "10-32"}
+            assert recalled["source"] == "legacy_system_prompt"
+            assert "examples" not in recalled
+
+
 def test_national_standard_name_uses_existing_game_catalog_identifier() -> None:
     term = default_terminology_repository().first_match("有国标1块人齐开的局吗", categories={"game_type"})
     assert term is not None

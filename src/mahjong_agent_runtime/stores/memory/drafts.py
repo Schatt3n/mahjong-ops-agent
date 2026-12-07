@@ -6,7 +6,8 @@ from __future__ import annotations
 
 from typing import Any
 from ...domains.invitation_policy import (
-    claim_manual_invite, finalize_manual_invite, has_manual_invite_claim, invite_creation_metadata, invite_duration_terms,
+    claim_manual_invite, declined_current_invite_customer_ids, finalize_manual_invite, has_manual_invite_claim,
+    invite_creation_metadata, invite_duration_terms,
     validate_claimed_seat_reply,
 )
 from ...domains.recruitment_options import validate_reported_withdrawal
@@ -35,8 +36,9 @@ from ...domains import (
     resolve_full_game_commitments,
 )
 from ...domains.game_participants import (
-    participation_table_terms, validate_current_participation_terms, validate_game_accepts_confirmation,
-    validate_late_participation,
+    TABLE_GROUP_DEPARTURE_SOURCE, confirmed_candidate_seat_members, participation_table_terms, validate_booked_withdrawal,
+    validate_current_participation_terms, validate_game_accepts_confirmation,
+    validate_group_departure_reply, validate_late_participation,
 )
 from ...domains.full_table_notice import full_table_notice_tasks
 
@@ -44,6 +46,11 @@ class InMemoryDraftsStoreMixin:
     """从兼容性存储中提取的后端特定操作。"""
 
     __slots__ = ()
+
+    def invite_drafts_for_game(self, game_id: str) -> list[InviteDraft]:
+        """按局读取开放及已关闭邀约，供续招和草稿校验使用。"""
+        with self._lock:
+            return [draft for draft in self.invite_drafts.values() if draft.game_id == game_id]
 
     def create_invite_drafts(
         self,
@@ -74,14 +81,17 @@ class InMemoryDraftsStoreMixin:
                 raise ValueError("every invitation requires customer_id")
             if len(requested_customer_ids) != len(set(requested_customer_ids)):
                 raise ValueError("duplicate customer_id in invitation request")
-            open_customer_ids = {
-                draft.customer_id
-                for draft in self.invite_drafts.values()
-                if draft.game_id == game_id and draft.status in OPEN_INVITE_STATUSES
-            }
+            game_drafts = self.invite_drafts_for_game(game_id)
+            open_customer_ids = {draft.customer_id for draft in game_drafts if draft.status in OPEN_INVITE_STATUSES}
             duplicated = sorted(open_customer_ids.intersection(requested_customer_ids))
             if duplicated:
                 raise ValueError(f"customer already has an open invitation for this game: {','.join(duplicated)}")
+            # 和插入共用写锁，避免候选查询后才落库的拒邀或退群被旧候选名单覆盖。
+            if declined_current_invite_customer_ids(self, game, game_drafts).intersection(requested_customer_ids):
+                raise ValueError(
+                    "candidate already declined this game's current invitation terms or opted out of this table; "
+                    "search remaining candidates"
+                )
             transitions: list[StateTransition] = []
             if game.status == GameStatus.FORMING:
                 old = game.status.value
@@ -263,9 +273,12 @@ class InMemoryDraftsStoreMixin:
         reported_by: tuple[str, str] | None = None,
         protect_claimed_seat: bool = False,
         schedule_full_table_notice: bool = False,
+        full_table_notice_for_joiner: bool = True,
         expected_participation_terms: dict[str, Any] | None = None,
+        booked_withdrawal_authorization: dict[str, Any] | None = None,
+        verified_group_departure: bool = False,
     ) -> tuple[Game, list[StateTransition]]:
-        """原子记录回复，按调用者选定的策略重核占席授权并保护已占席位。"""
+        """原子记录回复，按调用者选定的策略重核占席与退席授权。"""
         with self._lock:
             game = self.require_game(game_id)
             if game.actual_started_at is not None:
@@ -277,8 +290,12 @@ class InMemoryDraftsStoreMixin:
             normalized_status = status.strip()
             normalized_seat_count = max(1, min(4, int(seat_count or 1)))
             existing_participant = next((item for item in game.participants if item.customer_id == customer_id), None)
+            if verified_group_departure:
+                validate_group_departure_reply(existing_participant, normalized_status, normalized_seat_count,
+                                               reported_by=reported_by)
             if protect_claimed_seat:
                 validate_claimed_seat_reply(existing_participant, normalized_status)
+            validate_booked_withdrawal(self, game, existing_participant, normalized_status, booked_withdrawal_authorization)
             if normalized_status in CONFIRMED_CANDIDATE_STATUSES:
                 validate_game_accepts_confirmation(game)
                 validate_late_participation(self, game, customer_id=customer_id, seat_count=normalized_seat_count)
@@ -304,6 +321,9 @@ class InMemoryDraftsStoreMixin:
                         f"seat capacity exceeded for game {game_id}: requested={normalized_seat_count}, "
                         f"available={available_seats}"
                     )
+                known_members, anonymous_seats = confirmed_candidate_seat_members(
+                    customer_id=customer_id, seat_count=normalized_seat_count, existing_participant=existing_participant,
+                )
             for draft in self.invite_drafts.values():
                 if draft.game_id == game_id and draft.customer_id == customer_id:
                     old = draft.status.value
@@ -320,6 +340,8 @@ class InMemoryDraftsStoreMixin:
                             source="candidate_reply",
                             registered_by_customer_id=customer_id,
                             seat_count=normalized_seat_count,
+                            known_member_ids=known_members,
+                            anonymous_seat_count=anonymous_seats,
                         )
                     )
                     transitions.append(
@@ -336,7 +358,11 @@ class InMemoryDraftsStoreMixin:
                     old_status = existing_participant.status
                     old_seat_count = max(1, int(existing_participant.seat_count))
                     existing_participant.status = "confirmed"
+                    if existing_participant.source == TABLE_GROUP_DEPARTURE_SOURCE:
+                        existing_participant.source = "candidate_reply"
                     existing_participant.seat_count = normalized_seat_count
+                    existing_participant.known_member_ids = known_members
+                    existing_participant.anonymous_seat_count = anonymous_seats
                     if old_status != existing_participant.status or old_seat_count != normalized_seat_count:
                         transitions.append(
                             StateTransition(
@@ -353,6 +379,8 @@ class InMemoryDraftsStoreMixin:
                 old_seat_count = max(1, int(existing_participant.seat_count))
                 existing_participant.status = normalized_status
                 existing_participant.seat_count = normalized_seat_count
+                if verified_group_departure:
+                    existing_participant.source = TABLE_GROUP_DEPARTURE_SOURCE
                 if old_status != existing_participant.status or old_seat_count != normalized_seat_count:
                     transitions.append(
                         StateTransition(
@@ -360,7 +388,7 @@ class InMemoryDraftsStoreMixin:
                             f"{game.game_id}:{customer_id}",
                             f"{old_status}:seats={old_seat_count}",
                             f"{existing_participant.status}:seats={normalized_seat_count}",
-                            "record_candidate_reply",
+                            TABLE_GROUP_DEPARTURE_SOURCE if verified_group_departure else "record_candidate_reply",
                             trace_id,
                         )
                     )
@@ -381,7 +409,10 @@ class InMemoryDraftsStoreMixin:
                 )
                 transitions.extend(resolution.transitions)
                 if schedule_full_table_notice:
-                    for task in full_table_notice_tasks(self, game, filled_by=customer_id, at=now()):
+                    for task in full_table_notice_tasks(
+                        self, game, filled_by=customer_id, at=now(), trace_id=trace_id,
+                        notify_filled_by=full_table_notice_for_joiner,
+                    ):
                         if task.task_id not in self.scheduled_tasks:
                             self.scheduled_tasks[task.task_id] = task
                             transitions.append(StateTransition("scheduled_agent_task", task.task_id, None, "pending",
@@ -403,6 +434,7 @@ class InMemoryDraftsStoreMixin:
         seat_count: int = 1,
         trace_id: str,
         schedule_full_table_notice: bool = False,
+        full_table_notice_for_joiner: bool = True,
         expected_participation_terms: dict[str, Any] | None = None,
     ) -> tuple[Game, list[StateTransition]]:
         """通过参与者状态机记录显式加入，授权依据随同席位事务核对。"""
@@ -415,5 +447,6 @@ class InMemoryDraftsStoreMixin:
             seat_count=seat_count,
             trace_id=trace_id,
             schedule_full_table_notice=schedule_full_table_notice,
+            full_table_notice_for_joiner=full_table_notice_for_joiner,
             expected_participation_terms=expected_participation_terms,
         )

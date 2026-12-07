@@ -123,7 +123,7 @@ def test_v6_timer_quotes_delivered_board_even_after_group_history_crowding(tmp_p
             requirement={"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
                          "start_time_kind": "asap_when_full"})
     board, = channel.publish_board(trace_id="v6-delivery", sent_at=board_at)["archive_outputs"]
-    assert "红中 2～3元 烟况待定 173" in board["text"]
+    assert "红中 2到3块 烟况待定 173" in board["text"]
     for index in range(8):
         receipt_at = board_at + timedelta(seconds=index + 1)
         with using_clock(lambda: receipt_at):

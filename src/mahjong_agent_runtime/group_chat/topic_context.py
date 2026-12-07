@@ -4,8 +4,26 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from ..models import Game
 from .projections import public_group_game_summary
 from .topic_models import PUBLIC_TOPIC_FIELDS, validate_public_topic_summary
+
+
+GROUP_TABLE_REPLY = 'group_table_reply'
+
+
+def group_table_reply_reference(store, *, channel, room_id, conversation_id, message_id, at):
+    """仅识别精确同群且已经交付的店家桌况回复，不接受索引的跨会话回退。"""
+    if not all(isinstance(value, str) and value for value in (channel, room_id, conversation_id, message_id)):
+        return None
+    reference = store.resolve_message_reference(conversation_id=conversation_id, message_id=message_id)
+    if (reference is None or reference.business_ref_type != GROUP_TABLE_REPLY or not reference.business_ref_id
+            or reference.message_id != message_id or reference.conversation_id != conversation_id
+            or reference.channel != channel or reference.recipient_id != room_id
+            or reference.metadata.get('room_id') != room_id or not reference.text.strip()
+            or reference.metadata.get('reference_role') != 'transport_response' or reference.created_at > at):
+        return None
+    return reference
 
 
 def verified_topic_message(store, message):
@@ -121,28 +139,89 @@ def _own_goal_sources(store, record, selected, at):
     return ordered[-6:], games
 
 
-def _verified_board_target(store, record):
-    """用路由留存的同群快照还原编号，再读取本桌现状；快照版本从不随重放改变。"""
+def _verified_board_target(store, record, *, require_delivered=False, exact_game_id=None, require_sole_quote=False):
+    """从路由记录复核当时的快照。只有回复审查可用同轮唯一实查结果补足缺失引用。"""
     classification = record['classification']
     reference = classification.get('board_reference')
     source = (classification.get('routing_audit') or {}).get('board_source') or {}
-    if not isinstance(reference, dict) or source.get('reference_status') not in {'quoted', 'latest'}:
+    if source.get('reference_status') not in {'quoted', 'latest'}:
         return None
-    snapshot_id, display_no = reference.get('snapshot_id'), reference.get('display_no')
-    if not snapshot_id or snapshot_id != source.get('snapshot_id') or type(display_no) is not int:
+    snapshot_id = source.get('snapshot_id')
+    if not snapshot_id:
+        return None
+    if reference is None:
+        if exact_game_id is None or 'board_reference' in classification:
+            return None
+        display_no = None
+    elif isinstance(reference, dict) and reference.get('snapshot_id') == snapshot_id and type(reference.get('display_no')) is int:
+        display_no = reference['display_no']
+    else:
         return None
     snapshot = store.get_board_snapshot(snapshot_id)
     if snapshot is None or snapshot.room_id != record['room_id']:
         return None
-    item = next((item for item in snapshot.items if item.item_no == display_no), None)
-    if item is None:
+    if require_delivered and (not snapshot.external_message_id
+            or snapshot.external_message_id != source.get('board_message_id')
+            or snapshot.created_at > datetime.fromisoformat(record['sent_at'])):
+        return None
+    if require_sole_quote:
+        inbound = ((classification.get('audit') or {}).get('input') or {}).get('message') or {}
+        if (classification.get('intent') != 'query' or source['reference_status'] != 'quoted'
+                or len(snapshot.items) != 1 or inbound.get('quoted_message_id') != snapshot.external_message_id
+                or inbound.get('message_id') != record['message_id']):
+            return None
+    items = [item for item in snapshot.items
+             if (item.item_no == display_no if display_no is not None else item.game_id == exact_game_id)]
+    if len(items) != 1:
+        return None
+    item, = items
+    if exact_game_id is not None and item.game_id != exact_game_id:
         return None
     try:
         game = store.require_game(item.game_id)
     except (KeyError, ValueError):
         game = None
-    return {'snapshot_id': snapshot_id, 'display_no': display_no, 'reference_status': source['reference_status'],
+    return {'snapshot_id': snapshot_id, 'display_no': item.item_no, 'reference_status': source['reference_status'],
             'game': public_group_game_summary(game) if game is not None else {'status': 'missing'}}
+
+
+def verified_group_board_reply_game_id(store, message, *, exact_game_id=None):
+    """核实原桌来自同群已送达的看板。没有查局时只接受实际引用、且已选定的单桌快照。"""
+    metadata = message.metadata or {}
+    if (metadata.get('source') != 'group' or metadata.get('internal_event') or metadata.get('system_trigger')
+            or metadata.get('input_source') == 'system_trigger'):
+        return None
+    record = verified_topic_message(store, message)
+    if (record is None or metadata.get('room_id') != record['room_id']
+            or message.conversation_id != f"group:{record['room_id']}:customer:{record['customer_id']}"):
+        return None
+    target = _verified_board_target(store, record, require_delivered=True, exact_game_id=exact_game_id,
+                                    require_sole_quote=exact_game_id is None)
+    return target['game'].get('game_id') if target else None
+
+
+def verified_group_reply_table(store, message) -> Game | None:
+    """按本条原始引文读取原局当前状态。识别此桌仅供答复使用，不授予报名或改局权限。"""
+    metadata = message.metadata or {}
+    quoted_id = metadata.get('group_table_reply_quote_id')
+    if (not quoted_id or metadata.get('source') != 'group' or metadata.get('internal_event')
+            or metadata.get('system_trigger') or metadata.get('input_source') == 'system_trigger'):
+        return None
+    record = verified_topic_message(store, message)
+    if (record is None or metadata.get('room_id') != record['room_id']
+            or message.conversation_id != f"group:{record['room_id']}:customer:{record['customer_id']}"):
+        return None
+    inbound = ((record['classification'].get('audit') or {}).get('input') or {}).get('message') or {}
+    if inbound.get('quoted_message_id') != quoted_id or inbound.get('message_id') != message.message_id:
+        return None
+    reference = group_table_reply_reference(store, channel=record['channel'], room_id=record['room_id'],
+        conversation_id=metadata.get('source_conversation_id'), message_id=quoted_id, at=message.sent_at)
+    if reference is not None:
+        try:
+            return store.require_game(reference.business_ref_id)
+        except (KeyError, ValueError):
+            return None
+    return None
 
 
 def verified_board_claim_reference(store, message):
@@ -186,4 +265,7 @@ def topic_context_projection(store, message):
             '明确报名时按本条原话的个人条件查询并核对同一个game_id，仍须真实工具权限和落库。'
             '这一桌满了、已不可用或条件不合时，说明或澄清；没有新的明确同意，不得替客户选另一桌。'
         )
+    if quoted_table := verified_group_reply_table(store, message):
+        context['quoted_table_reply'] = public_group_game_summary(quoted_table)
+        context['contract'] += 'quoted_table_reply是这条来话实际引用的店家回复所指同一桌的当前公开局况。历史看板只定位原桌，席位以当前状态为准。'
     return context

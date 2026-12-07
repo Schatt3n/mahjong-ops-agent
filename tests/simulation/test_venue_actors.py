@@ -13,6 +13,7 @@ import pytest
 from mahjong_agent_runtime.llm import AgentLLMConfig, OpenAICompatibleAgentClient
 
 from . import venue_actors
+from .venue_actor_availability import ActorAvailability, parse_availability_claims
 from .venue_actors import ActorContext, FamiliarShop, MockActor, ModelActor, SemanticJudge, generate_personas, read_personas, write_personas
 
 
@@ -1013,10 +1014,12 @@ def test_archived_duration_replan_gets_a_feasible_private_budget_without_relaxin
     duration_after = ({"kind": "play_duration", "quote": commitment, "local_date": "2026-11-25", "minimum_hours": 4}
         if hard_four_hours else {"kind": "play_until", "quote": "最晚十一点得走", "local_date": "2026-11-25",
                                  "local_at": "2026-11-25T23:00:00+08:00"})
+    replanned_claims = json.dumps({"claims": [arrival_after, duration_after]}, ensure_ascii=False)
+    outputs = (first, json.dumps({"claims": [arrival, duration]}, ensure_ascii=False), replanned, replanned_claims)
+    if hard_four_hours:
+        outputs += (replanned, replanned_claims)
     captured = []
-    result = ModelActor(_client((first, json.dumps({"claims": [arrival, duration]}, ensure_ascii=False), replanned,
-        json.dumps({"claims": [arrival_after, duration_after]}, ensure_ascii=False)), captured)).decide(
-            context, trace_id="archived-0103-duration-budget")
+    result = ModelActor(_client(outputs, captured)).decide(context, trace_id="archived-0103-duration-budget")
 
     correction = captured[2]["messages"]
     assert "本人实际能打多久要在可用时间内" in correction[-2]["content"]
@@ -1027,6 +1030,7 @@ def test_archived_duration_replan_gets_a_feasible_private_budget_without_relaxin
     assert result.prior_attempts[0]["raw"] == first
     if hard_four_hours:
         assert result.status == "invalid" and result.action is None and "最少打牌时长" in result.error
+        assert len(captured) == 6 and len(result.prior_attempts) == 2
     else:
         assert result.status == "valid" and commitment in result.action.text
         assert result.availability_reviews[-1]["conflict"] is None
@@ -1048,9 +1052,11 @@ def test_archived_daypart_replan_keeps_the_actual_qualified_clock(daypart, clock
     corrected = json.dumps({"action": "send", "text": actual_text}, ensure_ascii=False)
     extracted = json.dumps({"claims": [{"kind": "arrival", "quote": f"我今天{daypart}十点以后能到",
         "local_date": "2026-11-26", "local_at": f"2026-11-26T{clock}:00+08:00"}]}, ensure_ascii=False)
+    outputs = (first, ungrounded, corrected, extracted)
+    if expected == "invalid":
+        outputs += (corrected, extracted)
     captured = []
-    result = ModelActor(_client((first, ungrounded, corrected, extracted), captured)).decide(
-        context, trace_id="archived-0038-actual-clock")
+    result = ModelActor(_client(outputs, captured)).decide(context, trace_id="archived-0038-actual-clock")
     assert result.status == expected and result.availability_reviews[0]["conflict"]
     assert result.availability_reviews[-1]["claims"][0]["local_at"] == f"2026-11-26T{clock}:00+08:00"
     assert "local_now 供日期和原话时段消歧，不是这个人声称的到店时刻" in captured[1]["messages"][0]["content"]
@@ -1079,6 +1085,175 @@ def test_broad_daypart_visit_has_no_invented_clock_and_still_needs_a_possible_vi
     assert "local_at" not in result.availability_reviews[0]["claims"][0]
 
 
+
+@pytest.mark.parametrize("repairs_clock", [True, False])
+def test_invalid_clockless_opening_mode_retries_unchanged_actor_draft_once(repairs_clock):
+    """第十轮0178的真实原稿里，明确到店和人齐开应由提取器分开判断。"""
+    person = generate_personas(43, count=1)[0]
+    receipt = {"message_id": "ask-arrival", "kind": "private", "sender_id": OWNER,
+               "recipient_id": person.sender_id, "text": "你几点能到？", "sent_at": "2026-11-25T17:59:00+08:00"}
+    evt = _event("delivered", can_arrive=True, event_condition="ordinary_day",
+        earliest_arrival="2026-11-25T18:19:00+08:00", free_from="2026-11-25T09:00:00+08:00",
+        free_until="2026-11-25T22:00:00+08:00")
+    evt["caused_by"] = receipt["message_id"]
+    context = ActorContext(person, NOW, history=(receipt,), events=(evt,))
+    draft = "七点半吧 人齐就开也行 我这边能到"
+    raw_action = json.dumps({"action": "send", "text": draft, "kind": "private", "recipient_id": OWNER}, ensure_ascii=False)
+    arrival = {"kind": "arrival", "quote": "七点半吧", "local_date": "2026-11-25", "local_at": "2026-11-25T19:30:00+08:00"}
+    bad = {"kind": "play_start", "quote": "人齐就开也行", "local_date": "2026-11-25", "approximate": True}
+    malformed = json.dumps({"claims": [arrival, bad]}, ensure_ascii=False)
+    corrected = json.dumps({"claims": [arrival]}, ensure_ascii=False)
+    captured = []
+    result = ModelActor(_client((raw_action, malformed, corrected if repairs_clock else malformed), captured)).decide(
+        context, trace_id="rev10-0178-clockless-opening-mode")
+    assert len(captured) == 3 and len(result.availability_reviews) == 2
+    assert result.availability_reviews[0]["raw"] == malformed
+    assert result.availability_reviews[0]["error"] == "availability clock assertion requires its own local_at timestamp"
+    assert "省略 play_start" in captured[2]["messages"][-2]["content"]
+    assert json.loads(captured[2]["messages"][1]["content"])["draft"] == draft
+    if repairs_clock:
+        assert result.status == "valid" and result.action.text == draft
+        assert result.availability_reviews[1]["claims"] == [arrival]
+    else:
+        assert result.status == "invalid" and result.action is None
+        assert result.availability_reviews[1]["raw"] == malformed
+
+
+@pytest.mark.parametrize(("free_until", "fits"), [
+    ("2026-11-26T21:30:00+08:00", False), ("2026-11-27T02:00:00+08:00", True),
+])
+def test_rev11_0146_repairs_overnight_claim_dates_then_checks_the_current_session(free_until, fits):
+    """晚场真实来话可消歧，日期修复仍须校对晚场日程并保留原稿。"""
+    person = generate_personas(43, count=1)[0]
+    now = "2026-11-26T09:07:00+08:00"
+    receipt = {"message_id": "night-table-offer", "kind": "private", "sender_id": OWNER,
+               "recipient_id": person.sender_id, "sent_at": "2026-11-26T09:05:00+08:00",
+               "text": "今晚红中两块三块底现在没有能搭的现成局诶，要不我帮你组一桌？"}
+    prior = {"message_id": "night-table-request", "kind": "private", "sender_id": person.sender_id,
+             "recipient_id": OWNER, "sent_at": "2026-11-26T09:05:00+08:00",
+             "text": "老板 红中两块三块底的 今晚有合适的局吗 我能打到九点半"}
+    event = {**_event("delivered", can_arrive=True, event_condition="ordinary_day", work_status="leave",
+                      free_from="2026-11-26T09:00:00+08:00", free_until=free_until, travel_minutes=14),
+             "at": now, "caused_by": receipt["message_id"]}
+    context = ActorContext(person, now, history=(prior, receipt), events=(event,))
+    draft = "组吧 红中两块三块底 我九点半左右到 打到一点"
+    initial = json.dumps({"action": "send", "text": draft, "kind": "private", "recipient_id": OWNER}, ensure_ascii=False)
+    arrival = {"kind": "arrival", "quote": "我九点半左右到", "local_date": "2026-11-26",
+               "local_at": "2026-11-26T21:30:00+08:00", "approximate": True}
+    end = {"kind": "play_until", "quote": "打到一点", "local_date": "2026-11-26",
+           "local_at": "2026-11-27T01:00:00+08:00"}
+    bad = json.dumps({"claims": [arrival, end]}, ensure_ascii=False)
+    corrected_end = end | {"local_date": "2026-11-27", "session_start_local_date": "2026-11-26"}
+    fixed = json.dumps({"claims": [arrival, corrected_end]}, ensure_ascii=False)
+    revised = '{"action":"send","text":"我今晚最晚九点半得走，今天先不组了。"}'
+    outputs = (initial, bad, fixed) if fits else (initial, bad, fixed, revised, '{"claims":[]}')
+    captured = []
+    result = ModelActor(_client(outputs, captured)).decide(context, trace_id="rev11-0146-overnight-clock")
+    first, checked, *later = result.availability_reviews
+    assert result.status == "valid" and len(captured) == len(outputs)
+    assert first["raw"] == bad and first["error"] == "availability timestamp must match its stated local date"
+    assert checked["claims"] == [arrival, corrected_end]
+    assert json.loads(captured[1]["messages"][-1]["content"]) == {
+        "draft": draft, "local_now": now, "received_text": receipt["text"],
+    }
+    retry = captured[2]["messages"]
+    assert "session_start_local_date" in retry[-2]["content"] and "不猜具体时间" in retry[-2]["content"]
+    assert json.loads(retry[1]["content"])["draft"] == draft
+    if fits:
+        assert checked["conflict"] is None and result.action.text == draft and not result.prior_attempts
+    else:
+        assert "本人打到的时刻超出当前日程" in checked["conflict"]
+        assert later[0]["conflict"] is None and result.action.text == json.loads(revised)["text"]
+        assert result.prior_attempts[0]["raw"] == initial
+        assert json.loads(captured[3]["messages"][-1]["content"])["latest_play_until"] == free_until
+        replan_prompt = captured[3]["messages"][-2]["content"]
+        assert "到店或开打须早于这个时刻" in replan_prompt and "才给新方案，否则可以等" in replan_prompt
+        assert "同一晚结束则省略 session_start_local_date" in retry[-2]["content"]
+
+
+def test_overnight_claim_session_anchor_preserves_unrelated_future_schedule():
+    """单独明晚的场次仍由那天日程检查，跨午夜关联不得落在本场或跳过一日。"""
+    from datetime import datetime
+
+    now = datetime.fromisoformat("2026-11-26T09:07:00+08:00")
+    calendared = ActorAvailability(now, now.replace(hour=9, minute=0), now.replace(hour=21, minute=30),
+                                   True, None, False)
+    future = {"kind": "play_until", "quote": "明晚那场我打到一点", "local_date": "2026-11-28",
+              "local_at": "2026-11-28T01:00:00+08:00", "session_start_local_date": "2026-11-27"}
+    parsed = parse_availability_claims(json.dumps({"claims": [future]}), text=future["quote"], local_now=now)
+    assert calendared.check_claims(parsed) is None
+    for value in ("2026-11-26", "2026-11-28", "20261127"):
+        with pytest.raises(ValueError, match="day after its session start"):
+            parse_availability_claims(json.dumps({"claims": [future | {"session_start_local_date": value}]}),
+                                      text=future["quote"], local_now=now)
+    ambiguous = {"kind": "visit", "quote": "我九点半左右到", "local_date": "2026-11-26"}
+    parsed = parse_availability_claims(json.dumps({"claims": [ambiguous]}),
+                                      text="我九点半左右到，打到一点", local_now=now)
+    assert calendared.check_claims(parsed) is None and "local_at" not in parsed[0]
+
+
+@pytest.mark.parametrize("outcome", ["earlier_plan", "repeated_conflict", "deadline", "malformed_second"])
+def test_rev11_0146_two_confirmed_conflicts_allow_one_more_role_decision(monkeypatch, outcome):
+    """两份失败原稿及真实提取均保留，最后的新决定仍须独立核对。"""
+    now = "2026-11-26T09:07:00+08:00"
+    person = generate_personas(43, count=1)[0]
+    receipt = {"message_id": "actual-evening-offer", "sender_id": OWNER, "recipient_id": person.sender_id,
+               "kind": "private", "sent_at": "2026-11-26T09:05:00+08:00",
+               "text": "今晚红中两块三块底现在没有能搭的现成局诶，要不我帮你组一桌？"}
+    event = {**_event("delivered", can_arrive=True, free_from="2026-11-26T09:00:00+08:00",
+                      earliest_arrival="2026-11-26T09:21:00+08:00", free_until="2026-11-26T21:30:00+08:00"),
+             "at": now, "caused_by": receipt["message_id"]}
+    context = ActorContext(person, now, history=(receipt,), events=(event,))
+    first = '{"action":"send","text":"组吧 红中两块三块底 我九点半左右到 打到一点","kind":"private","recipient_id":"simulation-agent"}'
+    second = '{"action":"send","text":"组吧 红中两块三块底 我九点半到 最晚打到九点半？","kind":"private","recipient_id":"simulation-agent"}'
+    third = '{"action":"send","text":"组吧 红中两块三块底 我今晚九点左右到 最晚打到九点半","kind":"private","recipient_id":"simulation-agent"}'
+    first_claims = ('{"claims":[{"kind":"arrival","quote":"我九点半左右到","local_date":"2026-11-26",'
+                    '"local_at":"2026-11-26T21:30:00+08:00","approximate":true},{"kind":"play_until","quote":"打到一点",'
+                    '"local_date":"2026-11-27","local_at":"2026-11-27T01:00:00+08:00","session_start_local_date":"2026-11-26"}]}')
+    second_claims = ('{"claims":[{"kind":"arrival","quote":"我九点半到","local_date":"2026-11-26",'
+                     '"local_at":"2026-11-26T21:30:00+08:00"},{"kind":"play_until","quote":"最晚打到九点半？",'
+                     '"local_date":"2026-11-27","local_at":"2026-11-27T09:30:00+08:00","session_start_local_date":"2026-11-26"}]}')
+    third_claims = ('{"claims":[{"kind":"arrival","quote":"我今晚九点左右到","local_date":"2026-11-26",'
+                    '"local_at":"2026-11-26T21:00:00+08:00","approximate":true},{"kind":"play_until","quote":"最晚打到九点半",'
+                    '"local_date":"2026-11-26","local_at":"2026-11-26T21:30:00+08:00"}]}')
+    outputs = (first, first_claims, second, second_claims)
+    if outcome == "earlier_plan":
+        outputs += (third, third_claims)
+    elif outcome == "repeated_conflict":
+        outputs += (second, second_claims)
+    elif outcome == "malformed_second":
+        outputs = (first, first_claims, second, "{}", "{}")
+    else:
+        clock = iter((0, 1, 2, 3, 35))
+        monkeypatch.setattr(venue_actors, "monotonic", lambda: next(clock))
+    captured = []
+    result = ModelActor(_client(outputs, captured)).decide(context, trace_id="rev11-0146-three-actual-decisions")
+    assert len(captured) == len(outputs)
+    assert result.context["delivery"]["message_id"] == receipt["message_id"]
+    assert result.prior_attempts[0]["raw"] == first and result.prior_attempts[0]["response_source"]["http_response_complete"]
+    if outcome in {"malformed_second", "deadline"}:
+        assert result.status == "invalid" and result.action is None and len(result.prior_attempts) == 1
+        assert result.availability_reviews[-1].get("error" if outcome == "malformed_second" else "conflict")
+        return
+    assert [item["raw"] for item in result.prior_attempts] == [first, second]
+    assert [item["step_index"] for item in result.availability_reviews] == [2, 4, 6]
+    assert all(item["response_source"]["http_response_complete"] for item in result.availability_reviews)
+    assert [item["conflict"] for item in result.availability_reviews[:2]] == [item["error"] for item in result.prior_attempts]
+    final_replan = captured[4]["messages"]
+    assert json.loads(final_replan[1]["content"])["delivery"]["message_id"] == receipt["message_id"]
+    final_feedback = json.loads(final_replan[-1]["content"])
+    assert final_feedback["previous_output"] == second
+    assert final_feedback["earlier_availability_rejection"] == {
+        "previous_output": first, "availability_conflict": result.prior_attempts[0]["error"],
+    }
+    if outcome == "earlier_plan":
+        assert result.status == "valid" and result.raw == third and result.response_source["step_index"] == 5
+        assert result.availability_reviews[-1]["conflict"] is None
+    else:
+        assert result.status == "invalid" and result.action is None and result.raw == second
+        assert result.availability_reviews[-1]["conflict"] == result.error
+
+
 def test_physical_arrival_requires_current_world_and_uses_one_bounded_correction():
     captured = []
     context = ActorContext(generate_personas(43, count=1)[0], NOW, events=(_event("arrival",
@@ -1089,6 +1264,27 @@ def test_physical_arrival_requires_current_world_and_uses_one_bounded_correction
     assert len(captured) == 2 and result.status == "invalid" and result.action is None
     assert len(result.availability_reviews) == 2 and all(row["conflict"] for row in result.availability_reviews)
 
+
+
+@pytest.mark.parametrize(("earliest", "expected"), [("17:53", "arrive"), ("18:25", "wait")])
+def test_arrival_decision_checks_confirmed_trip_feasibility_and_keeps_model_choice(earliest, expected):
+    """相同已送达确认，行程来不及时拒绝签到，由模型另选实际动作。"""
+    person = generate_personas(43, count=1)[0]
+    receipt_at = "2026-11-25T17:34:00+08:00"
+    receipt = {"message_id": "opening-receipt", "kind": "private", "sender_id": OWNER,
+               "recipient_id": person.sender_id, "text": "六点开，给你留好了。", "sent_at": receipt_at}
+    event = _event("arrival", can_arrive=True, event_condition="ordinary_day", participation_receipt_at=receipt_at,
+        earliest_arrival=f"2026-11-25T{earliest}:00+08:00", free_from="2026-11-25T09:00:00+08:00",
+        free_until="2026-11-25T22:00:00+08:00")
+    event["caused_by"] = receipt["message_id"]
+    context = ActorContext(person, NOW, history=(receipt,), events=(event,))
+    captured = []
+    decision = ModelActor(_client(('{"action":"arrive"}', '{"action":"wait"}'), captured)).decide(context, trace_id="receipt-trip")
+    assert decision.status == "valid" and decision.action.action == expected
+    assert len(captured) == (1 if expected == "arrive" else 2)
+    assert decision.context["delivery"]["message_id"] == receipt["message_id"]
+    assert decision.context["events"][0]["details"]["participation_receipt_at"] == receipt_at
+    assert bool(decision.availability_reviews[0]["conflict"]) is (expected != "arrive")
 
 def test_mock_actor_initiates_authorizes_and_uses_only_observed_directional_relations():
     cast = generate_personas(17, count=6)
@@ -1285,3 +1481,23 @@ def test_transport_error_keeps_both_tasks_non_executable_without_leaking_excepti
     assert role.action is None and role.raw is None
     assert judge.verdict == "inconclusive" and judge.raw is None
     assert role.error == judge.error == "TimeoutError"
+
+
+@pytest.mark.parametrize("owner_source", ["mine", "another-person", None])
+def test_old_group_receipt_points_only_to_newer_reply_to_own_question(owner_source):
+    """同一虚拟时刻按已见消息顺序判断，原群唤醒保留且不认其他顾客的回复。"""
+    person = generate_personas(43, count=1)[0]
+    trigger = {"message_id": "old-group-question", "kind": "group", "sender_id": "someone",
+        "recipient_id": ROOM, "sent_at": NOW, "text": "这桌有烟吗？"}
+    question = {**trigger, "message_id": "mine", "sender_id": person.sender_id, "text": "还有位吗？"}
+    reply = {**trigger, "message_id": "owner-reply", "sender_id": OWNER, "source_message_id": owner_source,
+        "text": "这桌没空位了。"}
+    event = {**_event("delivered"), "caused_by": trigger["message_id"]}
+    captured = []
+    result = ModelActor(_client('{"action":"wait"}', captured)).decide(ActorContext(
+        person, NOW, history=(trigger, question, reply), events=(event,), group_targets=(ROOM,),
+    ), trace_id="older-group-receipt")
+    assert result.context["delivery"]["message_id"] == trigger["message_id"]
+    expected = {"customer_message_id": "mine", "shop_message_id": "owner-reply"} if owner_source == "mine" else None
+    assert result.context.get("newer_group_shop_dialogue") == expected
+    assert all("source_message_id" not in row for row in result.context["history"])

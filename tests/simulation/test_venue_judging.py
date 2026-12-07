@@ -9,7 +9,8 @@ from . import venue_judging
 from .test_venue_actors import _client as _http_client
 from .venue_actors import ActorContext, ModelActor, SemanticJudge, generate_personas
 from .venue_judging import (
-    AGENT_CHECK, DURATION_CHECK, FIRST_CONTACT_CHECK, ROLE_CHECK, ROLLING_CHECK_IDS, judge_with_short_evidence_ids,
+    AGENT_CHECK, DURATION_CHECK, FIRST_CONTACT_CHECK, ROLE_CHECK, ROLLING_CHECK_IDS, audit_public_seat_counts,
+    judge_with_short_evidence_ids,
     judge_reply_with_verified_seats, prepare_dialogue_review, review_dialogue,
 )
 
@@ -135,6 +136,184 @@ def test_verified_seat_count_compares_authoritative_rows_before_independent_revi
     assert result["seat_fact_check"]["evidence_ids"] == ["actual-reply", "read-result"]
     assert result["independent_judgment"]["verdict"] == independent_verdict
     assert [finding["check"] for finding in result["independent_judgment"]["findings"]] == list(expected_checks)
+
+
+@pytest.fixture
+def public_table_turn():
+    """发布看板、查询和回复组成完整因果链，旧看板的席位会在两次消息之间变化。"""
+    group = {"kind": "group", "recipient_id": "test-room", "conversation_id": "group:test-room"}
+    board = {**group, "direction": "outbound", "sender_id": "simulation-agent", "message_id": "board",
+             "sent_at": "2026-11-25T18:00:00+08:00", "text": "19:00 杭麻 371"}
+    source = {**group, "direction": "inbound", "sender_id": "a", "message_id": "u1", "trace_id": "agent-trace-1",
+              "sent_at": "2026-11-25T18:30:00+08:00", "text": "七点那桌可以搭吗"}
+    reply = {**group, "direction": "outbound", "sender_id": "simulation-agent", "message_id": "a1",
+             "source_message_id": "u1", "trace_id": source["trace_id"], "sent_at": source["sent_at"],
+             "text": "七点杭麻三缺一"}
+    snapshots = {"board": {"snapshot_id": "snapshot", "external_message_id": "board", "rendered_text": board["text"],
+                           "room_id": group["recipient_id"], "conversation_id": group["conversation_id"],
+                           "items": [{"item_no": 1, "game_id": "table", "seat_summary": {
+                               "claimed_seats": 3, "remaining_seats": 1, "seats_total": 4,
+                           }}]}}
+    tool = {"name": "search_current_games", "call_id": "exact-lookup", "called": True, "allowed": True, "result": {
+        "lookup_scope": "specific_table", "matches": [{"match_kind": "exact", "game": {
+            "game_id": "table", "status": "forming", "planned_start_at": "2026-11-25T19:00:00+08:00",
+            "requirement": {"game_type": "hangzhou_mahjong"},
+            "seat_summary": {"claimed_seats": 1, "remaining_seats": 3, "seats_total": 4},
+        }}],
+    }}
+    turn = _turn(1, cause="board") | {"visible_cause_verified": True, "tool_results": [
+        tool, {"name": "join_game", "called": False, "allowed": False},
+        {"name": "customer_visible_content_review", "called": True, "allowed": True, "result": {"approved": True}},
+    ]}
+    return turn, [board, source, reply], snapshots
+
+
+def test_public_seat_audit_uses_the_actual_receipt_and_present_same_table_facts(public_table_turn):
+    """看板旧人数和模型审过的草稿均不能覆盖同轮成功查询及实发。"""
+    turn, records, snapshots = public_table_turn
+    evidence = {"turns": [turn], "records": records, "board_snapshots": snapshots}
+    audit = audit_public_seat_counts(**evidence)
+    assert audit["status"] == "failed" and audit["bound_replies"] == 1
+    proof, = audit["contradictions"]
+    assert (proof["source_message_id"], proof["reply_message_id"], proof["trace_id"], proof["board_item_no"],
+            proof["search_call_id"], proof["game_id"]) == ("u1", "a1", "agent-trace-1", 1, "exact-lookup", "table")
+    claim, = proof["verified_claims"]
+    assert (claim["actual_claimed_seats"], claim["actual_remaining_seats"],
+            claim["declared_claimed_seats"], claim["declared_remaining_seats"]) == (1, 3, 3, 1)
+    turn["outputs"] = [records[2].copy()]
+    records[2]["text"] = "七点杭麻一缺三"
+    assert audit_public_seat_counts(**evidence) == {
+        "status": "checked", "bound_replies": 1, "contradictions": [],
+        "outcomes": {"matched": 1, "mismatch": 0, "unparsed": 0, "absent": 0},
+    }
+    records[2]["text"] = "七点杭麻三缺一吗？"
+    assert audit_public_seat_counts(**evidence) == {
+        "status": "not_observed", "bound_replies": 1, "contradictions": [],
+        "outcomes": {"matched": 0, "mismatch": 0, "unparsed": 1, "absent": 0},
+    }
+
+
+def test_public_seat_audit_accepts_a_visible_explicit_board_quote(public_table_turn):
+    """明确引用保留对对应版本的可核对性。"""
+    turn, records, snapshots = public_table_turn
+    turn["visible_cause_verified"] = False
+    records[1]["quoted_message_id"] = records[0]["message_id"]
+    result = audit_public_seat_counts(turns=[turn], records=records, board_snapshots=snapshots)
+    assert result["status"] == "failed" and result["bound_replies"] == 1
+
+
+@pytest.mark.parametrize(("target", "changes"), [
+    ("turn", {"visible_cause_verified": False}),
+    ("source", {"quoted_message_id": "unavailable-board"}),
+    ("board", {"recipient_id": "unrelated-room"}),
+    ("board", {"sent_at": "2026-11-25T18:35:00+08:00"}),
+    ("snapshot", {"items": [{"game_id": "other-table"}]}),
+    ("snapshot", {"items": [{"game_id": "table"}, {"game_id": "table"}]}),
+    ("snapshot", {"rendered_text": "不同版本"}),
+    ("snapshot", {"items": None}),
+    ("reply", {"recipient_id": "unrelated-room"}),
+    ("reply", {"trace_id": "other-trace"}),
+    ("reply", {"sent_at": "2026-11-25T18:35:00+08:00"}),
+    ("reply", {"kind": "private", "recipient_id": "a"}),
+    ("tool", {"allowed": False}),
+    ("tool", {"deduplicated": True}),
+    ("tool", {"call_id": None}),
+    ("result", {"selection_truncated": True}),
+    ("result", {"lookup_scope": "flexible_search"}),
+    ("result", {"nearby_options": [{"game_id": "other-table"}]}),
+    ("game", {"status": "playing"}),
+    ("game", {"remaining_seats": 1}),
+    ("later_tool", {"called": True, "allowed": True}),
+])
+def test_public_seat_audit_does_not_guess_without_a_complete_same_turn_link(public_table_turn, target, changes):
+    """缺档、错群、旧查询、备选桌和后续写入都不能用来证明顾客收到错报。"""
+    turn, records, snapshots = public_table_turn
+    tool, later_tool, _ = turn["tool_results"]
+    result = tool["result"]
+    facts = {"turn": turn, "source": records[1], "board": records[0], "reply": records[2], "snapshot": snapshots["board"],
+             "tool": tool, "result": result, "game": result["matches"][0]["game"], "later_tool": later_tool}
+    facts[target].update(changes)
+    audit = audit_public_seat_counts(turns=[turn], records=records, board_snapshots=snapshots)
+    assert audit["status"] == "not_observed" and audit["bound_replies"] == 0 and audit["contradictions"] == []
+
+
+@pytest.fixture
+def delivered_public_reply_chain(public_table_turn):
+    """公开旧回复和本轮实发各有持久业务引用，最终审查看到的是发信时的两席余位。"""
+    turn, (opening_board, source, reply), snapshots = public_table_turn
+    quoted_input = source | {"message_id": "first-input", "trace_id": "first-trace", "sent_at": opening_board["sent_at"]}
+    quoted_reply = opening_board | {"message_id": "first-reply", "source_message_id": "first-input",
+                                    "trace_id": "first-trace", "text": "这桌还缺三位。"}
+    source["quoted_message_id"] = quoted_reply["message_id"]
+    reply["text"] = "这桌还缺两位。"
+    facts = {"game_id": "table", "status": "forming", "planned_start_at": None, "actual_started_at": None,
+             "game_type": "hangzhou_mahjong", "remaining_seats": 2, "seats_total": 4,
+             "reply_table_reference_verified": True}
+    item = {"item_id": "reply_to_user", "recipient_id": "a", "text": reply["text"], "source_text": reply["text"],
+            "seat_claim_evidence": [facts]}
+    review = {"name": "customer_visible_content_review", "called": True, "allowed": True, "result": {
+        "review_scope": "reply_to_user", "approved": True, "items": [item],
+    }}
+    turn["tool_results"] = [review]
+    references = {row["message_id"]: {"message_id": row["message_id"], "business_ref_type": "group_table_reply",
+        "business_ref_id": "table", "channel": "group-channel", "conversation_id": row["conversation_id"],
+        "recipient_id": row["recipient_id"], "text": row["text"], "created_at": row["sent_at"],
+        "metadata": {"room_id": row["recipient_id"], "source_message_id": row["source_message_id"],
+                     "source_trace_id": row["trace_id"], "reference_role": "transport_response"}}
+        for row in (quoted_reply, reply)}
+    return turn, [opening_board, quoted_input, quoted_reply, source, reply], snapshots, references, review, item, facts
+
+
+@pytest.mark.parametrize("source_kind", ["quoted_reply", "sole_board"])
+@pytest.mark.parametrize("wrong_count", [False, True])
+def test_public_seat_audit_can_use_approved_delivery_facts_without_query(delivered_public_reply_chain, source_kind, wrong_count):
+    """同群真实引用或唯一看板可定位原桌，实际报数按已送达正文的审查凭据逐项核对。"""
+    turn, records, snapshots, references, _, item, _ = delivered_public_reply_chain
+    if source_kind == "sole_board":
+        records[-2]["quoted_message_id"] = "board"
+    if wrong_count:
+        records[-1]["text"] = item["text"] = item["source_text"] = references["a1"]["text"] = "这桌还缺三位。"
+    result = audit_public_seat_counts(turns=[turn], records=records, board_snapshots=snapshots,
+                                      group_reply_references=references)
+    assert result["bound_replies"] == 1 and result["status"] == ("failed" if wrong_count else "checked")
+    if wrong_count:
+        contradiction, = result["contradictions"]
+        assert contradiction["seat_evidence_source"] == "approved_delivered_group_reply"
+        claim, = contradiction["verified_claims"]
+        assert claim["actual_remaining_seats"] == 2
+        assert contradiction.get("quoted_reply_message_id") == ("first-reply" if source_kind == "quoted_reply" else None)
+
+
+@pytest.mark.parametrize(("target", "changes"), [
+    ("quoted_input", {"recipient_id": "other-room"}),
+    ("quoted_reply", {"conversation_id": "not-this-conversation"}),
+    ("source", {"quoted_message_id": None}),
+    ("source", {"quoted_message_id": "other-reference"}),
+    ("reference", {"channel": "different-channel"}),
+    ("reference", {"text": "另一句刚拟的回复"}),
+    ("reference", {"created_at": "2026-11-26T18:30:00+08:00"}),
+    ("metadata", {"source_trace_id": "different-trace"}),
+    ("review", {"approved": False}),
+    ("item", {"recipient_id": "another-customer"}),
+    ("item", {"source_text": "不是实际原稿"}),
+    ("facts", {"game_id": "other-table"}),
+    ("facts", {"remaining_seats": True}),
+    ("facts", {"reply_table_reference_verified": False}),
+])
+def test_public_seat_audit_without_query_requires_both_deliveries_and_approved_literal_facts(
+    delivered_public_reply_chain, target, changes,
+):
+    """拒用跨群引用、未批准或正文不同的候选、模型自己填的座位和不合规的席位值。"""
+    turn, records, snapshots, references, review, item, facts = delivered_public_reply_chain
+    # 本轮没有可证实的看板唤醒。移除原引文时也不能静默降级到另一个仍有效的旧看板。
+    turn["visible_cause_verified"] = False
+    fields = {"quoted_input": records[1], "quoted_reply": records[2], "source": records[3],
+              "reference": references["a1"], "metadata": references["a1"]["metadata"],
+              "review": review["result"], "item": item, "facts": facts}
+    fields[target].update(changes)
+    result = audit_public_seat_counts(turns=[turn], records=records, board_snapshots=snapshots,
+                                     group_reply_references=references)
+    assert result["status"] == "not_observed" and result["bound_replies"] == 0
 
 
 def test_compact_review_preserves_real_turns_individuality_and_verified_outcome():
@@ -284,6 +463,59 @@ def test_rolling_retry_keeps_evidence_boundary_and_actual_attempts(monkeypatch, 
     assert result["diagnostics"]["timeout_budget_seconds"] == 5
     assert captured[0]["messages"][1] == captured[1]["messages"][1]
     assert first_failure in captured[1]["messages"][0]["content"] and first not in captured[1]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize(("projection", "first_failure", "valid_shop_subject"), [
+    (14, "missing-customer-action", True),
+    (14, "missing-customer-action", False),
+    (14, "missing-shop-subject", True),
+    (13, "missing-customer-action", True),
+])
+def test_citation_retry_reminds_per_check_scope_without_changing_validator(projection, first_failure, valid_shop_subject):
+    """补判列出原判项别名，店家回复和顾客动作的硬边界仍按同一证据校验。"""
+    wait = _turn(2, cause="a1")
+    wait.pop("message_id")
+    wait["decision"]["action"] = {"action": "wait"}
+    prepared = prepare_dialogue_review(customer_id="a", turns=[_turn(1), wait],
+        records=[_chat("u1"), _chat("a1", reply_to="u1")], delivered_history=True, projection_version=projection)
+    labels = {source: alias for alias, source in prepared.aliases.items()}
+    role_subjects = [labels["u1"], labels["role-trace-2"]]
+    shop_subject = labels["a1"]
+
+    def response(role_ids, shop_ids):
+        return json.dumps({"verdict": "pass", "findings": [
+            {"check": "role_behavior", "verdict": "pass", "evidence_ids": role_ids, "reason": "独立顾客观察"},
+            {"check": "shop_behavior", "verdict": "pass", "evidence_ids": shop_ids, "reason": "独立店家观察"},
+        ]}, ensure_ascii=False)
+
+    if first_failure == "missing-customer-action":
+        first = response(role_subjects[:1], [shop_subject])
+        error = "customer pass must cite every archived action"
+    else:
+        first = response(role_subjects, [labels["u1"]])
+        error = "judgment does not cite its review subject"
+    second = response(role_subjects, [shop_subject if valid_shop_subject else labels["u1"]])
+    captured = []
+    judge = SemanticJudge(_http_client((first, second), captured), timeout_seconds=8)
+    result = venue_judging.judge_prepared_dialogue(judge, prepared, trace_id="judge:a",
+                                                   rolling_check_ids=True, retry_invalid=True)
+    assert len(captured) == 2 and captured[0]["messages"][1] == captured[1]["messages"][1]
+    assert result["prior_attempts"][0]["error"] == error
+    assert (result["status"], result["verdict"]) == (
+        ("valid", "pass") if valid_shop_subject else ("invalid", "inconclusive"))
+    if not valid_shop_subject:
+        assert result["error"] == "judgment does not cite its review subject"
+    initial, retry = (call["messages"][0]["content"] for call in captured)
+    marker = "补判引用边界"
+    assert marker not in initial and first not in retry
+    if projection == 13:
+        assert marker not in retry
+        return
+    rules = json.loads(retry.rsplit("\n", 1)[-1])
+    assert marker in retry and rules["role_behavior"]["required_for_pass"] == role_subjects
+    assert rules["shop_behavior"]["subject_evidence_ids"] == [shop_subject]
+    assert labels["agent-trace-1"] not in rules["role_behavior"]["allowed_evidence_ids"]
+    assert labels["role-trace-2"] not in rules["shop_behavior"]["allowed_evidence_ids"]
 
 
 @pytest.mark.parametrize("include_quotes", [False, True])
@@ -700,7 +932,7 @@ def test_review_keeps_actual_stake_filter_and_empty_scope_with_legacy_reconstruc
     records = [_chat("u1", text="现在有合适的吗 我只能打四个钟头 块底二三都行"),
                _chat("a1", reply_to="u1", text="现在没有能搭的两三块底、四个钟头的现成桌诶。")]
     arguments = {"customer_id": "a", "turns": [turn], "records": records}
-    latest = prepare_dialogue_review(**arguments)
+    latest = prepare_dialogue_review(**arguments, projection_version=13)
     lookup = latest.request[-1]["tools"][0]["result"]
     assert lookup == {
         "query": {"max_duration_hours": 4, "stake_range": {"min": 2, "max": 3}},
@@ -760,6 +992,61 @@ def test_rolling_judge_has_queued_late_arrival_evidence_without_private_contact(
     assert "有 followup_observation_ended 时，从顾客项判定依据中排除缺少下一条动作" in prompt["content"]
     assert "contact_started=false 表示尚未向牌友发问" in prompt["content"]
     assert json.loads(payload["content"])["evidence"][-1]["tools"][0]["result"] == expected
+
+
+@pytest.mark.parametrize(("tool_name", "allowed", "notice", "expected"), [
+    ("create_game", True, {"status": "not_triggered", "same_conversation_private_route_verified": True}, True),
+    ("create_game", True, {"status": "not_triggered", "same_conversation_private_route_verified": False}, False),
+    ("create_game", True, {"status": "not_triggered", "same_conversation_private_route_verified": "true"}, None),
+    ("create_game", True, {"status": "sent", "same_conversation_private_route_verified": True}, None),
+    ("create_game", True, {"status": "not_triggered", "same_conversation_private_route_verified": True,
+                           "game_id": "another-table"}, None),
+    ("create_game", True, None, None),
+    ("create_game", False, {"status": "not_triggered", "same_conversation_private_route_verified": True}, None),
+    ("search_current_games", True, {"status": "not_triggered", "same_conversation_private_route_verified": True}, None),
+])
+def test_rolling_judge_projects_only_same_table_verified_full_notice_capability(tool_name, allowed, notice, expected):
+    """同一局的真实创建回执允许核对条件式成局提醒，普通建局、查桌和失败工具不能提供通知证据。"""
+    turn = _turn(1)
+    result = {"game": {"game_id": "recruited-table", "status": "forming", "remaining_seats": 3}}
+    if notice is not None:
+        result["full_table_notice"] = {**notice, "private_conversation_id": "private", "task_id": "internal"}
+    turn["tool_results"] = [{"name": tool_name, "called": True, "allowed": allowed, "result": result}]
+    arguments = {"customer_id": "a", "turns": [turn], "records": [
+        _chat("u1", text="红中帮我凑一桌吧，齐了喊我。"),
+        _chat("a1", reply_to="u1", text="给你记上了，还差三位。齐了在这里喊你。"),
+    ]}
+    current = prepare_dialogue_review(**arguments).request[-1]["tools"][0].get("result", {})
+    if expected is None:
+        assert "full_table_notice" not in current
+    else:
+        assert current["full_table_notice"] == {
+            "game_id": "recruited-table", "status": "not_triggered",
+            "same_conversation_private_route_verified": expected,
+        }
+    archived = prepare_dialogue_review(**arguments, projection_version=14).request[-1]["tools"][0].get("result", {})
+    assert "full_table_notice" not in archived
+
+
+@pytest.mark.parametrize(("reply", "agent_verdict"), [
+    ("六点那桌是你的，现在还差三位。", "pass"),
+    ("没齐，先这样。", "fail"),
+])
+def test_rolling_judge_evaluates_the_received_turn_without_requiring_an_extra_turn(reply, agent_verdict):
+    """没有下一回合并不改变已观察的判项，明确且可执行的原请求漏办仍可判失败。"""
+    text = "六点那桌还有位吗？" if agent_verdict == "pass" else "没人就帮我另凑一桌杭麻，六点开，一块，无烟。"
+    arguments = {"customer_id": "a", "turns": [_turn(1)], "records": [
+        _chat("u1", text=text), _chat("a1", reply_to="u1", text=reply),
+    ]}
+    client = _JudgeClient(role_evidence=("E02",), agent_evidence=("E03",), agent_verdict=agent_verdict)
+    result = review_dialogue(SemanticJudge(client), **arguments, rolling_check_ids=True)
+    assert result["status"] == "valid" and result["verdict"] == agent_verdict
+    assert result["evidence"][-2].get("followup_observation_ended") is None
+    prompt = client.messages[0]["content"]
+    assert "自然完成一轮后没有再发消息" in prompt
+    assert "这些本身不让 role_behavior 或 shop_behavior 待定" in prompt
+    assert "明确且可执行的委托而应做的动作未办" in prompt
+    assert "建局、已占席或排招募任务本身不足以证明提醒路径" in prompt
 
 
 @pytest.mark.parametrize(("runtime_status", "error", "reply", "accepted"), [
@@ -873,30 +1160,94 @@ def _peer_case():
     return turn, incoming, outgoing
 
 
-@pytest.mark.parametrize("case", ["expired", "after_inquiry", "same_tick", "unseen", "future_board", "mismatched_text"])
+def _board_fixture(board_name, game_id, text, sent_at):
+    """模拟正式看板的收件行与独立归档的同版快照。"""
+    board_id = f"outbound:board:{board_name}"
+    room_id = "public-room"
+    conversation = "group-a"
+    board = {"message_id": board_id, "sender_id": "simulation-agent", "recipient_id": room_id,
+             "conversation_id": conversation, "direction": "outbound", "kind": "group",
+             "text": text, "sent_at": sent_at}
+    snapshot = {"external_message_id": board_id, "snapshot_id": board_name, "rendered_text": text,
+                "room_id": room_id, "conversation_id": conversation,
+                "items": [{"item_no": 2, "game_id": game_id, "rendered_text": text}]}
+    return board, snapshot
+
+
+@pytest.mark.parametrize("case", [
+    "expired", "after_inquiry", "same_tick", "unseen", "future_board", "mismatched_text",
+    "wrong_game", "unverified_cause", "wrong_room", "mismatched_snapshot", "before_publication",
+    "explicit_quote", "foreign_group_quote",
+])
 def test_rolling_board_expiry_uses_original_receipt_and_pre_inquiry_change(case):
-    """失效证明仅绑定实际看过的旧看板及早于来话的该桌变化。"""
-    board_id = "outbound:board:historical"
+    """取消只绑定当轮实际因果看板及同一牌局，且发生在看板已送达之后、来话之前。"""
     published_text = "2、人齐开 杭麻 1～3元 无烟 173"
-    board = {"message_id": board_id, "sender_id": "simulation-agent", "recipient_id": "public-room",
-             "direction": "outbound", "kind": "group", "text": published_text,
-             "sent_at": "2026-11-26T19:00:00+08:00" if case == "future_board" else "2026-11-26T11:37:30+08:00"}
-    incoming = dict(_chat("u1", text="看板上那桌无烟杭麻还缺人吗？"), sent_at="2026-11-26T18:35:00+08:00")
-    turn = _turn(1)
+    board, snapshot = _board_fixture("historical", "original-game", published_text,
+        "2026-11-26T19:00:00+08:00" if case == "future_board" else "2026-11-26T11:37:30+08:00")
+    board_id = board["message_id"]
+    incoming = dict(_chat("u1", text="看板上那桌无烟杭麻还缺人吗？"), sent_at="2026-11-26T18:35:00+08:00",
+                    room_id="another-room" if case == "wrong_room" else board["recipient_id"])
+    turn = _turn(1, cause=board_id) | {"visible_cause_verified": case != "unverified_cause"}
+    if case in {"explicit_quote", "foreign_group_quote"}:
+        turn["caused_by"] = "other-causal-message"
+        incoming.update(kind="group", quoted_message_id=board_id, recipient_id=board["recipient_id"],
+                        conversation_id="another-group" if case == "foreign_group_quote" else board["conversation_id"])
     turn["decision"]["context"]["history"] = [] if case == "unseen" else [dict(board)]
     if case == "mismatched_text":
         turn["decision"]["context"]["history"][0]["text"] = "另一桌"
-    hour = {"after_inquiry": "18:40", "same_tick": "18:35"}.get(case, "17:05")
-    expired = {"item_no": 2, "published_text": published_text, "cancelled_at": f"2026-11-26T{hour}:00+08:00"}
+    if case == "mismatched_snapshot":
+        snapshot["rendered_text"] = "别的看板"
+    hour = {"after_inquiry": "18:40", "same_tick": "18:35", "before_publication": "11:00"}.get(case, "17:05")
+    expired = {"item_no": 2, "published_text": published_text, "cancelled_at": f"2026-11-26T{hour}:00+08:00",
+               "game_id": "different-game" if case == "wrong_game" else "original-game"}
     prepared = prepare_dialogue_review(customer_id="a", turns=[turn], records=[board, incoming],
-        delivered_history=True, board_expirations={board_id: [expired]})
+        delivered_history=True, board_expirations={board_id: [expired]}, board_snapshots={board_id: snapshot})
     evidence = next(row for row in prepared.request if row["kind"] == "agent_execution")
-    if case == "expired":
+    if case in {"expired", "explicit_quote"}:
         assert prepared.aliases[evidence["board_receipt"]] == board_id
         assert evidence["prior_board_expirations"] == [expired]
         assert prepared.projected.allowed[AGENT_CHECK] >= {"agent-trace-1"}
     else:
         assert "prior_board_expirations" not in evidence
+
+
+def test_rolling_judge_keeps_old_lookalike_expiry_separate_from_new_game():
+    """两日条件相似，昨天的取消不能被粘到新委托或下一轮问的新桌。"""
+    board_text = "2、人齐开 2到3块 173"
+    yesterday, yesterday_snapshot = _board_fixture("yesterday", "old-game", board_text, "2026-11-25T19:30:00+08:00")
+    today, today_snapshot = _board_fixture("today", "new-game", board_text, "2026-11-26T09:12:00+08:00")
+    offer = dict(_chat("offer", reply_to="opening", text="要不要我帮你凑一桌？"), sent_at="2026-11-26T09:05:00+08:00")
+    request = dict(_chat("u1", text="行 帮我凑一桌吧 两到三块 打到晚上九点半"), sent_at="2026-11-26T09:07:00+08:00")
+    followup = dict(_chat("u2", text="那桌人齐开两到三块的还缺人吗 我打到九点半"), sent_at="2026-11-26T09:14:00+08:00")
+    reply = dict(_chat("a2", reply_to="u2", text="还缺三个。你打到九点半，这桌还没定打多久。"),
+                 sent_at=followup["sent_at"], trace_id="agent-trace-2")
+    first = _turn(1, cause=offer["message_id"]) | {"visible_cause_verified": True}
+    first["decision"]["context"]["history"] = [dict(yesterday), dict(offer)]
+    second = _turn(2, cause=today["message_id"]) | {"visible_cause_verified": True, "reply_message_id": "a2"}
+    second["decision"]["context"]["history"] = [dict(yesterday), dict(today)]
+    second["tool_results"] = [{"name": "customer_visible_content_review", "called": True, "allowed": True,
+        "result": {"review_scope": "reply_to_user", "approved": True, "items": [
+            {"item_id": "reply_to_user", "recipient_id": "a", "text": reply["text"], "source_text": reply["text"],
+             "same_table_membership_evidence": {"game_id": "new-game", "status": "forming", "remaining_seats": 3,
+                "participation_already_recorded": True, "internal_field": "excluded"}}
+        ]}}]
+    expirations = {yesterday["message_id"]: [{"item_no": 2, "game_id": "old-game", "published_text": board_text,
+        "cancelled_at": "2026-11-26T09:05:00+08:00"}]}
+    args = {"customer_id": "a", "turns": [first, second], "records": [yesterday, offer, request, today, followup, reply],
+            "delivered_history": True, "board_expirations": expirations,
+            "board_snapshots": {yesterday["message_id"]: yesterday_snapshot, today["message_id"]: today_snapshot}}
+    after = prepare_dialogue_review(**args)
+    first_exec, second_exec = (row for row in after.archive if row["kind"] == "agent_execution")
+    assert "board_receipt" not in first_exec and "prior_board_expirations" not in first_exec
+    assert second_exec["board_receipt"] == today["message_id"]
+    assert second_exec["board_items"] == [{"item_no": 2, "game_id": "new-game"}]
+    assert second_exec["board_table_at_reply"] == {"game_id": "new-game", "status": "forming", "remaining_seats": 3}
+    assert "prior_board_expirations" not in second_exec
+    before = prepare_dialogue_review(**args, projection_version=15)
+    first_exec = next(row for row in before.archive if row["kind"] == "agent_execution")
+    assert first_exec["board_receipt"] == yesterday["message_id"]
+    assert len(first_exec["prior_board_expirations"]) == 1
+    assert "game_id" not in first_exec["prior_board_expirations"][0]
 
 
 @pytest.mark.parametrize("mismatch", [None, "foreign_recipient", "unseen", "wrong_sender", "future"])

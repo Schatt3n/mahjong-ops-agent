@@ -1,4 +1,4 @@
-from mahjong_agent_runtime import InMemoryAgentStore, SQLiteAgentStore, ToolGateway
+from mahjong_agent_runtime import InMemoryAgentStore, InMemoryTraceRecorder, SQLiteAgentStore, ToolGateway
 from mahjong_agent_runtime.models import SystemTriggerMessage, ToolCall
 import pytest
 from datetime import datetime
@@ -42,13 +42,18 @@ def test_full_table_notice_trigger_rejects_business_writes(tmp_path, backend):
     store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "notice-scope.db")
     message = SystemTriggerMessage("notice-id", "group_game_full", "private-a", "a", "顾客", {}).to_user_message()
     scope = tool_execution_scope(store, message)
-    gateway = ToolGateway(store)
+    assert scope == "full_table_notice_read_only"
+    trace = InMemoryTraceRecorder()
+    gateway = ToolGateway(store, trace_recorder=trace)
     args = dict(trace_id="notice", conversation_id=message.conversation_id, sender_id=message.sender_id,
                 sender_name=message.sender_name, step_index=1, execution_scope=scope)
     create = gateway.execute(ToolCall("create_game", {
         "organizer_id": "a", "organizer_name": "顾客", "requirement": {"game_type": "hangzhou_mahjong"},
     }), **args)
-    assert not create.called and not create.allowed and "成局回告只读" in create.error
+    assert not create.called and not create.allowed and create.error
+    assert any(event.step == "tool_permission_checked"
+               and event.content.get("rule_id") == "FULL_TABLE_NOTICE_NO_BUSINESS_WRITE"
+               for event in trace.get_trace("notice"))
     assert not store.games and store.idempotent_result(create.idempotency_key) is None
     query = gateway.execute(ToolCall("search_current_games", {"requirement": {}}), **args)
     assert query.called and query.allowed

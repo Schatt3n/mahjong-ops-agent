@@ -47,6 +47,8 @@ def summary(report: dict) -> dict:
         }
     if board := report.get("rolling_board"):
         evidence["rolling_board"] = {key: value for key, value in board.items() if key != "links"}
+    if seat_audit := report.get("public_seat_count_audit"):
+        evidence["public_seat_count_audit"] = {key: seat_audit[key] for key in ("status", "bound_replies", "outcomes")}
     if history := report.get("rolling_history"):
         evidence["rolling_history"] = history
     if play := report.get("rolling_play"):
@@ -233,7 +235,9 @@ def audit_rolling_expansion(report: dict, target: int, *, archived_actor_days: i
         "semantic_review_reached_target": len({row.get("case_id") for row in samples if row.get("case_id")}) >= sample_target and all(
             row.get("status") == "valid" and row.get("verdict") == "pass" for row in samples
         ),
-        "overall_main_and_actor_acceptance": report.get("status") == "passed" and not report.get("failed_events"),
+        "overall_main_and_actor_acceptance": (report.get("status") == "passed" and not report.get("failed_events")
+            and checked.get("no_verified_public_seat_count_contradictions", True) is True
+            and not (report.get("public_seat_count_audit") or {}).get("contradictions")),
     }
     return {"target_actual_roles": target, "target_semantic_reviews": sample_target,
             "checks": checks, "status": "passed" if all(checks.values()) else "failed"}

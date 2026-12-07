@@ -18,7 +18,7 @@ from ...models import (
     now,
 )
 from ...stores import AgentStore
-from ..game_domain import normalize_requirement
+from ..game_domain import current_game_query_start_range, normalize_requirement
 
 
 def register_waiting_demand(
@@ -32,7 +32,11 @@ def register_waiting_demand(
     """保存已由模型解释的候补条件；区间原样落库，不在登记时强选单一底注。"""
 
     stamp = now()
-    expires_at = _expiry_from_arguments(call.arguments, stamp=stamp)
+    opening = current_game_query_start_range(call.arguments)
+    expires_at = _expiry_from_arguments(call.arguments, stamp=stamp, opening_end=opening[1] if opening else None)
+    if opening and not stamp < expires_at <= opening[1]:
+        return ToolResult(name=call.name, called=False, allowed=False,
+            error="候补截止必须在当前时间之后，且不晚于可接受的最晚开场。")
     normalized = normalize_requirement({key: call.arguments[key] for key in ("stake", "stake_range", "cap_score") if key in call.arguments})
     demand = WaitingDemand(
         demand_id=new_id("waiting"),
@@ -43,6 +47,8 @@ def register_waiting_demand(
             **normalized,
             "smoke_preference": _normalize_smoke(call.arguments.get("smoke_preference")),
             "time_preference": str(call.arguments.get("time_preference") or ""),
+            **({"start_time_range": {"start_at": opening[0].isoformat(), "end_at": opening[1].isoformat()}}
+               if opening else {}),
             "extra_constraints": [
                 str(item).strip()
                 for item in call.arguments.get("extra_constraints") or []
@@ -52,6 +58,8 @@ def register_waiting_demand(
             "game_type": call.arguments.get("game_type"),
             "game_variant": call.arguments.get("game_variant"),
             "match_remaining_seats": call.arguments.get("match_remaining_seats"),
+            **{key: call.arguments[key] for key in ("preferred_duration_hours", "excluded_game_id")
+               if key in call.arguments},
         },
         created_at=stamp,
         expires_at=expires_at,
@@ -72,7 +80,7 @@ def register_waiting_demand(
         result={
             "waiting_demand": demand.to_dict(),
             "instruction": (
-                "需求已登记。不要声称已经找到人；有匹配局时系统会主动回到该客户会话并征求确认。"
+                "需求已登记。匹配时会生成通知待发稿，实际送达及客户确认要另有回执。"
             ),
         },
         state_transitions=[transition],
@@ -120,11 +128,16 @@ def cancel_waiting_demand(
     )
 
 
-def _expiry_from_arguments(arguments: dict[str, Any], *, stamp: datetime) -> datetime:
+def _expiry_from_arguments(arguments: dict[str, Any], *, stamp: datetime, opening_end: datetime | None) -> datetime:
+    """有确认的开场窗口时按末端到期，仍接受更早的明确通知截止。"""
     raw = str(arguments.get("expires_at") or "").strip()
     if raw:
         parsed = datetime.fromisoformat(raw)
+        if opening_end is not None and parsed.utcoffset() is None:
+            raise ValueError("已知开场区间的候补截止须使用带时区的时间。")
         return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=DEFAULT_TZ)
+    if opening_end is not None:
+        return opening_end
     return datetime.combine(stamp.date(), time(23, 59, 59), tzinfo=DEFAULT_TZ)
 
 

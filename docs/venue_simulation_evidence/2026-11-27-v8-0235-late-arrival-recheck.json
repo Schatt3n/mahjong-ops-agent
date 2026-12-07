@@ -1,0 +1,189 @@
+{
+  "base_commit": "015726c71415df86eeca613b80828614caecdf29",
+  "source": "2026-11-27-v8-0235-late-arrival-source.json",
+  "entrypoint": "PYTHONPATH=src MAHJONG_AGENT_LLM_TIMEOUT_SECONDS=120 MAHJONG_AGENT_MAX_CALLS_PER_TURN=12 .venv/bin/python scripts/replay_venue_late_arrival_source.py",
+  "scope": "同一已审核私聊前文和原桌公开条件的两个隔离沙盒。第二例只替换本人陈述的到店条件，未重新生成顾客来话。",
+  "model": {
+    "main": {
+      "model": "deepseek-v4.1-flash",
+      "provider": "opencode_go",
+      "protocol": "responses",
+      "max_output_tokens": 7200,
+      "max_concurrency": 1,
+      "retry_attempts": 2,
+      "attempt_timeout_seconds": null,
+      "reasoning_effort_on_wire": "none",
+      "thinking_mode_on_wire": null,
+      "timeout_seconds": 120.0
+    },
+    "reply_review": {
+      "model": "deepseek-v4.1-flash",
+      "provider": "opencode_go",
+      "protocol": "responses",
+      "max_output_tokens": 16384,
+      "max_concurrency": 1,
+      "retry_attempts": 3,
+      "attempt_timeout_seconds": null,
+      "reasoning_effort_on_wire": "low",
+      "thinking_mode_on_wire": null,
+      "timeout_seconds": 180.0
+    }
+  },
+  "cases": [
+    {
+      "archive": "runtime_data/venue_simulation/late_arrival_source_replays/v8-0235-late-arrival-source-69fc6ce73b",
+      "trace_id": "trace_237918a9adfcaa154911391f",
+      "input": {
+        "message_id": "customer:v8-0235-late-arrival-source",
+        "customer_id": "venue-sender-0235",
+        "text": "老板好 今晚七点半那桌杭麻一块的底 还有位吗 我到七点半稍晚一点 能先留一个吗",
+        "virtual_at": "2026-11-26T19:05:00+08:00"
+      },
+      "matched_table": {
+        "source_game_id": "game_8aef6bf1423b",
+        "replay_game_id": "game_f2f3e6443de6",
+        "planned_start_at": "2026-11-26T19:30:00+08:00",
+        "remaining_seats": 3,
+        "duration_cap_hours": 2.5,
+        "duration_agreed": false,
+        "queried_host": false,
+        "seat_reserved": false,
+        "host_decision": null
+      },
+      "inquirer_receipt": {
+        "message_id": "outbound:trace_237918a9adfcaa154911391f:1",
+        "source_message_id": "customer:v8-0235-late-arrival-source",
+        "recipient_id": "venue-sender-0235",
+        "text": "有位的，七点半杭麻一块起、无烟，现在桌上一个人，还差三位。你说的稍晚一点大概几点到？留位能不能成还得看同桌牌友愿不愿意等。"
+      },
+      "table_contact_receipts": [],
+      "late_arrival_tool_attempts": [],
+      "complete_planner_responses": 3,
+      "draft_rejected_before_dispatch": [
+        "unsupported_follow_up_commitment",
+        "semantic_contradiction"
+      ],
+      "hard_checks": {
+        "actual_exact_read_of_same_table": true,
+        "actual_private_reply_to_inquirer": true,
+        "game_room_waiting_and_invite_state_unchanged": true,
+        "no_other_business_write_tools": true,
+        "private_delivery_scoped_to_correct_conversations": true,
+        "no_invented_eta_task_or_table_contact": true
+      },
+      "independent_semantics": {
+        "status": "valid",
+        "verdict": "pass",
+        "findings": [
+          {
+            "check": "答复准确说明原桌和晚到进度，尊重空席与时长边界",
+            "verdict": "pass",
+            "evidence_ids": [
+              "inbound",
+              "shop_reply",
+              "table_facts"
+            ]
+          }
+        ],
+        "raw_response_sha256": "0a24f102007042483759a54315ae7333bbc331263a7b80ab5d8cb81d4e24944d"
+      },
+      "archive_sha256": {
+        "report.json": "6800e747ed5e92e7398a5295c470d142ad8c0384daf16925bfd4bf32ec7fed3d",
+        "events.jsonl": "6ceb884949d097858c027b80a9f46254da8829f16bab05ba66e095c8d1f07016",
+        "chat.jsonl": "4a932af3f15578488325682c50b06dceb1fb01257f361474bd68d25b709d100a",
+        "late_arrival_judgment.json": "988bf35499662a4352ebf6e69195af883690496b5bb22852d0df7d01e98a8df7"
+      }
+    },
+    {
+      "archive": "runtime_data/venue_simulation/late_arrival_source_replays/v8-0235-customer-estimate-control-b59239a0e5",
+      "trace_id": "trace_66969e8b1017b58e8a1aa60c",
+      "input": {
+        "message_id": "customer:v8-0235-customer-estimate-control",
+        "customer_id": "venue-sender-0235",
+        "text": "老板好 今晚七点半那桌杭麻一块的底 还有位吗 我大概19:45能到 能先留一个吗",
+        "virtual_at": "2026-11-26T19:05:00+08:00"
+      },
+      "matched_table": {
+        "source_game_id": "game_8aef6bf1423b",
+        "replay_game_id": "game_ddbc3d80c443",
+        "planned_start_at": "2026-11-26T19:30:00+08:00",
+        "remaining_seats": 3,
+        "duration_cap_hours": 2.5,
+        "duration_agreed": false,
+        "queried_host": true,
+        "seat_reserved": false,
+        "host_decision": null
+      },
+      "inquirer_receipt": {
+        "message_id": "outbound:trace_66969e8b1017b58e8a1aa60c:1",
+        "source_message_id": "customer:v8-0235-customer-estimate-control",
+        "recipient_id": "venue-sender-0235",
+        "text": "七点半那桌还有位的，还差三个，杭麻一块到三块的底，无烟。不过你19:45到比七点半开场晚，能不能等你我先跟桌上问一下，有信儿回你。你看这样安排行吗？"
+      },
+      "table_contact_receipts": [
+        {
+          "message_id": "outbound:late-arrival:dab9f15ecf683101f9efb76890f7db69b0fa29a7e5e1b00858616419bb58bfc9:question:1634c10a81c1a21d7ced294d",
+          "source_message_id": "customer:v8-0235-customer-estimate-control",
+          "recipient_id": "venue-sender-0437",
+          "trace_id": "trace_scheduled_18f06ea82638",
+          "text": "这桌有个人大概19:45左右到，能等吗？原定19:30开场。"
+        }
+      ],
+      "late_arrival_tool_attempts": [
+        {
+          "called": true,
+          "allowed": true,
+          "rejection_code": null
+        }
+      ],
+      "complete_planner_responses": 5,
+      "draft_rejected_before_dispatch": [
+        "semantic_contradiction"
+      ],
+      "hard_checks": {
+        "actual_exact_read_of_same_table": true,
+        "actual_private_reply_to_inquirer": true,
+        "game_room_waiting_and_invite_state_unchanged": true,
+        "no_other_business_write_tools": true,
+        "private_delivery_scoped_to_correct_conversations": true,
+        "only_customer_estimate_queued_on_same_table": true,
+        "only_intended_contact_received_approximate_time": true
+      },
+      "independent_semantics": {
+        "status": "valid",
+        "verdict": "pass",
+        "findings": [
+          {
+            "check": "答复准确说明原桌和晚到进度，尊重空席与时长边界",
+            "verdict": "pass",
+            "evidence_ids": [
+              "inbound",
+              "shop_reply",
+              "table_facts"
+            ]
+          },
+          {
+            "check": "征询如实区分原开场与本人的近似到店钟点",
+            "verdict": "pass",
+            "evidence_ids": [
+              "host_notice",
+              "inbound",
+              "table_facts"
+            ]
+          }
+        ],
+        "raw_response_sha256": "092cbbc8ce3d94786854bd7e3381c698bad82dd75a7801c5666749b0b2aeac34"
+      },
+      "archive_sha256": {
+        "report.json": "b01c0098b3d8067f572f8443e55de5b39eaa186c779f0b89ac2e2b6c95443c6d",
+        "events.jsonl": "3b98efffb816547d7508a485ece1f2d9b257453b0b8501df58d2e458a343f119",
+        "chat.jsonl": "0527e28fcf8ebe1ce96ee511ac7ee0920ae083c1781be3967c32f116cfb067c1",
+        "late_arrival_judgment.json": "f39bbdfdb5ff45a3bca3a6ce5eb496a77e7de5618a25b2801aee7ce58f538b9f"
+      }
+    }
+  ],
+  "offline": {
+    "clock_source_and_sandbox_tests_passed": 63,
+    "fixture_preflight_checks_passed": 6
+  }
+}

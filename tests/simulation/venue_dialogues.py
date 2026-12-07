@@ -266,7 +266,7 @@ class VenueDialogues:
         candidates.sort(key=lambda session: outcomes_by_customer[session.person.sender_id]["status"] != "review_required")
         return [
             review_dialogue(self.judge, customer_id=session.person.sender_id, turns=session.turns,
-                records=records, outcome=outcomes_by_customer.get(session.person.sender_id))
+                records=records, outcome=outcomes_by_customer.get(session.person.sender_id), retry_invalid=True)
             for session in candidates[:self.judge_users]
         ]
 

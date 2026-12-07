@@ -15,7 +15,7 @@ from mahjong_agent_runtime import (
 from mahjong_agent_runtime.customer_visible_review import build_reply_self_review_payload
 from mahjong_agent_runtime.domains.context_builders.tool_results import compact_tool_payload, compact_tool_result_dict
 from mahjong_agent_runtime.domains.delivered_game_offer import (
-    game_offer_for_review, seat_facts_for_private_reply, table_duration_facts_for_private_reply,
+    DELIVERED_GAME_OFFER, _offer_terms, game_offer_for_review, seat_facts_for_reply, table_duration_facts_for_reply,
 )
 from mahjong_agent_runtime.domains.table_availability_authorization import (
     check_table_availability, qualified_table_clock, requires_table_clock_review,
@@ -25,7 +25,8 @@ from mahjong_agent_runtime.models import using_clock
 from mahjong_agent_runtime.runtime import message_idempotency_key
 from mahjong_agent_runtime.services import ToolExecutionService
 from mahjong_agent_runtime.tool_consistency import (
-    apply_approximate_opening_search_evidence, executed_requirement_contract, validate_table_availability,
+    apply_approximate_opening_search_evidence, executed_requirement_contract, superseded_read_duration_evidence,
+    validate_table_availability,
 )
 
 
@@ -83,6 +84,57 @@ def _check(store, client, message, trace=None, *, step=1):
     """贴近执行入口调用，不给独立模型传待审工具参数。"""
     return check_table_availability(store, client, message, trace_id=message.message_id, step_index=step,
                                     timeout_seconds=12.0, trace_recorder=trace or InMemoryTraceRecorder())
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize(("tool_name", "agreed_duration"), [("join_game", None), ("record_candidate_reply", 3)])
+def test_stake_overlap_can_locate_the_table_but_cannot_authorize_a_seat(tmp_path, backend, tool_name, agreed_duration):
+    """同一输入已核实的档位不能被只读交集或报名审核覆盖，宽档获本人接受后才占席。"""
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "stake-admission.sqlite3")
+    trace = InMemoryTraceRecorder()
+    first = _incoming("今晚那桌无烟杭麻0.5到1块的现在能加吗？我七点半才到。",
+                      sent=MULTI_SENT, message_id="narrow")
+    second = _incoming("那我加吧，0.5到1.5也行，晚上八点能到。",
+                       sent=MULTI_SENT + timedelta(minutes=2), message_id="accepted")
+    availability = ReviewClient([
+        _decision(1, clock_role="arrival_not_before", lookup_scope="specific_table", opening_window=None,
+                  accepted_stake_range={"min": 0.5, "max": 1}),
+        _decision(2, clock_role="arrival_estimate", lookup_scope="specific_table", opening_window=None,
+                  accepted_stake_range={"min": 0.5, "max": 1.5}),
+    ])
+    participation = ReviewClient([{"scope": "direct_now", "customer_ref": 2, "shop_offer_ref": None}])
+    service = ToolExecutionService(store, ToolGateway(store), trace, table_availability_client=availability,
+                                   participation_authorization_client=participation)
+    with using_clock(lambda: MULTI_SENT):
+        terms = {"game_type": "hangzhou_mahjong", "stake_range": {"min": 0.5, "max": 1.5},
+                 "start_time_kind": "asap_when_full", "smoke_preference": "no_smoking"}
+        if agreed_duration:
+            terms["duration_hours"] = agreed_duration
+        game, _ = store.create_game(conversation_id="dm", organizer_id="host", organizer_name="牌友",
+                                    requirement=terms, known_players=[], trace_id="seed")
+        _activate(store, started=MULTI_SENT)
+        arguments = {"game_id": game.game_id, "customer_id": "guest", "display_name": "顾客"}
+        if tool_name == "record_candidate_reply":
+            arguments["status"] = "accepted"
+        action = AgentAction("处理同桌报名", "needs_tool", "核对本人档位及报名授权",
+                             tool_calls=[ToolCall(tool_name, arguments)])
+        for current, expected in ((first, False), (second, True)):
+            _persist(store, current)
+            decision = _check(store, availability, current, trace)
+            assert decision["accepted_stake_range"]["max"] == (1.5 if expected else 1)
+            receipt, = service.execute_tool_calls(action, message=current, trace_id=current.message_id,
+                previous_step_tool_results=[], step_index=2, run_id=current.message_id,
+                run_version=store.conversation_version("dm")).tool_results
+            assert (receipt.called, receipt.allowed) == (expected, expected), receipt.error
+            if not expected:
+                assert receipt.result["validation_error"]["code"] == "participation_stake_mismatch"
+                assert not receipt.state_transitions and store.require_game(game.game_id).remaining_seats() == 3
+            else:
+                assert store.require_game(game.game_id).remaining_seats() == 2
+        assert len(availability.calls) == 2
+        assert len(participation.calls) == (0 if agreed_duration else 1)
+    if isinstance(store, SQLiteAgentStore):
+        store._connection.close()
 
 
 @pytest.mark.parametrize("source", ["0103", "0437", "explicit", "profile", "option"])
@@ -174,9 +226,10 @@ def test_v9_personal_gameplay_filter_requires_same_customer_evidence(tmp_path, s
 
 
 @pytest.mark.parametrize("case", ["authorized", "preceding_read", "disabled", "only_inquiry", "forged_bound",
-                                  "hard_departure", "expires_before_arrival", "known_duration_past_close"])
+                                  "hard_departure", "expires_before_arrival", "known_duration_past_close",
+                                  "ordinary_play_until", "misbound_play_until", "unresolved_second_clock"])
 def test_verified_arrival_can_bound_sandbox_formation_without_a_fixed_start(tmp_path, case):
-    """复现 V7 0038，保留独立授权、硬离店限制及原截止前才成桌的条件。"""
+    """核实单独到店或另带普通结束偏好的开场下界，保留独立授权和硬限制。"""
     at = datetime.fromisoformat("2026-11-25T19:02:00+08:00")
     floor = at.replace(hour=19, minute=30)
     if case == "expires_before_arrival":
@@ -188,15 +241,27 @@ def test_verified_arrival_can_bound_sandbox_formation_without_a_fixed_start(tmp_
         text += "，但最晚十点必须走。"
     elif case == "known_duration_past_close":
         text = "老板 那帮我组一桌杭州麻将 一块底的 我八点左右能到 打四小时。"
+    multi_clock = case in {"ordinary_play_until", "misbound_play_until", "unresolved_second_clock"}
+    stakes = {"stake_range": {"min": 1, "max": 3}} if multi_clock else {"stake": 1}
+    if multi_clock:
+        floor = at.replace(hour=19, minute=15)
+        text = "要的 那你帮我凑一桌吧 一块到三块的杭麻 我七点一刻能到 打到十点"
     message = _incoming(text, sent=at)
     verified = _decision(clock_role="arrival_estimate", opening_window=None,
-                         accepted_stake_range={"min": 1, "max": 1})
+                         accepted_stake_range=stakes.get("stake_range", {"min": 1, "max": 1}))
     if case == "hard_departure":
         verified.update(clock_role="other", clock_roles=[
             {"clock_ref": 1, "role": "arrival_estimate"}, {"clock_ref": 2, "role": "departure_deadline"},
         ])
     elif case == "known_duration_past_close":
         verified["agreed_duration_hours"] = 4
+    elif multi_clock:
+        arrival, other = ("play_until", "arrival_estimate") if case == "misbound_play_until" else (
+            "arrival_estimate", "other" if case == "unresolved_second_clock" else "play_until",
+        )
+        verified.update(clock_role="other", clock_roles=[
+            {"clock_ref": 1, "role": arrival}, {"clock_ref": 2, "role": other},
+        ])
     availability = ReviewClient([verified])
     approval = {"scope": "inquire", "customer_ref": None, "shop_offer_ref": None} if case == "only_inquiry" else {
         "scope": "create", "customer_ref": 1, "shop_offer_ref": None,
@@ -207,7 +272,7 @@ def test_verified_arrival_can_bound_sandbox_formation_without_a_fixed_start(tmp_
     service = ToolExecutionService(store, ToolGateway(store), trace,
         table_availability_client=availability, creation_authorization_client=creation,
         sandbox_flexible_opening_closes_at=None if case == "disabled" else time(23, 50))
-    terms = {"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "asap_when_full"}
+    terms = {"game_type": "hangzhou_mahjong", **stakes, "start_time_kind": "asap_when_full"}
     if case == "forged_bound":
         terms["opening_not_before_at"] = floor.isoformat()
     if case == "known_duration_past_close":
@@ -219,11 +284,12 @@ def test_verified_arrival_can_bound_sandbox_formation_without_a_fixed_start(tmp_
     with using_clock(lambda: at):
         _activate(store, started=at)
         _persist(store, message)
-        if case == "preceding_read":
+        if case in {"preceding_read", "ordinary_play_until"}:
+            query_end = "23:59:59" if case == "ordinary_play_until" else "23:59:59.999999"
             read = AgentAction("查现成桌", "needs_tool", "按到店时段查找", tool_calls=[
                 ToolCall("search_current_games", {"lookup_scope": "personal", "requirement": {
-                    "game_type": "hangzhou_mahjong", "stake": 1, "start_time_range": {
-                        "start_at": floor.isoformat(), "end_at": "2026-11-25T23:59:59.999999+08:00",
+                    "game_type": "hangzhou_mahjong", **stakes, "start_time_range": {
+                        "start_at": floor.isoformat(), "end_at": f"2026-11-25T{query_end}+08:00",
                     },
                 }}),
             ])
@@ -234,7 +300,7 @@ def test_verified_arrival_can_bound_sandbox_formation_without_a_fixed_start(tmp_
         result, = service.execute_tool_calls(action, message=message, trace_id=message.message_id,
             previous_step_tool_results=prior_results, step_index=2, run_id="v7-0038",
             run_version=store.conversation_version(message.conversation_id)).tool_results
-    if case in {"authorized", "preceding_read"}:
+    if case in {"authorized", "preceding_read", "ordinary_play_until"}:
         assert result.called and result.allowed, result.to_dict()
         game, = SQLiteAgentStore(store.path).games.values()
         assert game.requirement["opening_not_before_at"] == floor.isoformat()
@@ -244,12 +310,144 @@ def test_verified_arrival_can_bound_sandbox_formation_without_a_fixed_start(tmp_
         assert payload["proposed_game_lifecycle"]["opening_not_before_at"] == floor.isoformat()
         assert payload["proposed_game_lifecycle"]["planned_start_at"] is None
         assert "opening_not_before_at" not in terms
+        if case == "ordinary_play_until":
+            assert not store.room_reservations
+            assert not {"duration_hours", "must_end_by", "planned_end_at"} & game.requirement.keys()
     else:
         assert not result.called and not result.allowed and not store.games
         assertion = {"disabled": "没有能落实的最早开场", "only_inquiry": "授权", "forged_bound": "verified backend condition",
                      "hard_departure": "最早开场", "expires_before_arrival": "最早开场",
-                     "known_duration_past_close": "最早开场"}
+                     "known_duration_past_close": "最早开场", "misbound_play_until": "最早开场",
+                     "unresolved_second_clock": "最早开场"}
         assert assertion[case] in result.error
+
+
+@pytest.mark.parametrize(("input_kind", "fits"), [("daypart", True), ("daypart", False),
+                                                 ("arrival_with_cap", True), ("arrival_with_cap", False)])
+def test_bounded_flexible_opening_honors_current_time_window_and_duration_limit(tmp_path, input_kind, fits):
+    """由独立证据取得下界，保留可开区间和个人时长上限，不造一个固定开场。"""
+    daypart = input_kind == "daypart"
+    start_hour = (9 if fits else 16) if daypart else 17
+    at = SENT.replace(hour=start_hour, minute=7)
+    floor = at.replace(hour=12 if daypart else 19, minute=0 if daypart else 20)
+    text = (("帮我凑一桌，一块的杭麻，下午都行。" if fits
+             else "我下午四点半才能到，想打这天下午的。帮我凑一桌一块的杭麻。") if daypart
+            else "那帮我凑一桌吧 川麻一块 我七点二十能到 打三个小时以内")
+    terms = {"game_type": "hangzhou_mahjong" if daypart else "sichuan_mahjong",
+             "stake": 1, "start_time_kind": "asap_when_full"}
+    if not daypart and fits:
+        terms["max_duration_hours"] = 3
+    window = {"start_at": at.replace(hour=12, minute=0).isoformat(),
+              "end_at": at.replace(hour=18, minute=0).isoformat()}
+    availability = ReviewClient([_decision(
+        clock_role=("other" if fits else "arrival_not_before") if daypart else "arrival_estimate",
+        opening_window=window if daypart else None,
+        opening_dayparts={"date": at.date().isoformat(), "parts": ["afternoon"], "source_ref": 1} if daypart else None,
+        accepted_stake_range={"min": 1, "max": 1}, max_duration_hours=None if daypart else 3,
+    )])
+    creation = ReviewClient([{"scope": "create", "customer_ref": 1, "shop_offer_ref": None}])
+    store = SQLiteAgentStore(tmp_path / "opening-window.sqlite3")
+    service = ToolExecutionService(store, ToolGateway(store), InMemoryTraceRecorder(),
+        table_availability_client=availability, creation_authorization_client=creation,
+        sandbox_flexible_opening_closes_at=time(23, 50))
+    message = _incoming(text, sent=at)
+    with using_clock(lambda: at):
+        _activate(store, started=at)
+        _persist(store, message)
+        read = []
+        if daypart and fits:
+            query = AgentAction("找现成桌", "needs_tool", "按顾客允许的开场查桌", tool_calls=[
+                ToolCall("search_current_games", {"lookup_scope": "personal", "requirement": {
+                    "game_type": terms["game_type"], "stake": 1, "start_time_range": window,
+                }}),
+            ])
+            read = service.execute_tool_calls(query, message=message, trace_id=message.message_id,
+                previous_step_tool_results=[], step_index=1, run_id="window",
+                run_version=store.conversation_version("dm")).tool_results
+            assert len(read) == 1 and read[0].called and not read[0].result["matches"]
+        action = AgentAction("组桌", "needs_tool", "保留核实的开场范围和时长上限", tool_calls=[
+            ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "requirement": terms}),
+        ])
+        receipt, = service.execute_tool_calls(action, message=message, trace_id=message.message_id,
+            previous_step_tool_results=read, step_index=2, run_id="window",
+            run_version=store.conversation_version("dm")).tool_results
+        assert (receipt.called, receipt.allowed) == (fits, fits), receipt.error
+        if fits:
+            game, = store.games.values()
+            assert game.requirement["opening_not_before_at"] == floor.isoformat()
+            assert game.planned_start_at is None and game.planned_end_at is None
+            assert game.requirement.get("max_duration_hours") == (None if daypart else 3)
+        else:
+            assert not receipt.state_transitions and not store.games
+    store._connection.close()
+
+
+@pytest.mark.parametrize("same_source", [True, False])
+@pytest.mark.parametrize("search_fields", [
+    ("duration_hours",), ("max_duration_hours",), ("duration_hours", "max_duration_hours"),
+])
+def test_personal_duration_search_does_not_choose_duration_of_new_table(same_source, search_fields):
+    """个人排查的四小时时长不能阻断经本人授权的新待组桌，也不能变成整桌承诺。"""
+    store = InMemoryAgentStore()
+    trace = InMemoryTraceRecorder()
+    message = _incoming("我想打四个小时，一块的杭麻。没合适的帮我凑一桌吧。")
+    availability = ReviewClient([_decision(
+        clock_role="other", opening_window=None, agreed_duration_hours=None,
+        accepted_stake_range=None, personal_duration_quote="我想打四个小时" if same_source else "我只打三个小时",
+    )])
+    creation = ReviewClient([{"scope": "create", "customer_ref": 1, "shop_offer_ref": None}])
+    service = ToolExecutionService(store, ToolGateway(store), trace,
+        table_availability_client=availability, creation_authorization_client=creation)
+    terms = {"game_type": "hangzhou_mahjong", "stake": 1}
+    with using_clock(lambda: message.sent_at):
+        _activate(store)
+        _persist(store, message)
+        def invoke(call, preceding):
+            """继承同轮真实工具回执，不用模拟结果替代写前核验。"""
+            action = AgentAction("处理本人委托", "needs_tool", "核对个人时长与整桌约定", tool_calls=[call])
+            return service.execute_tool_calls(action, message=message, trace_id=message.message_id,
+                previous_step_tool_results=preceding, step_index=len(preceding) + 1, run_id="duration",
+                run_version=store.conversation_version("dm")).tool_results[0]
+
+        filters = dict.fromkeys(search_fields, 4)
+        read = invoke(ToolCall("search_current_games", {"lookup_scope": "personal",
+            "requirement": terms | filters}), [])
+        assert read.called and read.result["matches"] == []
+        assert {key: read.result["requirement"][key] for key in search_fields} == filters
+        proposed = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客",
+            "requirement": terms | {"start_time_kind": "asap_when_full"}})
+        if same_source:
+            evidence = {"lookup_scope": "personal", "personal_duration_quote": "我想打四个小时"}
+            for blocked in (
+                {**evidence, "max_duration_hours": 4}, {**evidence, "agreed_duration_hours": 4},
+                {**evidence, "lookup_scope": "specific_table"}, {**evidence, "lookup_scope": "other"}, {},
+            ):
+                assert superseded_read_duration_evidence(proposed, [read], blocked) is None
+            for unsuitable_read in (
+                replace(read, result={**read.result, "matches": [{"game_id": "another-table"}]}),
+                replace(read, result={**read.result, "nearby_options": [{"game_id": "another-table"}]}),
+                replace(read, result={**read.result, "selection_truncated": True}),
+                replace(read, result={**read.result, "lookup_scope": "specific_table"}),
+                replace(read, result={**read.result, "lookup_scope": "global"}),
+                replace(read, deduplicated=True),
+            ):
+                assert superseded_read_duration_evidence(proposed, [unsuitable_read], evidence) is None
+            if "max_duration_hours" in search_fields:
+                wrong_cap = replace(proposed, arguments={**proposed.arguments,
+                    "requirement": proposed.arguments["requirement"] | {"max_duration_hours": 4}})
+                rejected = invoke(wrong_cap, [read])
+                assert not rejected.called and not rejected.allowed and "去掉 max_duration_hours" in rejected.error
+                assert not store.games and not creation.calls
+        write = invoke(proposed, [read])
+        assert (write.called, write.allowed) == (same_source, same_source), write.error
+        if same_source:
+            game, = store.games.values()
+            assert not {"duration_hours", "max_duration_hours"} & game.requirement.keys()
+            assert write.result["table_availability_evidence"]["personal_play_duration_only"] is True
+            event, = [item.content for item in trace.get_trace(message.message_id) if item.step == "tool_read_duration_superseded"]
+            assert event["superseded_fields"] == filters and event["source_evidence_index"] == 0
+        else:
+            assert all(field in write.error for field in search_fields) and not store.games
 
 
 @pytest.mark.parametrize("text,qualifier", [
@@ -343,7 +541,8 @@ def test_named_unscheduled_table_still_found_after_rejecting_personal_arrival_fi
     store = InMemoryAgentStore() if store_kind == "memory" else SQLiteAgentStore(tmp_path / "named-table.sqlite3")
     message = _incoming("老板好 那个川麻2-3底无烟的还有位吗 我这边最快18:48到", sent=at)
     review = ReviewClient([_decision(lookup_scope="specific_table", clock_role="arrival_not_before",
-                                      opening_window=None, accepted_stake_range=None)])
+                                      opening_window=None, accepted_stake_range=None,
+                                      specific_table_smoke={"value": "无烟", "customer_ref": 1, "quote": "那个川麻2-3底无烟的"})])
     trace = InMemoryTraceRecorder()
     service = ToolExecutionService(store=store, tool_gateway=ToolGateway(store), trace_recorder=trace,
                                    table_availability_client=review)
@@ -907,6 +1106,151 @@ def test_rolling_0022_missing_named_table_scope_requires_confirmed_paired_read(t
     store._connection.close()
 
 
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("case", ["accepts_table", "asks_for_other_table", "undelivered", "other_customer"])
+def test_delivered_original_table_can_be_rechecked_without_a_personal_query(tmp_path, backend, case):
+    """接受本人实收原桌的来话可单独复核，缺送达或明确换目标时仍受原用途约束。"""
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "delivered-reference.sqlite3")
+    at = SENT.replace(hour=19)
+    opening = _incoming("还有那桌无烟杭麻能搭吗？", sent=at, message_id="first")
+    terms = {"game_type": "hangzhou_mahjong", "stake_range": {"min": 0.5, "max": 1.5},
+             "smoke_preference": "no_smoking", "start_time_kind": "asap_when_full"}
+    with using_clock(lambda: at):
+        task, _ = _activate(store, started=at)
+        _persist(store, opening)
+        game, _ = store.create_game(conversation_id="other-private", organizer_id="host", organizer_name="牌友",
+                                    requirement=terms, known_players=[], trace_id="seed-table")
+        store.append_assistant_turn("dm", "无烟杭麻，人齐开，0.5 到 1.5 元，开场和打多久都没定。",
+            trace_id="first-reply", metadata={"task_context_id": task.task_context_id,
+                "conversation_version": store.conversation_version("dm"), "delivery_status": "pending_operator_send",
+                DELIVERED_GAME_OFFER: {"game_id": game.game_id, "terms": _offer_terms(game.to_dict()),
+                    "recipient_id": "other" if case == "other_customer" else "guest", "game_reference_only": True}})
+        if case != "undelivered":
+            assert store.claim_assistant_reply_delivery("dm", trace_id="first-reply")
+            assert store.mark_assistant_reply_delivered("dm", trace_id="first-reply")
+    next_at = at + timedelta(minutes=2)
+    text = ("再帮我看看有没有另一桌，我七点半到，打到十点左右。" if case == "asks_for_other_table"
+            else "那我加吧，0.5到1.5也行，我七点半到，打到十点左右。")
+    message = _incoming(text, sent=next_at)
+    current_ref = 2 if case == "undelivered" else 3
+    primary = _multi_decision("arrival_not_before", "play_until", current_ref=current_ref, supporting_customer_refs=[current_ref])
+    specific = {**primary, "lookup_scope": "specific_table"}
+    has_receipt = case in {"accepts_table", "asks_for_other_table"}
+    decisions = [primary]
+    if has_receipt:
+        decisions.append(specific if case == "accepts_table" else primary)
+    review = ReviewClient(decisions)
+    trace = InMemoryTraceRecorder()
+    service = ToolExecutionService(store, ToolGateway(store), trace, table_availability_client=review)
+    original = ToolCall("search_current_games", {"lookup_scope": "specific_table", "requirement": terms},
+                        call_id="read-original")
+    with using_clock(lambda: next_at):
+        _persist(store, message)
+        action = AgentAction("核对原桌", "needs_tool", "仅查看该桌余位", tool_calls=[original])
+        read, = service.execute_tool_calls(action, message=message, trace_id=message.message_id,
+            previous_step_tool_results=[], step_index=1, run_id="delivered-read-recheck",
+            run_version=store.conversation_version("dm")).tool_results
+    assert len(review.calls) == (2 if has_receipt else 1)
+    first_input = json.loads(review.calls[0][0][1]["content"])
+    if has_receipt:
+        assert first_input["delivered_table_reference"] == {"game_id": game.game_id, "terms": _offer_terms(game.to_dict())}
+        assert review.calls[0][0][1] == review.calls[1][0][1]
+        assert "只用于只读复核" in review.calls[1][0][0]["content"]
+    else:
+        assert "delivered_table_reference" not in first_input
+    if case == "accepts_table":
+        assert read.called and read.allowed
+        assert [row["game"]["game_id"] for row in read.result["matches"]] == [game.game_id]
+        assert read.result["lookup_scope"] == "specific_table" and "start_time_range" not in read.result["requirement"]
+    else:
+        assert not read.called and "lookup_scope=personal" in read.error
+    assert store.require_game(game.game_id).remaining_seats() == 3
+    assert not store.room_reservations and not store.invite_drafts
+    if isinstance(store, SQLiteAgentStore):
+        store._connection.close()
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("case", [
+    "optional_null", "undelivered", "other_recipient", "string_flag", "invalid_mixed_flag", "named_only", "history_only",
+])
+def test_delivered_offer_personal_recheck_keeps_rejected_table_terms_out(tmp_path, backend, case):
+    """收到单桌推荐后的另找来话可独立复核，只读且不能借用被拒原桌的时段或时长。"""
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "personal-after-offer.sqlite3")
+    at = SENT.replace(hour=11, minute=5)
+    next_at = at + timedelta(minutes=2)
+    start = at.replace(hour=14, minute=0).isoformat()
+    terms = {"game_type": "hangzhou_mahjong", "stake": "1", "planned_start_at": start, "start_time_kind": "scheduled"}
+    first = _incoming("老板好 今天下午两点那桌杭麻一块的还有位吗", sent=at, message_id="check-named")
+    message = _incoming("老板好 这桌最多两小时我打不了那么久 我一般打三小时 我晚点再来 还有别的局跟我说声",
+                        sent=next_at)
+    with using_clock(lambda: at):
+        task, _ = _activate(store, started=at)
+        _persist(store, first)
+        original, _ = store.create_game(conversation_id="original-private", organizer_id="host",
+                                        organizer_name="牌友", requirement=terms | {"max_duration_hours": 2},
+                                        known_players=[], trace_id="seed-original")
+        other, _ = store.create_game(conversation_id="other-private", organizer_id="another-host",
+                                     organizer_name="其他牌友", known_players=[], trace_id="seed-other",
+                                     requirement=terms | {"planned_start_at": at.replace(hour=16, minute=0).isoformat()})
+        store.append_assistant_turn("dm", "有位的，两点那桌杭麻一块的，现在还差三位，最多打两小时，你要来吗？",
+            trace_id="delivered-offer", metadata={"task_context_id": task.task_context_id,
+                "conversation_version": store.conversation_version("dm"), "delivery_status": "pending_operator_send",
+                DELIVERED_GAME_OFFER: {"game_id": original.game_id, "terms": _offer_terms(original.to_dict()),
+                    "recipient_id": "another-customer" if case == "other_recipient" else "guest", "game_reference_only": True}})
+        if case != "undelivered":
+            assert store.claim_assistant_reply_delivery("dm", trace_id="delivered-offer")
+            assert store.mark_assistant_reply_delivered("dm", trace_id="delivered-offer")
+    current_ref = 2 if case == "undelivered" else 3
+    original_target = _decision(current_ref, lookup_scope="specific_table", clock_role="other", opening_window=None,
+                                accepted_stake_range=None, agreed_duration_hours=None, max_duration_hours=None)
+    personal_only = original_target | {
+        "lookup_scope": "specific_table" if case == "named_only" else "personal",
+        "also_requests_personal_options": {"string_flag": "true", "invalid_mixed_flag": True}.get(case),
+        "personal_duration_quote": message.text,
+    }
+    if case == "history_only":
+        personal_only["supporting_customer_refs"] = [1]
+    review = ReviewClient([original_target, personal_only])
+    creation = ReviewClient([])
+    trace = InMemoryTraceRecorder()
+    service = ToolExecutionService(store, ToolGateway(store), trace, table_availability_client=review,
+                                   creation_authorization_client=creation)
+    requirement = {"game_type": "hangzhou_mahjong"}
+    with using_clock(lambda: next_at):
+        _persist(store, message)
+        if case == "optional_null":
+            wrong_start = _execute_scope_search(service, message, requirement | {"start_time_range": {
+                "start_at": start, "end_at": start}}, step=1)
+            assert not wrong_start.called and "拟查的开场时间没有核实依据" in wrong_start.error
+            wrong_duration = _execute_scope_search(service, message, requirement | {"max_duration_hours": 2}, step=2)
+            assert not wrong_duration.called and "不支持拟查的固定时长或最多可打时长" in wrong_duration.error
+            action = AgentAction("另查牌局", "needs_tool", "不用原桌的开场和时长", tool_calls=[
+                ToolCall("search_current_games", {"lookup_scope": "personal", "requirement": requirement}, call_id="personal"),
+                ToolCall("search_current_games", {"lookup_scope": "specific_table", "requirement": terms}, call_id="specific"),
+                ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
+                    "requirement": terms | {"max_duration_hours": 2}}, call_id="write", depends_on=["personal"]),
+            ])
+            read, specific, write = service.execute_tool_calls(action, message=message, trace_id=message.message_id,
+                previous_step_tool_results=[], step_index=3, run_id="duration-and-arrival-run",
+                run_version=store.conversation_version("dm")).tool_results
+            assert read.called and read.result["lookup_scope"] == "personal"
+            assert other.game_id in {row["game"]["game_id"] for row in read.result["matches"]}
+            assert not set(read.result["requirement"]) & {"planned_start_at", "start_time_range", "max_duration_hours"}
+            assert specific.called and specific.result["lookup_scope"] == "specific_table"
+            assert [row["game"]["game_id"] for row in specific.result["matches"]] == [original.game_id]
+            assert not write.called and write.result["table_availability_evidence"]["lookup_scope"] == "specific_table"
+        else:
+            read = _execute_scope_search(service, message, requirement, step=1)
+            assert not read.called and "查局用途与核实的原话不一致" in read.error
+    assert len(review.calls) == 2 and not creation.calls
+    assert review.calls[0][0][1] == review.calls[1][0][1]
+    assert store.require_game(original.game_id).remaining_seats() == 3
+    assert set(store.games) == {original.game_id, other.game_id} and not store.invite_drafts and not store.room_reservations
+    if isinstance(store, SQLiteAgentStore):
+        store._connection.close()
+
+
 def test_personal_read_recheck_is_not_available_to_a_write_in_the_same_plan():
     """原桌核验继续约束同计划的写工具，另一条查询的复核不能改变它。"""
     at = SENT.replace(hour=18, minute=35)
@@ -1063,6 +1407,65 @@ def test_verified_personal_departure_is_required_on_executed_read_instead_of_inv
     assert only_match["game"]["planned_start_at"] == "2026-11-25T19:45:00+08:00"
     assert not good.result["alternatives"] and len(bridge.calls) == 1
     assert len([event for event in trace.get_trace(message.message_id) if event.step == "tool_called"]) == 1
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize(("text", "scope", "review_hours", "accept"), [
+    ("那你帮我组一桌吧 红中 块底二到三 我打五个小时左右 组好了叫我", "personal", 5, False),
+    ("帮我组一桌红中，定好就打五个小时", "personal", 5, True),
+    ("帮我组一桌红中，定好就打300分钟", "personal", 5, True),
+    ("帮我组一桌红中，大概能打五个半小时", "personal", 5.5, False),
+    ("帮我组一桌红中，我最多打五小时", "personal", 5, False),
+    ("帮我组一桌红中，凑好了叫我", "personal", 5, False),
+    ("帮我组一桌红中，定好就打五个小时", "specific_table", 5, False),
+])
+def test_clockless_creation_requires_verified_exact_play_duration(backend, text, scope, review_hours, accept, tmp_path):
+    """原话未给钟点时也核验时长，核验不通过的局可以去掉时长后正常登记。"""
+    store = SQLiteAgentStore(tmp_path / "clockless-duration.sqlite3") if backend == "sqlite" else InMemoryAgentStore()
+    message = _incoming(text)
+    review = ReviewClient([_decision(clock_role="other", lookup_scope=scope, opening_window=SAME_DAY_WINDOW,
+                                    accepted_stake_range={"min": 1, "max": 3}, agreed_duration_hours=review_hours)])
+    service = ToolExecutionService(store, ToolGateway(store), InMemoryTraceRecorder(), table_availability_client=review)
+    with using_clock(lambda: SENT):
+        _activate(store)
+        _persist(store, message)
+
+        def create(extra, step):
+            requirement = {"game_type": "red_center_mahjong", "stake": 2, "start_time_kind": "asap_when_full", **extra}
+            action = AgentAction("帮顾客组桌", "needs_tool", "核对口头时长", tool_calls=[
+                ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "requirement": requirement}),
+            ])
+            return service.execute_tool_calls(action, message=message, trace_id=message.message_id, step_index=step,
+                previous_step_tool_results=[], run_id="clockless-duration",
+                run_version=store.conversation_version(message.conversation_id)).tool_results[0]
+
+        original = create({"duration_hours": review_hours}, 1)
+        assert original.called is accept and original.allowed is accept
+        if not accept:
+            assert not store.games and not store.room_reservations
+            assert original.result["validation_error"]["code"] == "verified_table_availability_conflict"
+            if "左右" in text or "大概" in text:
+                feedback = compact_tool_result_dict(original.to_dict())["result"]
+                assert feedback["reference_tool_name"] == "create_game"
+                assert feedback["reference_requirement"] == {
+                    "game_type": "red_center_mahjong", "stake": 2, "start_time_kind": "asap_when_full",
+                }
+                assert "重新提交 create_game" in feedback["instruction"]
+                assert "只问开场时间" not in feedback["instruction"]
+            recorded = create({}, 2)
+            assert recorded.called
+            if "左右" in text or "大概" in text:
+                reply_facts = recorded.result["table_availability_evidence"]
+                assert reply_facts["approximate_play_duration_only"] is True
+                assert reply_facts["agreed_duration_hours"] is None
+                assert reply_facts["source_message_id"] == message.message_id
+        game, = store.games.values()
+        assert game.requirement.get("duration_hours") == (review_hours if accept else None)
+        assert game.remaining_seats() == 3
+    assert len(review.calls) == 1
+    assert json.loads(review.calls[0][0][1]["content"])["current_clock_observation"] == {"clock_count": 0, "duration_review": True}
+    if backend == "sqlite":
+        store._connection.close()
 
 
 def _multi_decision(*roles, **patch):
@@ -2139,6 +2542,67 @@ def test_rolling_evening_scope_preserves_unique_hard_departure_and_real_conflict
     store._connection.close()
 
 
+@pytest.mark.parametrize(("deadline_clause", "expected", "should_execute"), [
+    ("我今晚最多打到十一点", "23:00", True),
+    ("今晚上我最晚打到十一点", "23:00", True),
+    ("我今晚最多打到11:00", "11:00", False),
+    ("我今晚最多打到十一点 上午", "11:00", False),
+    ("我最多打到上午十一点", "11:00", False),
+])
+def test_current_deadline_daypart_is_independent_of_the_exact_opening_and_prior_sources(
+    deadline_clause, expected, should_execute, tmp_path,
+):
+    """早上核对今晚的硬离店，不把同桌开场的上界或以前来话限制成离店钟点。"""
+    at = datetime.fromisoformat("2026-11-26T09:11:30+08:00")
+    message = _incoming(f"六点半以后都行 你看凑个七点开能搭到几点 {deadline_clause}", sent=at)
+    store = SQLiteAgentStore(tmp_path / "point-opening-with-evening-deadline.sqlite3")
+    review = ReviewClient([_decision(5, clock_role="other", clock_roles=[
+        {"clock_ref": 1, "role": "arrival_not_before"}, {"clock_ref": 2, "role": "opening"},
+        {"clock_ref": 3, "role": "departure_deadline"},
+    ], opening_window={"start_at": "2026-11-26T19:00:00+08:00", "end_at": "2026-11-26T19:00:00+08:00"},
+        supporting_customer_refs=[3, 5], opening_customer_ref=None, has_fixed_opening_authority=False,
+        opening_dayparts={"date": "2026-11-26", "parts": ["evening"], "source_ref": 5},
+        accepted_stake_range={"min": 1, "max": 1}, max_duration_hours=None, agreed_duration_hours=None)])
+    service = ToolExecutionService(store, ToolGateway(store), InMemoryTraceRecorder(), table_availability_client=review)
+    with using_clock(lambda: at - timedelta(minutes=2)):
+        _activate(store, started=at - timedelta(minutes=2))
+        _persist(store, _incoming("红中两三块这桌有点大，有杭麻一块的吗", sent=at - timedelta(minutes=2),
+                                 message_id="prior-inventory"))
+        store.append_assistant_turn("dm", "没有合适的，要不帮你凑？", "prior-inventory",
+                                    metadata={"delivery_status": "delivered"})
+    with using_clock(lambda: at - timedelta(minutes=1)):
+        _persist(store, _incoming("行，帮我凑一桌杭麻一块的，我六点半以后能到",
+                                 sent=at - timedelta(minutes=1), message_id="prior-delegation"))
+        store.append_assistant_turn("dm", "你想定几点开？", "prior-delegation", metadata={"delivery_status": "delivered"})
+    with using_clock(lambda: at):
+        _persist(store, message)
+        before = []
+        for actor, duration in (("short", 3), ("long", 5)):
+            game, _ = store.create_game(conversation_id=actor, organizer_id=actor, organizer_name="顾客",
+                requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+                             "planned_start_at": "2026-11-26T19:00:00+08:00", "duration_hours": duration},
+                known_players=[], trace_id=actor)
+            before.append(game)
+        window = {"start_at": "2026-11-26T19:00:00+08:00", "end_at": "2026-11-26T19:00:00+08:00"}
+        params = {"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "no_smoking", "start_time_range": window}
+        missing_deadline = _execute_scope_search(service, message, params, step=1)
+        cutoff = f"2026-11-26T{expected}:00+08:00"
+        checked = missing_deadline.result["table_availability_evidence"]
+        assert checked["arrival_lookup_floor_at"] == "2026-11-26T18:30:00+08:00"
+        assert checked["must_end_by"] == checked["play_until_at"] == cutoff
+        assert checked["opening_window"] == window and checked["has_fixed_opening_authority"] is False
+        assert checked["agreed_duration_hours"] is None and checked["max_duration_hours"] is None
+        result = _execute_scope_search(service, message, {**params, "must_end_by": cutoff}, step=2)
+        assert (result.called, result.allowed) == (should_execute, should_execute)
+        if should_execute:
+            assert [match["game"]["game_id"] for match in result.result["matches"]] == [before[0].game_id]
+        else:
+            assert "最早开场不早于离店时间" in result.error
+        assert len(review.calls) == 1
+        assert [store.require_game(game.game_id).to_dict() for game in before] == [game.to_dict() for game in before]
+    store._connection.close()
+
+
 @pytest.mark.parametrize(("ending", "model_collapses_window", "selected_start", "authorized", "explicit_point"), [
     ("七点半到九点能开就好", False, "19:30", False, False),
     ("七点半到九点能开就好", True, "19:30", False, False),
@@ -2464,6 +2928,408 @@ def test_same_game_opening_confirmation_carries_prior_flexible_departure_into_re
     store._connection.close()
 
 
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("case", ["same_opening", "different_opening", "different_task", "hard_end", "no_write_scope"])
+def test_clockless_creation_continuation_only_reuses_matching_personal_end(tmp_path, backend, case):
+    """在补玩法时回带经过独立核实的个人钟点，桌状态、桌时长和其他会话不继承。"""
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "prior-end-continuation.db")
+    sent = SENT.replace(hour=19)
+    desired_end = "2026-11-26T22:30:00+08:00"
+    accepted_opening = "2026-11-26T20:00:00+08:00"
+    proposed_opening = "2026-11-26T20:30:00+08:00" if case == "different_opening" else accepted_opening
+    current = _incoming("红中，帮我登记吧。", sent=sent)
+    prior = "我最晚只能打到十点半" if case == "hard_end" else "我能打到十点半"
+    _activate(store, started=sent - timedelta(minutes=3))
+    with using_clock(lambda: sent - timedelta(minutes=3)):
+        _persist(store, _incoming(f"帮我凑一桌，两到三块。{prior}。", sent=sent - timedelta(minutes=3),
+                                  message_id="prior-end"))
+        store.append_assistant_turn("dm", "你打算几点开？", "first-shop", metadata={"delivery_status": "delivered"})
+    with using_clock(lambda: sent - timedelta(minutes=2)):
+        _persist(store, _incoming("八点开场行吗 烟况不限", sent=sent - timedelta(minutes=2),
+                                  message_id="prior-opening"))
+        store.append_assistant_turn("dm", "八点开，烟不限。你打什么麻将？", "second-shop",
+                                    metadata={"delivery_status": "delivered"})
+    trace = InMemoryTraceRecorder()
+    availability = ReviewClient([{"kind": "personal_play_until", "current_ref": 5,
+        "opening": {"customer_ref": 3, "clock_ref": 1}, "end": {"customer_ref": 1, "clock_ref": 1}}])
+    creation = ReviewClient([{"scope": "inquire" if case == "no_write_scope" else "create",
+                              "customer_ref": 1 if case == "different_task" else 5, "shop_offer_ref": None}])
+    service = ToolExecutionService(store, ToolGateway(store), trace, table_availability_client=availability,
+                                   creation_authorization_client=creation)
+    try:
+        with using_clock(lambda: sent):
+            if case == "different_task":
+                _activate(store, started=sent, reset=True)
+            _persist(store, current)
+            call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
+                "requirement": {"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
+                                "smoke_preference": "any", "planned_start_at": proposed_opening,
+                                "start_time_kind": "scheduled"}})
+            action = AgentAction(goal="登记顾客明确委托的待组桌", objective_status="needs_tool",
+                                 reasoning_summary="玩法已明确", tool_calls=[call])
+            result, = service.execute_tool_calls(action, message=current, trace_id="prior-end-continuation",
+                step_index=1, previous_step_tool_results=[], run_id="prior-end-continuation",
+                run_version=store.conversation_version("dm")).tool_results
+        assert len(availability.calls) == int(case not in {"different_task", "no_write_scope"})
+        if availability.calls:
+            system = availability.calls[0][0][0]["content"]
+            assert "table_schedule|personal_play_until|none" in system
+            assert "supporting_customer_refs" not in system and "arrival_not_before" not in system
+        assert result.called is (case != "no_write_scope")
+        assert result.allowed is (case != "no_write_scope")
+        if case == "no_write_scope":
+            assert not store.games
+        else:
+            game, = store.games.values()
+            assert game.planned_start_at.isoformat() == proposed_opening
+            assert not {"play_until_at", "must_end_by", "duration_hours", "max_duration_hours"} & game.requirement.keys()
+        compact = compact_tool_payload(result.result)
+        if case != "same_opening":
+            assert "table_availability_evidence" not in compact
+        else:
+            assert compact["table_availability_evidence"] == {
+                "play_until_at": desired_end,
+                "prior_play_until": {"customer_ref": 1, "clock_ref": 1, "source_message_id": "prior-end"},
+            }
+            own_seat = {"game_id": game.game_id, "participation_already_recorded": True}
+            facts = table_duration_facts_for_reply(store, [], own_seat)
+            assert facts["agreed_end_at"] is None
+            presented = build_reply_self_review_payload(
+                message=current, action=AgentAction(goal="核对建局回执", objective_status="completed",
+                    reasoning_summary="已登记，尚未约定散场", reply_to_user="八点红中，散场时间还没定。"),
+                review_items=[{"recipient_id": "guest", "text": "八点红中，散场时间还没定。",
+                               "table_duration_fit_evidence": facts}],
+                context_payload={"turn_tool_evidence": [{**result.to_dict(), "result": compact}]},
+                review_scope="reply_to_user",
+            )
+            assert any("play_until_at 是这个客人说的可打时间" in rule
+                       for rule in presented["semantic_fidelity_contract"]["rules"])
+    finally:
+        if backend == "sqlite":
+            store._connection.close()
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize(("proposed_duration", "read_cap"), [(None, None), (2, None), (3, None), (3, 2), (3, 3), (3, 4)])
+def test_clockless_creation_retains_selected_table_end(tmp_path, backend, proposed_duration, read_cap):
+    """补齐玩法后，已确定的待组桌排期写成确定时长，丢失或修改排期均在工具前阻断。"""
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "table-end.db")
+    sent = SENT.replace(hour=19)
+    opening = "2026-11-26T20:00:00+08:00"
+    end = "2026-11-26T23:00:00+08:00"
+    current = _incoming("红中麻将 有吗", sent=sent)
+    availability = ReviewClient([{"kind": "table_schedule", "current_ref": 3,
+        "opening": {"customer_ref": 1, "clock_ref": 1}, "end": {"customer_ref": 1, "clock_ref": 2}}])
+    authorization = ReviewClient([{"scope": "create", "customer_ref": 1, "shop_offer_ref": None}])
+    trace = InMemoryTraceRecorder()
+    service = ToolExecutionService(store, ToolGateway(store), trace,
+                                   table_availability_client=availability, creation_authorization_client=authorization)
+    try:
+        with using_clock(lambda: sent):
+            _activate(store, started=sent - timedelta(minutes=2))
+            _persist(store, _incoming("帮我凑一桌，八点开，两到三块，烟不限，打到十一点。", sent=sent - timedelta(minutes=2),
+                                      message_id="fixed-table-terms"))
+            store.append_assistant_turn("dm", "想打哪种麻将？", "shop", metadata={"delivery_status": "delivered"})
+            _persist(store, current)
+            terms = {"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
+                     "smoke_preference": "any", "planned_start_at": opening, "start_time_kind": "scheduled"}
+            reads = []
+            if read_cap is not None:
+                # 前面的实际库存检索使用个人最长时长筛项，建局仍须同时符合实查界限与确认排期。
+                search = ToolCall("search_current_games", {"lookup_scope": "personal",
+                                  "requirement": {**terms, "max_duration_hours": read_cap}})
+                read, = service.execute_tool_calls(
+                    AgentAction("查现成桌", "needs_tool", "", tool_calls=[search]), message=current,
+                    trace_id="table-end", step_index=1, previous_step_tool_results=[], run_id="table-end",
+                    run_version=store.conversation_version("dm"),
+                ).tool_results
+                assert read.called and read.allowed and read.result["requirement"]["max_duration_hours"] == read_cap
+                reads.append(read)
+            if proposed_duration is not None:
+                terms["duration_hours"] = proposed_duration
+            call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客",
+                                           "known_players": [], "requirement": terms})
+            action = AgentAction("登记待组桌", "needs_tool", "", tool_calls=[call])
+            result, = service.execute_tool_calls(action, message=current, trace_id="table-end",
+                step_index=len(reads) + 1, previous_step_tool_results=reads, run_id="table-end",
+                run_version=store.conversation_version("dm")).tool_results
+        assert len(availability.calls) == 1
+        if proposed_duration == 3 and read_cap in (None, 3):
+            assert result.called and result.allowed
+            game, = store.games.values()
+            assert game.planned_start_at.isoformat() == opening and game.planned_end_at.isoformat() == end
+            assert game.requirement["duration_hours"] == 3
+            assert not {"must_end_by", "max_duration_hours", "play_until_at"} & game.requirement.keys()
+            if read_cap == 3:
+                event, = [row.content for row in trace.get_trace("table-end") if row.step == "tool_read_duration_superseded"]
+                assert event["reason"] == "verified_table_schedule_preserves_read_cap"
+                assert event["superseded_fields"] == {"max_duration_hours": 3}
+        elif read_cap is not None:
+            assert not result.called and not result.allowed
+            assert f"max_duration_hours: expected {read_cap}" in result.error
+            assert not store.games
+        else:
+            assert not result.called and not result.allowed
+            assert "duration_hours=3.0" in result.error
+            assert result.result["table_availability_evidence"]["agreed_table_end_at"] == end
+            assert not store.games
+    finally:
+        if backend == "sqlite":
+            store._connection.close()
+
+
+@pytest.mark.parametrize(("ending", "confirmed"), [
+    ("打到晚上十一点", True),
+    ("我能打到晚上十一点", False),
+    ("我最多打到晚上十一点", False),
+    ("打到晚上十一点左右", False),
+])
+def test_selected_table_end_must_cite_an_exact_nonpersonal_clock(ending, confirmed):
+    """同一条来话可核对起止两个钟点，个人、上限和约数不组成整桌排期。"""
+    store = InMemoryAgentStore()
+    at = SENT.replace(hour=19)
+    opening = "2026-11-26T20:00:00+08:00"
+    message = _incoming(f"帮我凑一桌，晚上八点开，{ending}。", sent=at)
+    _activate(store, started=at)
+    _persist(store, message)
+    review = _decision(clock_role="other", opening_window={"start_at": opening, "end_at": opening},
+                       clock_roles=[{"clock_ref": 1, "role": "opening"}, {"clock_ref": 2, "role": "other"}],
+                       has_fixed_opening_authority=True, opening_customer_ref=1,
+                       agreed_table_end={"customer_ref": 1, "clock_ref": 2})
+    facts = _check(store, ReviewClient([review]), message)
+    assert facts.get("agreed_duration_hours") == (3.0 if confirmed else None)
+    assert facts.get("agreed_table_end_at") == ("2026-11-26T23:00:00+08:00" if confirmed else None)
+    assert "must_end_by" not in facts
+
+
+@pytest.mark.parametrize("initial_role", ["play_until", "other-with-old-reference", "other-with-null-reference"])
+def test_rev10_0146_current_flexible_end_is_visible_to_owner_reply_without_promising_a_table_end(
+    tmp_path, monkeypatch, initial_role,
+):
+    """原始查局和授权分开执行，本人柔性散场只进入成功建局回执及本人审查。"""
+    from mahjong_agent_runtime.domains import table_availability_authorization as module
+
+    lookup_at = datetime.fromisoformat("2026-11-25T19:05:00+08:00")
+    create_at = datetime.fromisoformat("2026-11-25T19:07:00+08:00")
+    cutoff = "2026-11-25T23:00:00+08:00"
+    lookup = _incoming("这会儿有红中的局吗 我打到十一点 2块3块的都行 有合适的吗",
+        sent=lookup_at, message_id="customer:role-event:54cc9e0eeb52fbcdaff456305c6efb6d29866d7d46c1a3a45ba21fb377d965bb")
+    create = _incoming("那就帮我组一桌吧 红中2块3块都行 我打到十一点",
+        sent=create_at, message_id="customer:role-event:abf9115f004b052925162b3535ae17dc30de7ca90a8ddc7ef653191560fd7416")
+    creation_review = _decision(3, clock_role="play_until", opening_window=None, supporting_customer_refs=[1, 3])
+    answers = [_decision(clock_role="play_until", opening_window=None)]
+    initially_other = initial_role != "play_until"
+    if initially_other:
+        monkeypatch.setattr(module, "model_response_source", lambda *args, **kwargs: {"http_response_complete": True})
+        # 两份复发回执都把本轮钟点写成 other，分别引用旧来话和明确留空。
+        prior = {"customer_ref": 1, "clock_ref": 1} if initial_role == "other-with-old-reference" else None
+        answers.extend([creation_review | {"clock_role": "other", "clock_roles": None, "opening_dayparts": None,
+            "max_duration_hours": None, "agreed_duration_hours": None, "opening_customer_ref": None,
+            "prior_play_until": prior}, {"clock_role": "play_until"}])
+    else:
+        answers.append(creation_review)
+    reviewer = ReviewClient(answers)
+    authorization = ReviewClient([{"scope": "create", "customer_ref": 3, "shop_offer_ref": None}])
+    store = SQLiteAgentStore(tmp_path / "rev10-0146-flexible-end.sqlite3")
+    trace = InMemoryTraceRecorder()
+    service = ToolExecutionService(store, ToolGateway(store), trace, table_availability_client=reviewer,
+                                   creation_authorization_client=authorization)
+    terms = {"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3}}
+
+    def submit(message, name, arguments, step):
+        action = AgentAction("按本轮原话处理红中牌桌", "needs_tool", "核实查局和结束时点",
+                             tool_calls=[ToolCall(name, arguments)])
+        return service.execute_tool_calls(action, message=message, trace_id=message.message_id, step_index=step,
+            previous_step_tool_results=[], run_id="rev10-0146", run_version=store.conversation_version("dm")).tool_results[0]
+
+    with using_clock(lambda: lookup_at):
+        _activate(store, started=lookup_at)
+        _persist(store, lookup)
+        other, _ = store.create_game(conversation_id="other", organizer_id="another-host", organizer_name="牌友",
+            trace_id="other-type", known_players=[], requirement={"game_type": "hangzhou_mahjong", "stake": 1})
+        rejected = submit(lookup, "search_current_games", {"lookup_scope": "personal",
+            "requirement": terms | {"must_end_by": cutoff}}, 1)
+        assert not rejected.called and not rejected.allowed
+        assert rejected.result["table_availability_evidence"]["play_until_at"] == cutoff
+        read = submit(lookup, "search_current_games", {"lookup_scope": "personal", "include_nearby": False,
+                                                       "requirement": terms}, 2)
+        assert read.called and read.allowed and read.result["matches"] == []
+        assert not read.result["customer_reply_contract"]["evidence_scope"]["supports_narrower_empty_claim"]
+        assert "must_end_by" not in read.result["requirement"] and "play_until_at" not in read.result["requirement"]
+        store.append_assistant_turn("dm", "这会儿没查到合适的红中现成局诶，2到3块打到十一点的。要不我帮你组一桌？",
+                                    "trace_6da7622410d9c70ba980b3de", metadata={"delivery_status": "delivered"})
+
+    with using_clock(lambda: create_at):
+        _persist(store, create)
+        args = {"organizer_id": "guest", "organizer_name": "顾客",
+                "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}
+        creating = terms | {"start_time_kind": "asap_when_full"}
+        for index, unsupported in enumerate(({"must_end_by": cutoff}, {"max_duration_hours": 3}, {"duration_hours": 3}), 1):
+            denied = submit(create, "create_game", args | {"requirement": creating | unsupported}, index)
+            assert not denied.called and not denied.allowed and denied.error
+            if index > 1:
+                assert denied.result["validation_error"]["code"] == "verified_table_availability_conflict"
+                assert denied.result["table_availability_evidence"]["play_until_at"] == cutoff
+        assert set(store.games) == {other.game_id} and not authorization.calls
+        result = submit(create, "create_game", args | {"requirement": creating}, 4)
+        assert result.called and result.allowed, result.error
+        game = store.require_game(result.result["game"]["game_id"])
+        assert len(authorization.calls) == 1 and len(reviewer.calls) == (3 if initially_other else 2)
+        if initially_other:
+            before, after = reviewer.calls[-2:]
+            assert json.loads(after[0][1]["content"]) == {
+                "current_customer_statement": create.text,
+                "current_clock_observation": json.loads(before[0][1]["content"])["current_clock_observation"],
+            }
+            assert after[1]["trace_id"] == before[1]["trace_id"] + ":repair"
+            assert 0 < after[1]["timeout_seconds"] <= before[1]["timeout_seconds"]
+            verified, = (event.content for event in trace.get_trace(create.message_id)
+                         if event.step == "table_availability_authorization_result")
+            assert verified["response_source"]["http_response_complete"] is True
+            assert verified["attempt"] == 1 and json.loads(verified["raw"])["prior_play_until"] == prior
+            repaired = verified["current_clock_review"]
+            assert repaired["attempt"] == 2 and repaired["clock_role"] == "play_until"
+            assert repaired["response_source"]["http_response_complete"] is True
+        assert game.remaining_seats() == 3 and game.planned_start_at is None and game.planned_end_at is None
+        assert not {"play_until_at", "must_end_by", "max_duration_hours", "duration_hours"} & game.requirement.keys()
+        compact = compact_tool_payload(result.result)
+        expected = {"play_until_at": cutoff, "current_play_until": {"source_message_id": create.message_id}}
+        assert compact["table_availability_evidence"] == expected
+        reply = AgentAction("确认已经登记", "completed", "散场时间还没定",
+                            reply_to_user="这桌给你记上了，还差三个人，散场时间还没定。")
+        from mahjong_agent_runtime.domains.delivered_game_offer import (
+            own_seat_fact_for_private_reply, table_duration_facts_for_reply,
+        )
+
+        tool_evidence = [{**result.to_dict(), "result": compact}]
+        own_seat = own_seat_fact_for_private_reply(store, create, [], tool_evidence, [])
+        table_duration = table_duration_facts_for_reply(store, [], own_seat)
+        assert table_duration == {"game_id": game.game_id, "planned_start_at": None,
+                                  "agreed_duration_hours": None, "agreed_end_at": None}
+        presented = build_reply_self_review_payload(
+            message=create, action=reply, review_items=[{
+                "recipient_id": "guest", "text": reply.reply_to_user, "table_duration_fit_evidence": table_duration,
+            }],
+            context_payload={"turn_tool_evidence": tool_evidence}, review_scope="reply_to_user",
+        )
+        assert presented["turn_tool_evidence"][0]["result"]["table_availability_evidence"] == expected
+        assert any("把这个钟点说成全桌安排属于 unsupported_conclusion" in rule
+                   for rule in presented["semantic_fidelity_contract"]["rules"])
+    store._connection.close()
+
+
+@pytest.mark.parametrize(("first_complete", "second_complete", "correction"), [
+    (True, True, {"clock_role": "other"}),
+    (True, True, {"clock_role": "departure_deadline"}),
+    (True, True, {"clock_role": "play_until", "max_duration_hours": 3}),
+    (True, False, {"clock_role": "play_until"}),
+    (False, True, {"clock_role": "play_until"}),
+    (True, True, TimeoutError("no response")),
+])
+def test_single_clock_repair_cannot_create_hard_or_unproven_terms(
+    monkeypatch, first_complete, second_complete, correction,
+):
+    """旧引用不能替当前不相关的钟点作证，复判无权改硬时限、时长或其他条件。"""
+    from mahjong_agent_runtime.domains import table_availability_authorization as module
+
+    sent = SENT.replace(hour=19)
+    earlier = sent - timedelta(minutes=2)
+    store = InMemoryAgentStore()
+    _activate(store, started=earlier)
+    _persist(store, _incoming("我可以打到十点半", sent=earlier, message_id="prior-end"))
+    message = _incoming("帮我找桌红中，十一点再告诉我结果", sent=sent)
+    _persist(store, message)
+    previous = _decision(2, clock_role="other", opening_window=None, supporting_customer_refs=[1, 2],
+                         prior_play_until={"customer_ref": 1, "clock_ref": 1})
+    client = ReviewClient([previous, correction])
+    trace = InMemoryTraceRecorder()
+    completeness = iter((first_complete, second_complete))
+    monkeypatch.setattr(module, "model_response_source",
+                        lambda *args, **kwargs: {"http_response_complete": next(completeness)})
+    times = iter((10.0, 13.0, 14.0))
+    monkeypatch.setattr(module, "monotonic", lambda: next(times))
+    result = _check(store, client, message, trace)
+
+    assert len(client.calls) == (2 if first_complete else 1)
+    verified, = (event.content for event in trace.events if event.step == "table_availability_authorization_result")
+    assert verified["attempt"] == 1
+    if first_complete:
+        assert client.calls[1][1]["timeout_seconds"] == 9.0
+        assert any(event.step == "table_availability_authorization_repair_prompt" for event in trace.events)
+        assert verified["current_clock_review"]["attempt"] == 2
+    assert result == {key: value for key, value in previous.items() if key != "prior_play_until"}
+    assert _check(store, client, message, trace, step=2) == result
+
+
+@pytest.mark.parametrize(("text", "read_scope", "decision_scope", "budget_spent", "incomplete_minutes"), [
+    ("无烟的川麻桌还有空位吗", None, "personal", False, False),
+    ("红中十一点那桌还有空位吗", None, "specific_table", False, False),
+    ("红中十一点那桌还有空位吗", "specific_table", "personal", False, False),
+    ("老板这会儿帮我组红中，我七点前已经在你店里了", None, "personal", False, False),
+    ("老板帮我找桌红中，我能打到十一点", None, "personal", True, False),
+    ("老板帮我找桌红中，我能打到十一点零七八分", None, "personal", False, True),
+])
+def test_single_clock_repair_excludes_unqualified_observations_and_specific_table_reads(
+    monkeypatch, text, read_scope, decision_scope, budget_spent, incomplete_minutes,
+):
+    """没有可用的本人钟点、独立原桌复核或超过本轮预算都不追加模型调用。"""
+    from mahjong_agent_runtime.domains import table_availability_authorization as module
+
+    sent = SENT.replace(hour=21)
+    store = InMemoryAgentStore()
+    _activate(store, started=sent)
+    message = _incoming(text, sent=sent)
+    _persist(store, message)
+    provisional = _decision(clock_role="other", lookup_scope=decision_scope, opening_window=None, prior_play_until=None)
+    client = ReviewClient([provisional])
+    trace = InMemoryTraceRecorder()
+    monkeypatch.setattr(module, "model_response_source", lambda *args, **kwargs: {"http_response_complete": True})
+    times = iter((10.0, 22.0 if budget_spent else 12.0))
+    monkeypatch.setattr(module, "monotonic", lambda: next(times))
+    checked = check_table_availability(store, client, message, trace_id=message.message_id, step_index=1,
+                                       timeout_seconds=12.0, trace_recorder=trace,
+                                       recheck_lookup_scope=read_scope, review_named_smoke=True)
+    if incomplete_minutes:
+        assert checked is None and client.calls == []
+    else:
+        assert checked["clock_role"] == "other" and len(client.calls) == 1
+    assert all(event.step != "table_availability_authorization_repair_prompt" for event in trace.events)
+
+
+@pytest.mark.parametrize("hard_end", [True, False])
+def test_current_flexible_end_projection_preserves_verified_agreed_duration(tmp_path, hard_end):
+    """固定开场及约定时长按原值入库，硬离店成立时不投影为本人柔性时点。"""
+    at = datetime.fromisoformat("2026-11-25T19:07:00+08:00")
+    opening = "2026-11-25T19:30:00+08:00"
+    end_text = "最晚晚上十一点得走" if hard_end else "我能打到晚上十一点"
+    message = _incoming(f"帮我组一桌红中，2块3块都行，今晚七点半开，就打两个小时。{end_text}。", sent=at)
+    decision = _decision(clock_role="other", has_fixed_opening_authority=True, opening_customer_ref=1,
+        opening_window={"start_at": opening, "end_at": opening}, agreed_duration_hours=2,
+        clock_roles=[{"clock_ref": 1, "role": "opening"},
+                     {"clock_ref": 2, "role": "departure_deadline" if hard_end else "play_until"}])
+    store = SQLiteAgentStore(tmp_path / "fixed-duration.sqlite3")
+    reviewer = ReviewClient([decision])
+    creation = ReviewClient([{"scope": "create", "customer_ref": 1, "shop_offer_ref": None}])
+    service = ToolExecutionService(store, ToolGateway(store), InMemoryTraceRecorder(), table_availability_client=reviewer,
+                                   creation_authorization_client=creation)
+    requirement = {"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
+                   "start_time_kind": "scheduled", "planned_start_at": opening, "duration_hours": 2}
+    action = AgentAction("按顾客约定登记", "needs_tool", "保留约定时长", tool_calls=[ToolCall("create_game", {
+        "organizer_id": "guest", "organizer_name": "顾客", "known_players": [], "requirement": requirement,
+    })])
+    with using_clock(lambda: at):
+        _activate(store, started=at)
+        _persist(store, message)
+        result = service.execute_tool_calls(action, message=message, trace_id=message.message_id, step_index=1,
+            previous_step_tool_results=[], run_id="duration-kind", run_version=store.conversation_version("dm")).tool_results[0]
+        assert result.called and result.allowed, result.error
+        game = store.require_game(result.result["game"]["game_id"])
+        assert game.requirement["duration_hours"] == 2
+        assert game.planned_end_at.isoformat() == "2026-11-25T21:30:00+08:00"
+        assert ("table_availability_evidence" not in result.result) == hard_end
+    store._connection.close()
+
+
 @pytest.mark.parametrize(("text", "source_change", "citation", "current_hard", "agreed_duration"), [
     ("那就按七点半开吧，最晚十点走", None, {"customer_ref": 1, "clock_ref": 1}, True, None),
     ("那就按七点半开吧，就打两个钟头", None, {"customer_ref": 1, "clock_ref": 1}, False, 2),
@@ -2608,6 +3474,33 @@ def test_arrival_scoped_departure_preserves_qualified_clocks_and_real_ambiguity(
 
     expected = f"2026-11-{cutoff}:00+08:00" if cutoff is not None else None
     assert decision.get("must_end_by") == expected
+    assert decision["opening_window"] is None and decision["has_fixed_opening_authority"] is False
+
+
+@pytest.mark.parametrize(("local_hour", "text", "floor", "cutoff"), [
+    (9, "老板 那桌杭麻0.5到1的 我七点能到 最多打到十点半 能搭一桌吗", "26T19:00", "26T22:30"),
+    (6, "老板 那桌杭麻0.5到1的 我七点能到 最多打到十点半 能搭一桌吗", "26T07:00", "26T10:30"),
+    (9, "我七点能到 最多打到上午十点半", "26T19:00", "26T10:30"),
+    (9, "我七点能到 最多打到10:30", "26T19:00", "26T10:30"),
+    (9, "我七点能到 最多打到明天十点半", None, "27T10:30"),
+])
+def test_bare_clock_pair_uses_only_same_day_compatible_departure(local_hour, text, floor, cutoff):
+    """原话晚间消歧以本轮同日时序为界，不把真正的上午或次日离店改为晚上。"""
+    at = datetime.fromisoformat(f"2026-11-26T{local_hour:02}:39:30+08:00")
+    earlier = datetime.fromisoformat("2026-11-25T19:00:00+08:00")
+    store = InMemoryAgentStore()
+    _activate(store, started=earlier)
+    _persist(store, _incoming("昨晚另外一桌八点能到，最晚打到十点", sent=earlier, message_id="prior-date"))
+    message = _incoming(text, sent=at)
+    _persist(store, message)
+    client = ReviewClient([_multi_decision("arrival_not_before", "departure_deadline", opening_dayparts=None) | {
+        "current_ref": 2, "supporting_customer_refs": [2],
+    }])
+
+    decision = _check(store, client, message)
+
+    assert decision.get("arrival_lookup_floor_at") == (f"2026-11-{floor}:00+08:00" if floor else None)
+    assert decision["must_end_by"] == f"2026-11-{cutoff}:00+08:00"
     assert decision["opening_window"] is None and decision["has_fixed_opening_authority"] is False
 
 
@@ -2915,7 +3808,9 @@ def test_v5_room_window_does_not_become_a_customer_agreed_duration(tmp_path, cas
         public, = compact_tool_payload(checked.result)["matches"]
         assert public["game"]["game_id"] == game.game_id
         assert public["game"].get("planned_end_at") == (planned_end if agreed else None)
-        proof = table_duration_facts_for_private_reply(store, seat_facts_for_private_reply(store, guest, [checked.to_dict()]))
+        proof = table_duration_facts_for_reply(
+            store, seat_facts_for_reply(store, guest, [checked.to_dict()], trace_id="guest-search"),
+        )
         assert proof["agreed_duration_hours"] == agreed
         assert proof["agreed_end_at"] == (planned_end if agreed else None)
 
@@ -3378,6 +4273,135 @@ def test_v7_0103_certified_empty_pool_is_not_evidence_of_an_unexecuted_deadline_
     store._connection.close()
 
 
+@pytest.mark.parametrize("include_eligible", [False, True])
+def test_rev12_0038_lookup_repair_carries_two_verified_times_and_blocks_unfixed_creation(tmp_path, include_eligible):
+    """回放原始来话和交替丢参的提议。只有合并条件的实查能返回候选，不登记开场未定的新桌。"""
+    at = datetime.fromisoformat("2026-11-25T19:02:00+08:00")
+    earliest = "2026-11-25T19:35:00+08:00"
+    cutoff = "2026-11-25T23:00:00+08:00"
+    reference = {"start_time_range": {"start_at": earliest, "end_at": cutoff}, "must_end_by": cutoff}
+    message = _incoming("老板 那就帮我组一桌吧 0.5的杭州麻将 我19:35能到 最晚打到23点 有烟无烟都行",
+        sent=at, message_id="customer:role-event:6a06b68bbde9d8a10af6e6e787e0c8acabe560e1b3e231bbfab3624c4c63325e")
+    review = ReviewClient([_decision(5, clock_role="other",
+        clock_roles=[{"clock_ref": 1, "role": "arrival_not_before"}, {"clock_ref": 2, "role": "departure_deadline"}],
+        opening_window=None, accepted_stake_range={"min": 0.5, "max": 0.5})])
+    creation = ReviewClient([])
+    store = SQLiteAgentStore(tmp_path / "rev12-0038.sqlite3")
+    trace = InMemoryTraceRecorder()
+    service = ToolExecutionService(store, ToolGateway(store), trace, table_availability_client=review,
+                                   creation_authorization_client=creation,
+                                   sandbox_flexible_opening_closes_at=time(23, 0))
+    terms = {"game_type": "hangzhou_mahjong", "stake": "0.5", "smoke_preference": "any"}
+    prefix = [
+        ("老板 七点半那桌0.5的还有位吗 我到得七点半 杭州麻将",
+         "七点半0.5的杭州麻将桌现在没查到有位诶。而且是凑齐才开，不保证到七点半还留着位置。"),
+        ("老板 七点半0.5的杭州麻将还有位吗 我19:30能到",
+         "暂时没核实到七点半那桌0.5杭州麻将的当前余位，这会儿也没查到能搭的0.5杭麻现成桌。你19:30能到是到店时间，人齐才开，不保证到时候还留着位。要不我帮你组一桌？"),
+    ]
+    with using_clock(lambda: at):
+        _activate(store, started=at - timedelta(minutes=2))
+        for index, (prior, reply) in enumerate(prefix):
+            previous = at - timedelta(minutes=2 - index)
+            with using_clock(lambda: previous):
+                _persist(store, _incoming(prior, sent=previous, message_id=f"prior-{index}"))
+                store.append_assistant_turn("dm", reply, f"shop-{index}", metadata={"delivery_status": "delivered"})
+        _persist(store, message)
+        available = {}
+        candidates = [("before_floor", "19:30", 3), ("after_cutoff", "21:00", 3)]
+        if include_eligible:
+            candidates.append(("eligible", "20:00", 3))
+        for team, slot, length in candidates:
+            game, _ = store.create_game(conversation_id=team, organizer_id=team, organizer_name="桌主",
+                trace_id=team, known_players=[], requirement={**terms, "start_time_kind": "scheduled",
+                "planned_start_at": f"2026-11-25T{slot}:00+08:00", "duration_hours": length})
+            available[team] = game.game_id
+        missing_end = _execute_scope_search(service, message, terms | {
+            "start_time_range": reference["start_time_range"]}, step=1, nearby=True)
+        missing_opening = _execute_scope_search(service, message, terms | {"must_end_by": cutoff}, step=2, nearby=True)
+        shorter = reference["start_time_range"] | {"end_at": "2026-11-25T22:30:00+08:00"}
+        narrower = _execute_scope_search(service, message, terms | {"start_time_range": shorter}, step=3)
+        assert narrower.result["reference_requirement"] == reference | {"start_time_range": shorter}
+        for denied in (missing_end, missing_opening):
+            assert not denied.called and not denied.allowed and not denied.state_transitions
+            proof = compact_tool_payload(denied.result)
+            assert proof["reference_requirement"] == reference and "include_nearby=false" in proof["instruction"]
+            assert proof["table_availability_evidence"]["arrival_lookup_floor_at"] == earliest
+        permitted = _execute_scope_search(service, message, terms | reference, step=4, nearby=False)
+        assert permitted.called and permitted.allowed, permitted.error
+        assert [row["game"]["game_id"] for row in permitted.result["matches"]] == (
+            [available["eligible"]] if include_eligible else [])
+        proposed = AgentAction("按当前委托组桌", "needs_tool", "尝试人齐开", tool_calls=[
+            ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
+                                     "requirement": {**terms, "start_time_kind": "asap_when_full"}}),
+        ])
+        blocked, = service.execute_tool_calls(proposed, message=message, trace_id=message.message_id,
+            previous_step_tool_results=[permitted], step_index=5, run_id="rev12-0038",
+            run_version=store.conversation_version("dm")).tool_results
+        assert not blocked.called and not blocked.allowed and "no enforceable earliest start" in blocked.error
+        assert all(word in blocked.result["instruction"] for word in (earliest, cutoff, "只问顾客能接受的具体开场", "waiting_user"))
+        assert set(store.games) == set(available.values()) and not store.room_reservations and not store.invite_drafts
+        assert not creation.calls and len(review.calls) == 1
+    store._connection.close()
+
+
+def test_rev12_0102_lookup_repair_keeps_all_verified_bounds_and_estimate_alternatives(tmp_path):
+    """复现独立核验的到店估计、硬离店、两小时上限，保留需确认的真实邻近局。"""
+    at = datetime.fromisoformat("2026-11-26T19:07:00+08:00")
+    prior_at = at - timedelta(minutes=2)
+    now_arrival = "2026-11-26T19:30:00+08:00"
+    cutoff = "2026-11-26T21:30:00+08:00"
+    message = _incoming("老板，那就麻烦帮我组一桌吧，红中1块档，我19:30能到，打到21点半。", sent=at,
+        message_id="customer:role-event:a30973ec15f3ce24a73681b83aa8e467b3c9ef7928fd8c64558b17700de4aa11")
+    review = ReviewClient([_decision(3, clock_role="other", opening_window=None, max_duration_hours=2,
+        clock_roles=[{"clock_ref": 1, "role": "arrival_estimate"}, {"clock_ref": 2, "role": "departure_deadline"}],
+        accepted_stake_range={"min": 1, "max": 1}, supporting_customer_refs=[1, 3])])
+    store = SQLiteAgentStore(tmp_path / "rev12-0102.sqlite3")
+    trace = InMemoryTraceRecorder()
+    service = ToolExecutionService(store, ToolGateway(store), trace, table_availability_client=review)
+    terms = {"game_type": "red_center_mahjong", "stake": 1}
+    reference = {"start_time_range": {"start_at": now_arrival, "end_at": cutoff},
+                 "must_end_by": cutoff, "max_duration_hours": 2}
+    with using_clock(lambda: prior_at):
+        _activate(store, started=prior_at)
+        _persist(store, _incoming("老板，红中1块档今晚还有合适的吗，我19:20能到，能打两个钟头",
+                                 sent=prior_at, message_id="prior-0102"))
+        store.append_assistant_turn("dm", "红中1块档今晚这会儿暂时没有能搭的桌诶，要不我帮你组一桌？",
+                                    "prior-offer-0102", metadata={"delivery_status": "delivered"})
+    with using_clock(lambda: at):
+        _persist(store, message)
+        near, _ = store.create_game(conversation_id="adjacent", organizer_id="host", organizer_name="桌主",
+            trace_id="adjacent", known_players=[], requirement=terms | {"start_time_kind": "scheduled",
+                "planned_start_at": "2026-11-26T19:25:00+08:00", "duration_hours": 2})
+        fixed = {"planned_start_at": now_arrival, "start_time": "19:30", "start_time_kind": "scheduled"}
+        without_deadline = _execute_scope_search(service, message, terms | fixed | {"max_duration_hours": 2}, step=1, nearby=True)
+        without_cap = _execute_scope_search(service, message, terms | fixed | {"must_end_by": cutoff}, step=2)
+        point_only = _execute_scope_search(service, message, terms | fixed | {
+            "must_end_by": cutoff, "max_duration_hours": 2}, step=3)
+        for denied in (without_deadline, without_cap, point_only):
+            assert not denied.called and not denied.allowed and not denied.state_transitions
+            evidence = compact_tool_payload(denied.result)
+            assert evidence["reference_requirement"] == reference
+            assert "到店只是估计" in evidence["instruction"] and "include_nearby=false" not in evidence["instruction"]
+            assert not evidence["table_availability_evidence"]["has_fixed_opening_authority"]
+        with_nearby = _execute_scope_search(service, message, terms | reference, step=4, nearby=True)
+        without_nearby = _execute_scope_search(service, message, terms | reference, step=5, nearby=False)
+        assert with_nearby.called and with_nearby.allowed and not with_nearby.result["matches"]
+        assert without_nearby.called and without_nearby.allowed and not without_nearby.result.get("nearby_options")
+        alternative, = with_nearby.result["nearby_options"]
+        assert alternative["game"]["game_id"] == near.game_id and alternative["requires_timing_confirmation"]
+        create = AgentAction("处理未选开场的新桌", "needs_tool", "以到店估计试开", tool_calls=[
+            ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
+                                     "requirement": terms | fixed | {"max_duration_hours": 2}}),
+        ])
+        refused, = service.execute_tool_calls(create, message=message, trace_id=message.message_id,
+            previous_step_tool_results=[with_nearby], step_index=6, run_id="rev12-0102",
+            run_version=store.conversation_version("dm")).tool_results
+        assert not refused.called and not refused.allowed and "还没选定固定开场" in refused.error
+        assert set(store.games) == {near.game_id} and not store.room_reservations and not store.invite_drafts
+    assert len(review.calls) == 1
+    store._connection.close()
+
+
 def test_v8_0402_arrival_and_deadline_feedback_requests_real_opening_without_repeating_queries(tmp_path):
     """冻结来话的到店、散场和时长都保留；只查真实库存，另有明确开场才写入。"""
     path = Path(__file__).resolve().parents[1] / "docs/venue_simulation_evidence/2026-11-27-v8-0402-conditional-opening-deadline.json"
@@ -3489,3 +4513,182 @@ def test_current_prompt_cannot_be_cited_after_new_receipt_or_be_fabricated():
     assert not store.idempotency_ledger
     assert _check(store, client, message, trace) is None and len(client.calls) == 1
     assert trace.get_trace("current")[-1].step == "table_availability_authorization_superseded"
+
+
+@pytest.mark.parametrize(("deadline_clause", "timeout_at", "can_search"), [
+    ("十点", "22:00", True),
+    ("十点半", "22:30", True),
+    ("上午十点", "10:00", False),
+    ("10:30", "10:30", False),
+    ("十点 上午", "10:00", False),
+    ("七点半", "19:30", False),
+])
+def test_confirmed_evening_opening_disambiguates_literal_current_deadline(deadline_clause, timeout_at, can_search):
+    """核对真实工具入参和反例，截止时间不成为已约定的时长。"""
+    at = datetime.fromisoformat("2026-11-26T09:11:30+08:00")
+    start = "2026-11-26T19:30:00+08:00"
+    window = {"start_at": start, "end_at": start}
+    current = _incoming(f"那就帮我凑一桌吧，一块的杭麻，七点半开，我最多打到{deadline_clause}。", sent=at)
+    store, traces = InMemoryAgentStore(), InMemoryTraceRecorder()
+    verifier = ReviewClient([_decision(1, clock_role="other", clock_roles=[
+        {"clock_ref": 1, "role": "opening"}, {"clock_ref": 2, "role": "departure_deadline"},
+    ], opening_window=window, opening_customer_ref=1, has_fixed_opening_authority=True,
+        max_duration_hours=None, agreed_duration_hours=None, accepted_stake_range={"min": 1, "max": 1})])
+    service = ToolExecutionService(store, ToolGateway(store), traces, table_availability_client=verifier)
+    expected_deadline = f"2026-11-26T{timeout_at}:00+08:00"
+    with using_clock(lambda: at):
+        _activate(store, started=at)
+        _persist(store, current)
+        query = {"game_type": "hangzhou_mahjong", "stake": "1", "start_time_range": window}
+        missing_deadline = _execute_scope_search(service, current, query, step=1)
+        assert not missing_deadline.called
+        confirmed = missing_deadline.result["table_availability_evidence"]
+        assert confirmed["must_end_by"] == expected_deadline
+        assert confirmed["has_fixed_opening_authority"] is True
+        assert confirmed["agreed_duration_hours"] is None and confirmed["max_duration_hours"] is None
+        result = _execute_scope_search(service, current, query | {"must_end_by": expected_deadline}, step=2)
+    assert result.called is can_search
+    assert not store.games
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize(("prior_text", "shop_text", "current_text", "lookup_scope", "opening_approved"), [
+    ("替我找人凑一桌吧。", "想定几点开？",
+     "杭麻一块的，无烟。晚上八点开合适吗？我七点半能到。", "personal", True),
+    ("先看看有没有现成桌。", "你想看几点的？",
+     "晚上八点有杭麻吗？我七点半能到。", "personal", False),
+    ("这张桌我还没想好加不加。", "你想问这桌几点开吗？",
+     "原来那桌能改到八点开吗？我七点半能到。", "specific_table", False),
+    ("我替朋友问问。", "他想提几点？",
+     "他们八点开合适吗？我七点半能到。", "other", False),
+])
+def test_fixed_opening_choice_depends_on_same_task_delegation_and_reply(
+    tmp_path, backend, prior_text, shop_text, current_text, lookup_scope, opening_approved,
+):
+    """同一个钟点的建议依赖同任务语境；只有独立核验的本人选择才能进入建局校验。"""
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "opening-answer.sqlite")
+    at = datetime.fromisoformat("2026-11-26T19:09:00+08:00")
+    opening = "2026-11-26T20:00:00+08:00"
+    prior = _incoming(prior_text, sent=at - timedelta(minutes=2), message_id="prior-request")
+    current = _incoming(current_text, sent=at)
+    window = {"start_at": opening, "end_at": opening} if lookup_scope == "personal" else None
+    availability = ReviewClient([_multi_decision("opening", "arrival_estimate", current_ref=3,
+        lookup_scope=lookup_scope, supporting_customer_refs=[1, 3],
+        opening_customer_ref=3 if opening_approved else None, has_fixed_opening_authority=opening_approved)
+        | {"opening_window": window}])
+    creation = ReviewClient([{"scope": "create", "customer_ref": 1, "shop_offer_ref": None}])
+    trace = InMemoryTraceRecorder()
+    service = ToolExecutionService(store, ToolGateway(store), trace, table_availability_client=availability,
+                                   creation_authorization_client=creation)
+    with using_clock(lambda: prior.sent_at):
+        _activate(store, started=prior.sent_at)
+        _persist(store, prior)
+        store.append_assistant_turn("dm", shop_text, "shop-asks-opening", metadata={"delivery_status": "delivered"})
+    with using_clock(lambda: at):
+        _persist(store, current)
+        call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
+            "requirement": {"game_type": "hangzhou_mahjong", "stake": 1, "planned_start_at": opening,
+                            "start_time_kind": "scheduled", "smoke_preference": "no_smoking"}})
+        result, = service.execute_tool_calls(AgentAction("创建待组桌", "needs_tool", "独立核对本人选时", tool_calls=[call]),
+            message=current, trace_id=current.message_id, previous_step_tool_results=[], step_index=1, run_id="opening-answer",
+            run_version=store.conversation_version("dm")).tool_results
+        system, inputs = availability.calls[0][0]
+        assert "店家刚请本人选开场" in system["content"] and "本人还要再决定时" in system["content"]
+        evidence = json.loads(inputs["content"])["conversation"]
+        assert [(item["speaker"], item["text"]) for item in evidence] == [
+            ("customer", prior_text), ("shop", shop_text), ("customer", current_text),
+        ]
+        assert result.called == result.allowed == opening_approved, result.to_dict()
+        assert bool(store.games) == bool(creation.calls) == opening_approved
+        if opening_approved:
+            game, = store.games.values()
+            assert game.planned_start_at.isoformat() == opening and game.remaining_seats() == 3
+        else:
+            assert not result.state_transitions
+    if isinstance(store, SQLiteAgentStore):
+        store._connection.close()
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("citation_style", ["source_and_quote", "unique_earlier_quote"])
+def test_same_task_prior_personal_duration_reaches_new_table_reply_without_changing_terms(tmp_path, backend, citation_style):
+    """多轮确认的建局结果须解释本人此前的时长，约数仍只用于同本人沟通。"""
+    now_at = SENT + timedelta(minutes=2)
+    opening = "2026-11-26T19:00:00+08:00"
+    preference = "我想打两三个小时"
+    prior = _incoming("那帮我凑一桌红中吧，" + preference, sent=SENT, message_id="personal-duration")
+    current = _incoming("按七点开场凑吧，烟都可。", sent=now_at)
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "prior-duration.sqlite3")
+    with using_clock(lambda: SENT):
+        _activate(store)
+        _persist(store, prior)
+        store.append_assistant_turn("dm", "这桌几点开？烟都可以吗？", "ask-terms",
+                                    metadata={"delivery_status": "delivered"})
+    citation = {"customer_ref": 1, "quote": preference}
+    timing_fact = ({"prior_personal_duration": citation} if citation_style == "source_and_quote"
+                   else {"personal_duration_quote": preference})
+    checked = _decision(3, clock_role="opening", opening_customer_ref=3,
+                        opening_window={"start_at": opening, "end_at": opening},
+                        supporting_customer_refs=[1, 3], has_fixed_opening_authority=True,
+                        **timing_fact)
+    review = ReviewClient([checked])
+    creation = ReviewClient([{"scope": "create", "customer_ref": 1, "shop_offer_ref": None}])
+    service = ToolExecutionService(store, ToolGateway(store), InMemoryTraceRecorder(),
+                                   table_availability_client=review, creation_authorization_client=creation)
+    requirement = {"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
+                   "planned_start_at": opening, "start_time_kind": "scheduled", "smoke_preference": "any"}
+    call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客",
+                                   "known_players": [], "requirement": requirement})
+    action = AgentAction(goal="按开场确认登记同桌", objective_status="needs_tool", reasoning_summary="", tool_calls=[call])
+    with using_clock(lambda: now_at):
+        _persist(store, current)
+        result = service.execute_tool_calls(action, message=current, trace_id="register", step_index=1,
+            previous_step_tool_results=[], run_id="duration-create", run_version=store.conversation_version("dm"))
+    created = result.tool_results[0]
+    assert created.called and created.allowed and not created.error
+    game, = store.games.values()
+    assert game.planned_start_at.isoformat() == opening
+    assert all(key not in game.requirement for key in ("duration_hours", "max_duration_hours", "must_end_by"))
+    proof = compact_tool_payload(created.result)["table_availability_evidence"]
+    assert proof["prior_personal_duration"] == {**citation, "source_message_id": prior.message_id}
+    assert proof["personal_play_duration_only"] is True and proof["agreed_duration_hours"] is None
+    assert "source_message_id" not in proof and "还没约定" in proof["reply_instruction"]
+    reply = AgentAction(goal="告知登记", objective_status="completed", reasoning_summary="", reply_to_user="给你记上了。")
+    projected = build_reply_self_review_payload(
+        message=current, action=reply, review_items=[{"recipient_id": "guest", "text": reply.reply_to_user}],
+        review_scope="reply_to_user", context_payload={"turn_tool_evidence": [created.to_dict()]},
+    )
+    assert projected["turn_tool_evidence"][0]["result"]["table_availability_evidence"] == proof
+    assert any("这桌打多久还没约定" in rule and "semantic_fact_loss" in rule
+               for rule in projected["semantic_fidelity_contract"]["rules"])
+    assert len(review.calls) == len(creation.calls) == 1
+
+
+@pytest.mark.parametrize("fault", ["unsupported_ref", "invented_quote", "prior_calendar_day",
+                                   "current_duration_replaced", "prior_hard_limit", "different_task"])
+def test_prior_personal_duration_cannot_override_current_or_unrelated_terms(fault):
+    """无精确来源、另日另任务、新时长或硬约束，均不允许用旧的个人时长触发回复义务。"""
+    now_at = SENT + timedelta(minutes=2)
+    previous_at = SENT - timedelta(days=1) if fault == "prior_calendar_day" else SENT
+    text = "我想打两三个小时" if fault != "prior_hard_limit" else "我最多打两个小时"
+    next_text = "七点开，烟都可。"
+    if fault == "current_duration_replaced":
+        next_text = "七点开，烟都可，打四个小时吧。"
+    before = _incoming("帮我组一桌，" + text, sent=previous_at, message_id="before-duration")
+    current = _incoming(next_text, sent=now_at)
+    store = InMemoryAgentStore()
+    with using_clock(lambda: previous_at):
+        _activate(store, started=previous_at)
+        _persist(store, before)
+    with using_clock(lambda: now_at):
+        if fault == "different_task":
+            _activate(store, started=now_at, reset=True)
+        _persist(store, current)
+        ref = 1 if fault == "different_task" else 2
+        quote = "我想打五个小时" if fault == "invented_quote" else text
+        support = [ref] if fault in ("unsupported_ref", "different_task") else [1, ref]
+        opening = "2026-11-26T19:00:00+08:00"
+        checked = _check(store, ReviewClient([_decision(ref, clock_role="opening", opening_customer_ref=ref,
+            has_fixed_opening_authority=True, opening_window={"start_at": opening, "end_at": opening},
+            prior_personal_duration={"customer_ref": 1, "quote": quote}, supporting_customer_refs=support)]), current)
+    assert checked is not None and "prior_personal_duration" not in checked

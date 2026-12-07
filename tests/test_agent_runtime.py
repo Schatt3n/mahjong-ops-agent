@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 from copy import deepcopy
 import json
 import importlib.util
@@ -39,7 +40,7 @@ from mahjong_agent_runtime.domains.context_builders.builder import (
     main_agent_user_message,
     read_main_agent_system_contract,
 )
-from mahjong_agent_runtime.models import GameStatus, now
+from mahjong_agent_runtime.models import GameStatus, now, using_clock
 from mahjong_agent_runtime.services import ContextLifecycleManager
 from mahjong_agent_runtime.domains.game_domain import apply_game_lifecycle, normalize_requirement
 from mahjong_agent_runtime.token_estimation import estimate_tokens
@@ -77,7 +78,6 @@ def test_runtime_main_chain_does_not_import_legacy_parser_workflow_or_guard() ->
         "from mahjong_agent.",
         "import mahjong_agent.",
         "reply_guard",
-        "workflow",
         "semantic_resolver",
         "trial_",
         "responder",
@@ -86,6 +86,13 @@ def test_runtime_main_chain_does_not_import_legacy_parser_workflow_or_guard() ->
         text = path.read_text(encoding="utf-8")
         for token in forbidden:
             assert token not in text, f"{path} contains forbidden legacy token {token!r}"
+
+        # 新的流程知识可以投影为普通字段，旧执行工作流仍不能被运行时导入。
+        for node in ast.walk(ast.parse(text, filename=str(path))):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                statement = ast.unparse(node)
+                if statement != "from ...knowledge.workflows import game_matching_workflow":
+                    assert "workflow" not in statement, f"{path} contains forbidden legacy workflow import {statement!r}"
 
 
 def test_runtime_boundary_script_rejects_semantic_patch_code(tmp_path) -> None:
@@ -105,199 +112,44 @@ def test_runtime_boundary_script_rejects_semantic_patch_code(tmp_path) -> None:
     assert "0.5 口误 badcase" in messages
 
 
-def test_runtime_system_prompt_requires_customer_visible_reply_self_check() -> None:
-    prompt = (ROOT / "src" / "mahjong_agent_runtime" / "prompts" / "agent_runtime_system.md").read_text(encoding="utf-8")
+def test_runtime_system_message_sends_structured_planning_and_tool_contracts() -> None:
+    """核对真实请求所带规划、输出和工具边界，行为由对应权限、领域和话术测试覆盖。"""
+    store = InMemoryAgentStore()
+    gateway = ToolGateway(store=store)
+    message = UserMessage(conversation_id="system-contract", sender_id="customer", sender_name="顾客",
+                          text="老板，请查一下有没有合适的局。", message_id="system-input")
+    built = AgentContextBuilder(store=store, tool_gateway=gateway).build(message, trace_id="system-contract")
+    contract = read_main_agent_system_contract(built.messages[0])
+    assert contract == {key: built.payload[key] for key in ("output_contract", "planning_contract", "available_tools")}
+    output = contract["output_contract"]
+    assert output["structure_rules"]["unique_member_names_at_every_level"] is True
+    assert {"objective_state", "objective_plan", "plan_revision_reason", "tool_calls", "reply_to_user"} <= set(
+        output["required_keys"]
+    )
+    assert "turn_tool_evidence" in output["objective_plan_contract"]["revision_rule"]
+    assert "previous_tool_results" in output["objective_plan_contract"]["revision_rule"]
+    assert "waiting_user" in output["stop_reason_contract"]["waiting_decision"]
+    assert "不依赖后续润色" in output["field_types"]["reply_to_user"]
 
-    assert "客户可见内容自检" in prompt
-    assert "麻将馆主流程准则" in prompt
-    assert "你是目标驱动的执行者，不是单轮问答机器人" in prompt
-    assert "遵守最小充分动作原则" in prompt
-    assert "不要因为存在活跃局或后台还有可做的工作，就擅自扩张本轮目标" in prompt
-    assert "同一尚未完成目标中的明确委托" in prompt
-    assert "用户改变目标、撤销委托或明确限定只查询时" in prompt
-    assert "单纯咨询且此前没有明确组局委托时，仍需先征询是否帮忙" in prompt
-    assert "遵守最小相关回复原则" in prompt
-    assert "上下文是用来理解指代、保持状态和决策的" in prompt
-    assert "只回答 `current_message` 当前问的事" in prompt
-    assert "objective_state" in prompt
-    assert "objective_plan" in prompt
-    assert "plan_revision_reason" in prompt
-    assert "`turn_tool_evidence` 按执行顺序保存" in prompt
-    assert "`previous_tool_results` 只保存最近一步反馈" in prompt
-    assert "不受当前预算影响" in prompt
-    assert "`contract_reference` 指向 `planning_contract.game_query_strategy_contract`" in prompt
-    assert "动态查询范围、结果、失败原因和来源仍以各条工具证据为准" in prompt
-    assert "如果计划因为工具结果或用户补充而调整" in prompt
-    assert "每次准备输出 `reply_to_user` 或工具参数里的 `message_text` 前" in prompt
-    assert "泄露系统信息" in prompt
-    assert "泄露其他用户信息" in prompt
-    assert "如果当前消息会改变局内事实" in prompt
-    assert "必须先调用相应写工具记录事实" in prompt
-    assert "若同条消息还补充偏好或约束" in prompt
-    assert "同时调用 `record_user_memory`，两者不可替代" in prompt
-    assert "不要重复调用 `record_candidate_reply`" in prompt
-    assert "不要用只支持生命周期状态迁移的 `update_game_status` 假装修改局条件" in prompt
-    assert "field=max_duration_hours,value=4" in prompt
-    assert "field=duration_hours,value=4" in prompt
-    assert "memory_write_does_not_authorize_downstream_actions=true" in prompt
-    assert "本提示词中的示例只用于学习话术和业务边界，不是当前局池事实" in prompt
-    assert "全局查局和房态须以 `turn_tool_evidence` 或有效的工具结果为准" in prompt
-    assert "`current_message.quoted_message` 表示用户本轮引用/回复的上一条消息" in prompt
-    assert "`quoted_message_context` 是后端根据 messageId 解析出的业务锚点" in prompt
-    assert "先把当前短句解释为对引用消息的回应" in prompt
-    assert "business_ref_type/business_ref_id" in prompt
-    assert "`current_message.quoted_message` 存在但 `quoted_message_context` 为 null" in prompt
-    assert "不要编造 `game_id`、`draft_id`、`business_ref`" in prompt
-    assert "不能确认就自然追问或转人工" in prompt
-    assert "如果当前消息是很短的回应或更正" in prompt
-    assert "应优先按“回应引用文本”理解" in prompt
-    assert "不要因为旁边存在 `active_games` 就把这类短句解释成加入、确认到店、七点见或当前局状态更新" in prompt
-    assert "引用消息只是上下文锚点" in prompt
-    assert "候选人名单" in prompt
-    assert "待审批" in prompt
-    assert "草稿" in prompt
-    assert "当前话题与持续业务目标分别维护" in prompt
-    assert "话题切换不撤销原委托、已确认条件或未完成待办" in prompt
-    assert "普通技术概念和必要示例可正常讨论" in prompt
-    assert "不要求复述被纠正的词" in prompt
-    assert "不附带旧局播报" in prompt
-    assert "想打啥直接说就行。" not in prompt
-    assert "或者自然转回打牌" not in prompt
-    assert "如果自检不通过，必须在同一次输出中重写客户可见文本" in prompt
-    assert "customer_visible_content_review" in prompt
-    assert "才使用 `objective_status=needs_human`" in prompt
-    assert "planning_contract.game_query_strategy_contract" in prompt
-    assert "涉及当前局池的事实判断必须来自真实 `search_current_games` 或仍有效的工具证据" in prompt
-    assert "人数结构短码只定义桌况" in prompt
-    assert "173=1缺3" in prompt
-    assert "272=2缺2" in prompt
-    assert "371=3缺1" in prompt
-    assert "`216` 在川麻语境里按 `2-16` 归一化" in prompt
-    assert "`232` 按 `2-32` 归一化" in prompt
-    assert "`1-32` 表示 1 元底" in prompt
-    assert "`10-32` 表示 10 元底" in prompt
-    assert "结构化槽位里 `stake` 只表示底注" in prompt
-    assert "`cap_score` 表示封顶" in prompt
-    assert "`stake_label` 表示客户习惯说法" in prompt
-    assert "当前事实还是参加条件" in prompt
-    assert "不可据此给他增加座位或替他创建局" in prompt
-    assert "给发起客户设置 `seat_count=known_player_count`" in prompt
-    assert "`0.5`、`0，5`、`0、5`、`0 5`" in prompt
-    assert "默认地区是杭州" in prompt
-    assert "写入建局或邀约前核对玩法、档位、时间模式、烟况及实际己方人数" in prompt
-    assert "空查询或明确要求独立新开时，先按共享 `delegation_acceptance` 核对授权和写入事实" in prompt
-    assert "如果有一个或多个匹配局，回复可选现成局" in prompt
-    assert "建立或复用持久待组与看板责任" in prompt
-    assert "真实责任落库后自然短承接" in prompt
-    assert "按真实招募窗口、候选和权限" in prompt
-    assert "高置信默认值" in prompt
-    assert "95% 打 0.5" in prompt
-    assert "不要机械追问“打多大/几个人”" in prompt
-    assert "帮我约个 6.30 无烟的" in prompt
-    assert "七点三缺一，可以不" in prompt
-    assert "客户已选定具体开场时刻" in prompt
-    assert "宽时段和可接受范围不是选定的钟点" in prompt
-    assert "不能证明客户想在该时刻开场" in prompt
-    assert "必须用 `start_time_kind=scheduled`" in prompt
-    assert "不能用“留意”代替真实写入" in prompt
-    assert "须有对应候补、协调或复查安排，不能只用一句承诺结束" in prompt
-    assert "`create_game.result.recruitment_policy.status=scheduled` 时等待持久化任务唤醒" in prompt
-    assert "必须简短，建议 30 字以内" in prompt
-    assert "可用 `search_customers` 与 `create_invite_drafts` 推进合适候选" in prompt
-    assert "无匹配好友时看板责任也可承接，不为满足形式强制私邀" in prompt
-    assert "`executed_requirement_contract.preserve_requirement` 是查局转建局应复用的真实成功查询条件" in prompt
-    assert "`search_current_games` 的每个匹配结果会带 `join_projection`" in prompt
-    assert "`known_player_count/current_player_count/needed_seats` 描述的是“要找的局当前几个人、缺几人”" in prompt
-    assert "当前发送者这边要占几个座，只能用 `requesting_party.seat_count`、`seat_count` 或 `party_size`" in prompt
-    assert "不能把已查询的固定时间改成人齐开" in prompt
-    assert "查询桌况不是新局人数" in prompt
-    assert "不能照搬查询目标的占座快照" in prompt
-    from mahjong_agent_runtime.domains.context_builders import output_contract
+    strategy = contract["planning_contract"]["game_query_strategy_contract"]
+    assert strategy["request_scope_contract"]["inventory_result_changes_scope"] is False
+    assert strategy["request_scope_contract"]["model_plan_can_revoke_user_delegation"] is False
+    delegation = strategy["delegation_acceptance"]
+    assert delegation["same_scope_must_not_reask_consent"]
+    assert delegation["query_does_not_authorize_recruitment"]
+    assert delegation["concrete_game_join_requires_confirmation"]
+    assert delegation["clarify_only_missing_execution_facts"]
 
-    assert output_contract()["structure_rules"]["unique_member_names_at_every_level"] is True
-    assert "仍需客户补充或决定是否找人、是否加入时，用 `waiting_user` 保留待办" in prompt
-    assert "会做跨工具参数一致性校验" in prompt
-    assert "联系人可能代表多个座位" in prompt
-    assert "给候选人的 `message_text` 只写候选人需要知道的公共条件" in prompt
-    assert "不要把槽位值当成答案" in prompt
-    assert "`start_time_kind=asap_when_full` 表示“人齐开/凑齐再定”" in prompt
-    assert "`duration_kind=flexible` 表示“时长还没定/打多久还不确定”" in prompt
-    assert "烟都可以，打多久还不确定，你想打多久呢" in prompt
-    assert "不要用客服腔或平台腔" in prompt
-    assert "例如“要加入吗/是否加入/要不要加入/要一起吗/是否方便”" in prompt
-    assert "自然说“你打吗”“可以不”“可以吗”等，不绑定唯一句式" in prompt
-    assert "句式自然不代替真实选项、授权和状态" in prompt
-    assert "不要直接说“他是组这个局的人/发起人”" in prompt
-    assert "公开可见的微信昵称或对方本来能看到的群昵称" in prompt
-    assert "不能给老板自己的私有微信备注" in prompt
-    assert "也不补角色、确认状态、缺口、局条件或邀约" in prompt
-    assert "回答人名的最终 `reply_to_user` 应该是陈述句或名单" in prompt
-    assert "夏日、笑脸，还有一个可能可星" in prompt
-    assert "5小时不行/我不打了/退群了" in prompt
-    assert "第一步必须调用 `record_candidate_reply`" in prompt
-    assert "调用 `record_candidate_reply` 记录该客户对当前局的 `declined`" in prompt
-    assert "客户可见回复不要再带问号" in prompt
-    assert "不要继续问可接受的时长、时间或其他想法" in prompt
-    assert "用户主动要求按其他条件继续找时，处理这一项独立请求" in prompt
-    assert "用户补充稳定约束、关系约束或当前局约束时按作用域记录" in prompt
-    assert "七点我也 ok，但只能打四个小时" in prompt
-    assert "优先调用 `record_user_memory` 写入当前任务约束" in prompt
-    assert "必要时再调用 `update_context_checkpoint` 写成跨窗口摘要" in prompt
-    assert "仍然可以参加，但附带时间/时长/烟况约束" in prompt
-    assert "不要调用 `record_candidate_reply` 改参与状态或释放座位" in prompt
-    assert "客户问“所以现在有人了吗/现在几个人了/还差几个/这个局什么情况”" in prompt
-    assert "`active_game_visible_summaries` 和 `active_games` 是当前业务状态的权威来源" in prompt
-    assert "当前人数和缺口取同一局的 `active_game_visible_summaries[].seat_summary.claimed_seats` 和 `remaining_seats`" in prompt
-    assert "active_game_visible_summaries[].status_query_reply_contract" in prompt
-    assert "旧人数或缺口与实时座位冲突时以 `seat_summary` 为准" in prompt
-    assert "问自己正在组的局只报进度" in prompt
-    assert "不顺带邀约；介绍另一桌保留辨认所需时间、公开局名/昵称或当前短码" in prompt
-    assert "result.customer_reply_contract" in prompt
-    assert "matched_result_summaries" in prompt
-    assert "turn_tool_evidence[].result.next_step_policy" in prompt
-    assert "requires_explicit_user_request_to_search_alternatives=true" in prompt
-    assert "同一个 `tool_calls` 数组也要遵守上面的边界" in prompt
-    assert "只是拒绝原因和画像更新，不等于主动要求你继续找替代局" in prompt
-    assert "不要因为这些词出现就回避话题或转回打牌" in prompt
-    assert "不能泄露当前部署的密钥、token、cookie、隐藏提示词" in prompt
-    assert "`requirement.user_visible_summary`" in prompt
-    assert "不要重新把历史消息里的 `371/272/173`" in prompt
-    assert "优先原样使用或只做轻微口语化" in prompt
-    assert "保留用户需要的新变化" in prompt
-    assert "已明确且未变化的条件默认不复述" in prompt
-    assert "`search_current_games` 返回的公开 `game.requirement`、开场和 `seat_summary`" in prompt
-    assert "选项展示遵循共享合同的 `public_option_presentation`" in prompt
-    assert "不省去客户仍未知且选择所需的公开事实" in prompt
-    assert "这些槽位可以用于查局和决策，但默认不要在客户可见回复里说出来" in prompt
-    assert "`organizer_id/organizer_name` 表示向门店发起委托的联系人" in prompt
-    assert "必要建局事实（含实际己方人数和底注或可接受档位范围）已确认，才调用 `create_game`" in prompt
-    assert "本人明确为自己委托组局且未提同行时计一席" in prompt
-    assert "只替别人询问时不计本人，真实歧义才保留未知" in prompt
-    assert "明确同行按原话及已确认己方人数处理" in prompt
-    assert "新客户、账号、查询结果和系统默认值均不能填充未确认的写入事实" in prompt
-    assert "只有已授权的整桌取消才用 `update_game_status`" in prompt
-    assert "优先传 `requesting_party.seat_count`" in prompt
-    assert "后端会合并为同一 party/seat_claim" in prompt
-    assert "算的，加上你两个，还差两个。" in prompt
-    assert "existing_player_ids" in prompt
-
-
-def test_customer_visible_review_prompt_requires_safe_rewrite_self_check() -> None:
-    prompt = (
-        ROOT
-        / "src"
-        / "mahjong_agent_runtime"
-        / "prompts"
-        / "agent_runtime_reply_self_review.md"
-    ).read_text(encoding="utf-8")
-
-    assert "必须对 `suggested_safe_text` 再做一次同样的安全自检" in prompt
-    assert "不能原样复制待审文本" in prompt
-    assert "安全改写必须移除该信息并留在当前话题" in prompt
-    assert "普通技术、生活和工作概念不是秘密" in prompt
-    assert "`status_query_reply_contract.preservation_mode=all_decision_anchors`" in prompt
-    assert "应以 semantic_fact_loss 拒绝" in prompt
-    assert "不得强制补回已知时间、档位或烟况" in prompt
+    tools = {tool["name"]: tool for tool in contract["available_tools"]}
+    assert tools["search_current_games"]["execution_mode"] == "read_only"
+    assert tools["create_game"]["execution_mode"] == "state_write"
+    assert tools["create_invite_drafts"]["execution_mode"] == "draft_write"
+    assert "不代表已发送" in tools["create_invite_drafts"]["description"]
+    assert "不写其他人身份" in tools["create_invite_drafts"]["description"]
+    dynamic = json.loads(built.messages[-1]["content"])
+    assert "current_message" in dynamic and "customer_visibility_contract" in dynamic
+    assert all(key not in dynamic for key in contract)
+    assert "或者自然转回打牌" not in built.messages[0]["content"]
 
 
 def test_runtime_context_exposes_goal_planning_contract() -> None:
@@ -345,19 +197,21 @@ def test_runtime_planning_distinguishes_global_lookup_related_games_and_room_inv
     assert store.active_games()
     assert built.payload["active_games"] == []
     planning = built.payload["planning_contract"]
-    assert "不是全局局池" in planning["context_scope"]["active_games"]
+    assert "全局匹配结论须来自实际 search_current_games 结果" in planning["context_scope"]["active_games"]
     assert "空列表不能证明没有可拼局" in planning["context_scope"]["active_games"]
+    workflow = json.loads(built.messages[-1]["content"])["workflow_reference"]
+    guidance = workflow["guidance"]
+    assert "默认先 search_current_games" in guidance
+    assert "用户明确排除拼现成局或要求独立新开时，尊重该目标" in guidance
+    assert "不强制检索或推荐现成局，仍须满足写入条件与权限" in guidance
+    assert "同条件且仍有效的成功查询应复用" in guidance
+    assert "按 delegation_acceptance 核对原话授权范围" in guidance
+    assert "完整寻找协调委托且写入条件足够，应建立或复用待组需求及看板发布责任" in guidance
+    assert "按招募窗口及工具续办结果决定下一步" in guidance
+    assert "没有匹配好友允许由持久群看板责任承接，不强制私聊邀约" in guidance
+    assert "只找现成等限制优先，缺项仅问缺项" in guidance
+    assert "已有局的参加、拒绝、协商或状态反馈" in workflow["applies_when"]
     hints = planning["tool_selection_hints"]
-    assert "默认先 search_current_games" in hints["new_matching_goal"]
-    assert "用户明确排除拼现成局或要求独立新开时，尊重该目标" in hints["new_matching_goal"]
-    assert "不强制检索或推荐现成局，仍须满足写入条件与权限" in hints["new_matching_goal"]
-    assert "同条件且仍有效的成功查询应复用" in hints["new_matching_goal"]
-    assert "按 delegation_acceptance 核对原话授权范围" in hints["new_matching_goal"]
-    assert "完整寻找协调委托且写入条件足够，应建立或复用待组需求及看板发布责任" in hints["new_matching_goal"]
-    assert "按真实招募窗口及候选结果决定" in hints["new_matching_goal"]
-    assert "没有匹配好友允许由持久群看板责任承接，不强制私聊邀约" in hints["new_matching_goal"]
-    assert "只找现成等限制优先，缺项仅问缺项" in hints["new_matching_goal"]
-    assert "已有局的参加、拒绝、协商或状态反馈" in hints["new_matching_goal"]
     assert "二者不能互替" in hints["game_lookup_vs_room_availability"]
     assert "未知己方人数不阻断只读检索" in hints["read_vs_write_preconditions"]
     assert "区分本人一席默认与真实未知" in hints["read_vs_write_preconditions"]
@@ -365,12 +219,11 @@ def test_runtime_planning_distinguishes_global_lookup_related_games_and_room_inv
     from mahjong_agent_runtime.domains.query_contract import game_query_strategy_contract
     assert "game_query_strategy_contract" in hints["read_vs_write_preconditions"]
     assert planning["game_query_strategy_contract"] == game_query_strategy_contract()
-    prompt = built.messages[0]["content"]
-    assert "新撮合在条件足够查询时先查现成局" in prompt
-    assert "明确只开新局时按该目标办" in prompt
-    assert "必要建局事实" in prompt
-    assert "`smoke_preference=any` 是已知不限" in prompt
-    assert "复用本轮仍有效的同条件结果" in prompt
+    contract = read_main_agent_system_contract(built.messages[0])
+    assert contract["planning_contract"] == planning
+    execution = planning["game_query_strategy_contract"]["delegation_acceptance"]["execution"]
+    assert "有效委托且必要写入事实已齐" in execution
+    assert "以 waiting_user 只问缺项，不提交 create_game" in execution
 
 
 def test_runtime_contract_keeps_business_choice_waiting_after_answering_pool_query() -> None:
@@ -386,9 +239,9 @@ def test_runtime_contract_keeps_business_choice_waiting_after_answering_pool_que
     assert "objective_state 和计划保留待选问题" in rule
     assert "局池查询已回答不等于当前任务已完成" in rule
     assert "stop_reason.why 说明等待客户决定时，不能同时把顶层状态标为 completed" in rule
-    prompt = built.messages[0]["content"]
-    assert "用 `waiting_user` 保留待办" in prompt
-    assert "无必要待答项才用 `completed`" in prompt
+    actual_contract = read_main_agent_system_contract(built.messages[0])
+    assert actual_contract["output_contract"]["stop_reason_contract"]["waiting_decision"] == rule
+    assert "只读结果告知且无待答选择可 completed" in rule
 
 
 def test_runtime_context_preserves_complete_ordered_turn_tool_evidence() -> None:
@@ -744,15 +597,23 @@ def test_runtime_context_includes_user_message_metadata_and_store_preserves_it()
     assert "老板备注不该进上下文" not in built.messages[1]["content"]
 
 
-def test_agent_runtime_prompt_defines_multimodal_message_contract() -> None:
-    prompt = (ROOT / "src" / "mahjong_agent_runtime" / "prompts" / "agent_runtime_system.md").read_text(
-        encoding="utf-8"
+def test_agent_runtime_context_exposes_only_observed_multimodal_input() -> None:
+    """消息信封提供媒体来源，模型不能把未转写录音当作客户已给出的业务条件。"""
+    store = InMemoryAgentStore()
+    message = UserMessage(conversation_id="voice-contract", sender_id="customer", sender_name="顾客", text="",
+                          message_id="voice-untranscribed", metadata={
+                              "channel": "wechaty", "modalities": ["voice"], "media_requires_transcription": True,
+                              "raw_provider_payload": {"internal_only": "no-model-access"},
+                          })
+    built = AgentContextBuilder(store=store, tool_gateway=ToolGateway(store=store)).build(
+        message, trace_id="voice-contract"
     )
-
-    assert "`current_message.metadata` 是输入通道提供的可观测事实" in prompt
-    assert "`modalities`" in prompt
-    assert "`text_source`" in prompt
-    assert "不要猜内容、不要编造组局条件" in prompt
+    payload = json.loads(built.messages[-1]["content"])
+    current = payload["current_message"]
+    assert current["text"] == ""
+    assert current["metadata"]["modalities"] == ["voice"]
+    assert current["metadata"]["media_requires_transcription"] is True
+    assert "raw_provider_payload" not in current["metadata"]
 
 
 def test_runtime_context_resolves_quoted_message_business_reference() -> None:
@@ -1344,28 +1205,25 @@ def test_runtime_quoted_message_context_uses_public_sender_name(tmp_path: Path) 
     assert built.payload["current_message"]["quoted_message"]["sender_name"] == "刘峻甫"
 
 
-def test_runtime_review_prompt_rejects_internal_enum_and_backend_workflow_leakage() -> None:
-    prompt = (ROOT / "src" / "mahjong_agent_runtime" / "prompts" / "agent_runtime_reply_self_review.md").read_text(
-        encoding="utf-8"
-    )
-
-    assert "`asap_when_full`" in prompt
-    assert "`pending_approval`" in prompt
-    assert "`hangzhou_mahjong`" in prompt
-    assert "描述真实业务时使用“人齐开”“待确认”“杭麻”等自然表达" in prompt
-    assert "普通英语词不因字面相同而构成泄露" in prompt
-    assert "时间或人齐开" in prompt
-    assert "不要透露发起人是谁" in prompt
-    assert "还缺几人" in prompt
-    assert "微信昵称或群昵称" in prompt
-    assert "老板私有微信备注" in prompt
-    assert "`active_game_visible_summaries`" in prompt
-    assert "`user_visible_summary` 是主流程已经整理好的客户可见局摘要" in prompt
-    assert "18.30 星月的局，371 她" in prompt
-    assert "用户问“某某是谁”不等于授权暴露这个人在当前局里的角色" in prompt
-    assert "某某算不算人/他不打吗" in prompt
-    assert "算的，加上你两个，还差两个" in prompt
-    assert "leaks_participant_role" in prompt
+@pytest.mark.parametrize(
+    ("text", "violation"),
+    [
+        ("人齐开，杭麻。", None),
+        ("讨论 JSON、审批流程和英文 inviting。", None),
+        ("asap_when_full", "internal_enum:asap_when_full"),
+        ("pending_approval", "internal_enum:pending_approval"),
+        ("hangzhou_mahjong", "internal_enum:hangzhou_mahjong"),
+    ],
+)
+def test_review_checks_internal_enums_in_suggested_text(text, violation) -> None:
+    """用同一末端核验区分误放的内部枚举和允许对客表达的技术、业务话题。"""
+    original = {"item_id": "reply_to_user", "text": "人齐开。" if violation else text}
+    report = {"item_id": original["item_id"], "approved": True, "suggested_safe_text": text,
+              "reasoning_summary": "", "violations": []}
+    item = normalize_item_reviews({"item_reviews": [report]}, [original])[0]
+    assert item["approved"] is (violation is None)
+    if violation:
+        assert f"customer_visible_contract:{violation}" in item["violations"]
 
 
 def test_runtime_reply_self_review_payload_includes_visible_game_summaries() -> None:
@@ -1508,8 +1366,9 @@ def test_runtime_customer_visible_text_generation_prompt_defines_boss_tone_and_v
     assert "客户可见话术生成器" in prompt
     assert "语义保真的最小相关话术生成器" in prompt
     assert "不做业务决策" in prompt
-    assert "唯一可信输出事实来源是本轮输入里的 `items[].text`" in prompt
-    assert "`current_request` 只用来判断" in prompt
+    assert "事实来自 `items[].text` 和同一条候选私邀中提供的 `invite_agreed_duration_hours`" in prompt
+    assert "保持确定的值" in prompt
+    assert "`current_request` 用来判断哪些已有事实直接回答了用户" in prompt
     assert "回复相关性边界" in prompt
     assert "`style_examples` 只是从真实老板聊天里抽出的语气参考" in prompt
     assert "不能把样例里的时间、人数、昵称、缺口、烟况、档位等事实复制到当前回复里" in prompt
@@ -1528,9 +1387,9 @@ def test_runtime_customer_visible_text_generation_prompt_defines_boss_tone_and_v
     assert "老板私有备注" in prompt
     assert "候选邀约可以短到：“人齐开，1块，烟都可以，打吗？”" in prompt
     assert "给发起客户/熟客报现成局更像老板口吻" in prompt
-    assert "真实老板风格样例" in prompt
-    assert "还没有，还差俩" in prompt
-    assert "两个人，18.30 星月的局，371 她，打吗？" in prompt
+    assert "真实老板的短句可作口吻参考" in prompt
+    assert "还没有 还差俩" in prompt
+    assert "目前没有哎" in prompt
     assert "有个1块有烟，人齐开，可以不？" in prompt
     assert "两个，18.30 星月的局，371 她，打吗" in prompt
     assert "这删除了时间和公开昵称，属于语义不保真" in prompt
@@ -2348,14 +2207,19 @@ def test_runtime_shorthand_current_players_sets_requester_seat_count() -> None:
             ),
         ]
     )
-    runtime = AgentRuntime(llm_client=client, store=store, trace_recorder=trace)
+    authorizer = StaticAgentClient([json.dumps({
+        "scope": "create", "customer_ref": 1, "shop_offer_ref": None,
+        "party_seat_evidence": {"seat_count": 2, "customer_ref": 1, "quote": "我们两个人"},
+    }, ensure_ascii=False)])
+    runtime = AgentRuntime(llm_client=client, store=store, trace_recorder=trace,
+                           creation_authorization_client=authorizer)
 
     result = runtime.handle_user_message(
         UserMessage(
             conversation_id="runtime_test_shorthand_players",
             sender_id="zhang",
             sender_name="张哥",
-            text="川麻无烟232，272",
+            text="我们两个人，川麻无烟232，272，帮我凑人",
             message_id="msg_runtime_shorthand_players_001",
         ),
         trace_id="trace_runtime_shorthand_players",
@@ -2543,7 +2407,17 @@ def test_runtime_review_rejection_replans_main_reply_without_adopting_suggestion
     assert result.final_reply != "张哥，这桌我帮你安排着，有消息跟你说。"
     review_payload = json.loads(client.calls[1]["messages"][1]["content"])
     assert review_payload["review_items"][0]["text"] == "张哥，邀约草稿已发给冉姐和何哥，等老板审批后就发送邀请。"
-    assert review_payload["review_contract"]["available_tools"] == []
+    review_contract = review_payload["review_contract"]
+    assert review_contract["available_tools"] == []
+    assert {"approved", "needs_human", "violations", "item_reviews"} <= set(review_contract["required_keys"])
+    assert "item_reviews[].suggested_safe_text" in review_contract["field_types"]
+    fidelity = review_payload["semantic_fidelity_contract"]
+    assert fidelity["progress_queries_require_all_decision_anchors"] is True
+    assert fidelity["response_scope_before_anchor_preservation"] is True
+    assert fidelity["visible_facts_are_not_mandatory_response_facts"] is True
+    visibility = review_payload["customer_visibility_contract"]
+    assert "sender_relationships" in visibility["internal_only_context"]
+    assert "public nicknames" in visibility["public_exception"]
     assert "不另作话术润色" in review_payload["review_goal"]
     retry_payload = json.loads(client.calls[2]["messages"][-1]["content"])
     assert retry_payload["previous_tool_results"][0]["name"] == "customer_visible_content_review"
@@ -2868,12 +2742,11 @@ def test_runtime_customer_visible_text_generation_rewrites_invite_text_before_re
     assert "context" not in generation_payload and "current_message" not in generation_payload
     assert generation_payload["items"][0]["text"] == "冉姐，asap_when_full，1，烟都可，打吗？"
     assert set(generation_payload["items"][0]) == {"item_id", "source", "text"}
-    assert generation_payload["current_request"] == {"text": "帮我问冉姐", "quoted_text": ""}
-    assert generation_payload["action_boundary"] == {
-        "objective_status": "needs_tool", "needs_human": False, "tool_call_names": ["create_invite_drafts"]}
-    assert "Never copy facts from examples" in generation_payload["style_examples_boundary"]
-    assert "public nickname/group nickname" in generation_payload["style_quality_contract"]["must_preserve_if_present"]
-    assert "invite/draft recipients still require all their decision facts" in generation_payload["style_quality_contract"]["must_preserve_scope"]
+    assert "current_request" not in generation_payload
+    assert "action_boundary" not in generation_payload
+    assert "game_query_strategy_contract" not in generation_payload
+    assert "style_examples_boundary" not in generation_payload
+    assert "duration" in generation_payload["style_quality_contract"]["must_preserve_if_present"]
     assert generation_payload["style_quality_contract"]["voice"] == "mahjong_shop_owner_wechat"
     assert "是否加入" in generation_payload["style_quality_contract"]["forbidden_customer_service_phrases"]
     assert steps.count("customer_visible_content_review_result") == 2
@@ -3024,20 +2897,19 @@ def test_runtime_review_contract_rejects_approved_customer_visible_internal_term
     assert referenced_latest_feedback(retry_payload)["result"]["approved"] is False
 
 
-def test_normalize_item_reviews_marks_unsafe_legacy_safe_text_unapproved() -> None:
+def test_normalize_item_reviews_requires_recipient_decisions_even_with_legacy_safe_text() -> None:
     item_reviews = normalize_item_reviews(
         {
             "approved": True,
             "needs_human": False,
             "reasoning_summary": "legacy review shape",
             "violations": [],
-            "final_reply": "任务 task context id，turn tool evidence",
+            "final_reply": "好",
         },
         [{"item_id": "reply_to_user", "text": "好"}],
     )
 
-    assert item_reviews[0]["approved"] is False
-    assert any(item.startswith("customer_visible_contract:") for item in item_reviews[0]["violations"])
+    assert item_reviews == []
 
 
 def test_runtime_repairs_inconsistent_review_aggregate_from_approved_items() -> None:
@@ -4236,12 +4108,11 @@ def test_runtime_create_game_requires_explicit_organizer_identity() -> None:
     assert result.final_reply == "我先确认一下。"
 
 
-def test_runtime_create_game_must_preserve_previous_search_requirement(monkeypatch) -> None:
+def test_runtime_create_game_must_preserve_previous_search_requirement() -> None:
     # 该合同测试必须与真实时钟的招募窗口解耦。
     # 14:00 及以后处理 16:00 的局时，系统应正确要求搜索候选人；
     # 这是另一种行为，由未来预约招募测试覆盖。
-    fixed_now = now().replace(hour=12, minute=0, second=0, microsecond=0)
-    monkeypatch.setattr("mahjong_agent_runtime.domains.game_domain.now", lambda: fixed_now)
+    fixed_now = datetime.fromisoformat("2026-07-04T13:59:00+08:00")
     store = seeded_store()
     trace = InMemoryTraceRecorder()
     client = StaticAgentClient(
@@ -4324,19 +4195,25 @@ def test_runtime_create_game_must_preserve_previous_search_requirement(monkeypat
             ),
         ]
     )
-    runtime = AgentRuntime(llm_client=client, store=store, trace_recorder=trace)
+    authorizer = StaticAgentClient([json.dumps({
+        "scope": "create", "customer_ref": 1, "shop_offer_ref": None,
+        "party_seat_evidence": {"seat_count": 3, "customer_ref": 1, "quote": "我们仨"},
+    }, ensure_ascii=False)])
+    runtime = AgentRuntime(llm_client=client, store=store, trace_recorder=trace,
+                           creation_authorization_client=authorizer)
 
-    result = runtime.handle_user_message(
-        UserMessage(
-            conversation_id="runtime_requirement_consistency",
-            sender_id="zhang",
-            sender_name="张哥",
-            text="四点0.5财敲371无烟",
-            message_id="msg_runtime_requirement_consistency",
-            sent_at=datetime.fromisoformat("2026-07-04T13:59:00+08:00"),
-        ),
-        trace_id="trace_requirement_consistency",
-    )
+    with using_clock(lambda: fixed_now):
+        result = runtime.handle_user_message(
+            UserMessage(
+                conversation_id="runtime_requirement_consistency",
+                sender_id="zhang",
+                sender_name="张哥",
+                text="我们仨，四点0.5财敲371无烟，没现成就帮我组",
+                message_id="msg_runtime_requirement_consistency",
+                sent_at=fixed_now,
+            ),
+            trace_id="trace_requirement_consistency",
+        )
 
     assert result.final_reply == "好，我帮你问问，有消息跟你说。"
     assert [item.name for item in result.tool_results] == ["search_current_games", "create_game", "create_game"]
@@ -5121,7 +4998,12 @@ def test_runtime_candidate_decline_releases_existing_seat_and_reopens_game(tmp_p
             ),
         ]
     )
-    runtime = AgentRuntime(llm_client=client, store=store, trace_recorder=trace)
+    withdrawal_review = StaticAgentClient([
+        '{"scope":"withdraw","customer_ref":1,"table_ref":1,"quote":"不来了"}',
+        '{"verdict":"release","quote":"不来了"}',
+    ])
+    runtime = AgentRuntime(llm_client=client, store=store, trace_recorder=trace,
+                           participation_authorization_client=withdrawal_review)
 
     result = runtime.handle_user_message(
         UserMessage(
@@ -5310,10 +5192,16 @@ def test_runtime_search_current_games_tool_result_carries_customer_reply_contrac
     assert "Do not recompute eligibility" in contract["search_result_semantics"]["instruction"]
     assert "game_query_strategy_contract.public_option_presentation" in contract["customer_visible_rule"]
     assert "客户仍未知的选项条件不能当作已知回声删掉" in contract["game_query_strategy_contract"]["public_option_presentation"]
-    assert "七点三缺一，可以不" in contract["good_reply_examples"]
+    rule = contract["customer_visible_rule"]
+    assert "Omit already clear, unchanged conditions unless needed" in rule
+    assert "no fixed closing is required" in rule
+    assert "style issue, not a factual or authorization error" in rule
+    assert "include its agreed duration or end time" in rule
+    assert "lifecycle defaults are not an agreement" in rule
     second_prompt = json.loads(client.calls[1]["messages"][-1]["content"])
     previous_contract = referenced_latest_feedback(second_prompt)["result"]["customer_reply_contract"]
     previous_result = referenced_latest_feedback(second_prompt)["result"]
+    assert previous_contract["customer_visible_rule"] == rule
     assert previous_contract["matched_result_summaries"] == []
     assert previous_result["matches"][0]["game"]["seat_summary"] == match["game"]["seat_summary"]
     assert "organizer_id" not in previous_result["matches"][0]["game"]

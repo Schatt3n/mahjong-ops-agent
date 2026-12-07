@@ -106,16 +106,25 @@ class VenueFixtureAgent(StaticAgentLLMClient):
             result = previous[-1].get("result") or {}
             if result.get("configured"):
                 return _reply("这会儿有空包间。" if result.get("available_room_ids") else "这会儿包间都占着。")
+        if phase == "need" and previous:
+            last = previous[-1]
+            if last["name"] in {"search_customers", "create_invite_drafts"} and last.get("allowed") and not last.get("error"):
+                # 只按本轮真实建局回执确认，避免把离线桩的固定钟点当成业务事实。
+                created = next((tool["result"]["game"] for tool in evidence
+                                if tool["name"] == "create_game" and tool.get("called") and tool.get("allowed")
+                                and not tool.get("error") and (tool.get("result") or {}).get("game")), None)
+                if created:
+                    requirement = created.get("requirement") or {}
+                    opening = requirement.get("start_time") if created.get("planned_start_at") else None
+                    return _reply(f"好，{opening}那桌给你记上了。" if opening else "好，给你记上了。")
         replies = {
-            "need": ("search_customers", "好，给你登记了今晚七点的局。"),
             "opportunity": ("join_game", "好，给你留上一个位置了。"),
             "delivered": ("join_game", "好，给你留上一个位置了。"),
         }
         if phase in replies and previous:
             name, reply = replies[phase]
             last = previous[-1]
-            expected = {name, "create_invite_drafts"} if phase == "need" else {name}
-            if last["name"] in expected and last.get("allowed") and not last.get("error"):
+            if last["name"] == name and last.get("allowed") and not last.get("error"):
                 return _reply(reply)
         return _reply("行，知道了。")
 

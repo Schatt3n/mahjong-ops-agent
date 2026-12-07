@@ -18,6 +18,22 @@ from .venue_rolling_roles import VenueRollingRoles
 from .venue_world import VenueWorld
 
 
+class _ExplicitWithdrawalReview:
+    """离线只对本文件两条明确退席的完整原话提供证据，不代替正式授权边界。"""
+
+    def complete(self, messages, **options):
+        evidence = json.loads(messages[-1]["content"])
+        current = next(row for row in evidence["conversation"] if row.get("current"))
+        assert current["text"] in {
+            "老板，我加班赶不上今晚那桌了，麻烦把我这一位撤掉。", "我八点半来不了，我的位置取消吧。",
+        }
+        if "proposed_quote" in evidence:
+            assert evidence["proposed_quote"] == current["text"]
+            return json.dumps({"verdict": "release", "quote": current["text"]}, ensure_ascii=False)
+        return json.dumps({"scope": "withdraw", "customer_ref": current["ref"],
+                           "table_ref": evidence["target_table_ref"], "quote": current["text"]}, ensure_ascii=False)
+
+
 class _RosterChangeAgent(VenueFixtureAgent):
     """离线模型只提出工具调用，按网关结果给到私聊回执。"""
 
@@ -103,6 +119,7 @@ def test_private_overtime_replays_the_actors_choice_on_the_original_game(tmp_pat
     def open_scenario():
         store = SQLiteAgentStore(tmp_path / "agent.sqlite3")
         runtime, _ = build_runtime(store, "mock", offline_client=fixture, local_coordination=True)
+        runtime.tool_execution_service.participation_authorization_client = _ExplicitWithdrawalReview()
         channel = SandboxChannel(runtime, room_id="rolling-room", archive_path=tmp_path / "chat.sqlite3",
                                  identities={person.sender_id: person.name for person in roster})
         return VenueRollingRoles(people=roster, actor=actor, judge=None, channel=channel, run_dir=tmp_path,
@@ -234,6 +251,7 @@ def _setup_claimed_game(tmp_path):
     store = SQLiteAgentStore(tmp_path / "agent.sqlite3")
     fixture = _RosterChangeAgent()
     runtime, _ = build_runtime(store, "mock", offline_client=fixture, local_coordination=True)
+    runtime.tool_execution_service.participation_authorization_client = _ExplicitWithdrawalReview()
     channel = SandboxChannel(runtime, room_id=room, identities=members, archive_path=tmp_path / "chat.sqlite3")
     board = VenueRollingBoard(channel)
     at = datetime(2026, 11, 25, 18, 30, tzinfo=DEFAULT_TZ)
@@ -356,7 +374,7 @@ def test_reschedule_and_self_withdrawal_keep_the_same_game_and_refresh_board(tmp
                                          (revised_board, "20:30", "272"), (final_board, "20:30", "173")):
         item, = reopened.get_board_snapshot_by_message_id(channel.room_id, receipt_id).items
         assert item.game_id == game_id
-        assert time_text in item.rendered_text and item.rendered_text.endswith(seats)
+        assert time_text in item.rendered_text and item.rendered_text.endswith(f"{seats} 2小时")
 
     checked = [claim_receipt, denied_reschedule, reschedule_receipt, denied_withdrawal, withdrawal_receipt]
     for viewer in members:

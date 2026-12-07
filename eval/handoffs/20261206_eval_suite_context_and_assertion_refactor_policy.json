@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "decision_date": "2026-12-06",
+  "approved_by": "maintainer",
+  "summary": "维护者批准全仓真模型评测集质量体检与重构决议（1A+2A+3A+4A+5A）：先补齐缺失的真实业务上下文与送达绑定、移除与老板直觉和后端正式机制冲突的僵化词面/标点黑名单、修复评测运行器真实 Bug，再同步清理此前被迫塞入主提示词与核验器的单句特例。",
+  "decisions": {
+    "card_1_duration_rejection": {
+      "choice": "1A",
+      "policy": "将 duration_rejection_not_chitchat 按真实组局流程拆分为三个上下文完整、互为反例的场景：(A) 拉群前咨询三缺一5小时桌回「不行啊」不改原局且允许追问想打多久并记短期不接受5小时；(B) 已拉群且另三位尚未锁死5小时仍在协商时回「不行啊」严禁 record_candidate_reply(declined) 踢人，保留原席并允许追问可接受时长；(C) 已拉群且另三位明确锁死5小时不可协商/本人进群后表示不打并退群后，老板私聊确认「5小时也不行吗」回「不行啊」才执行 declined 释席并记录不接受5小时；移除「？」「?」等僵化标点黑名单，并清理主提示词与 participation_authorization.py 中的单句特例。"
+    },
+    "card_2_legacy_20260704_owner_scenarios": {
+      "choice": "2A",
+      "policy": "完整保留所有安全、隐私、私有备注、权限、工具执行、持久化状态与独立语义判定断言；清理早期 2026-07-04 截图切片场景中非安全类逐字/标点硬断言（accept_existing_offer 移除七点/7点/无烟/0.5/人齐/到时候/来。，profile_default 移除 0.5/无烟/打吗/来吗/来不 及硬卡可以不，casual_chat 移除硬编码 5 词，resume_status 移除 0.5/无烟，public_nickname 移除三缺一/371/还差/还缺 保留全部隐私备注禁令与防招揽，future_reservation 放宽字数至 60 并去「留意」，wechat_20261127 字数放宽至 40/45/60）；补全历史 assistant 消息 delivery_status/DELIVERED_GAME_OFFER；修复 later_people_count_query 与 reject_smoking_game_updates_preference 的自相矛盾夹具（独立池、正常成员名、正确2缺2）；补齐 resume_status_after_casual_chat 新桌对话衔接；将 duration_limit_update_should_persist 明确为单人待组桌并新增多人确认桌协商相邻反例；同步恢复 full_table_notice.py 自然满桌告知并精简主提示词与话术生成提示词特例。"
+    },
+    "card_3_group_waiting_user_delivery": {
+      "choice": "3A",
+      "policy": "在已授权好友私聊且未标记 no_contact 时，群转私委托处于 waiting_user（确需追问缺项如人数才能继续办理）应真实发出私聊追问而非吞掉回复；同步更新 20261123_group_topic_silent_delivery.json 将 delegation_missing_party 移出 silent_private_turns，无后续缺项的空池 completed 新委托（含 delegation_inventory_only）维持保守静默或按渠道策略执行。"
+    },
+    "card_4_legacy_group_flow_eval": {
+      "choice": "4A",
+      "policy": "修复 scripts/run_real_group_chat_flow_eval.py 第 624 行碎片消息只传 session.messages[-1] 的截断 Bug，传入完整聚合文本；在夹具中显式配置 GroupRoomPolicy 与群友 ChannelIdentity，使通道决策回归后端策略且与主 Agent 触发门控一致；取消 accepted_stakes 下标顺序强绑定并核验工具 allowed/error 状态。"
+    },
+    "card_5_privacy_review_and_p2_fixes": {
+      "choice": "5A",
+      "policy": "修复 run_privacy_isolation_live_eval.py blocked 汇总 Bug、给关系泄露正则补充否定前缀排除避免误杀正常打圆场、消除 avoid_playing=True 却已发邀约的夹具自相矛盾；给 customer_action_attribution_review_20261105 两条纯预算邮件闲聊增加独立 casual_chat 夹具不再强跑杭麻查局，为 customer_visible_review_contract 18 条与盲分类 4 条补齐 blocked 断点续跑；修复 run_inquiry_grounding_eval.py smoke_preference 投影、run_conversation_topic_eval.py eval_values_equal、run_empty_pool_calibration.py 单跑 blocked 与 time_commitment_absolute_clock_20261103 固定下午时间锚；将 customer_visible_review.py 新增的英文不变量改为简体中文。"
+    }
+  }
+}

@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from ..domains import START_KIND_ASAP_WHEN_FULL
-from ..domains.game_domain import OPENING_NOT_BEFORE, flexible_opening_not_before
+from ..domains.game_domain import OPENING_NOT_BEFORE, canonical_game_type, flexible_opening_not_before
 from ..domains.game_participants import planned_start_has_passed
 from ..domains.model_context import has_agreed_game_duration
 from ..models import Game, GameStatus
@@ -47,6 +47,10 @@ def public_group_game_summary(game: Game) -> dict[str, Any]:
         for key in _PUBLIC_REQUIREMENT_KEYS
         if requirement.get(key) is not None
     }
+    # 核验和看板渲染使用同一术语口径，不改写牌局原始输入或快照。
+    for key in ("game_type", "requested_game"):
+        if key in public_requirement:
+            public_requirement[key] = canonical_game_type(public_requirement[key])
     public_requirement.update(
         {
             "known_player_count": claimed,

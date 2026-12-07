@@ -106,6 +106,7 @@ class ScheduledTaskStatus(StrEnum):
 
     PENDING = "pending"
     PROCESSING = "processing"
+    NEEDS_OWNER = "needs_owner"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
     FAILED = "failed"
@@ -349,6 +350,32 @@ class ScheduledAgentTask:
             and self.lease_until == expected_lease_until
         )
 
+    def apply_owner_handoff(
+        self, *, trace_id: str, reason: str, expected_attempts: int, expected_lease_until: datetime,
+    ) -> StateTransition | None:
+        """仅从当前有效领取移交店家，让旧领取和调度都不能继续外发。"""
+        stamp = now()
+        if not self.matches_claim(
+            expected_attempts=expected_attempts, expected_lease_until=expected_lease_until,
+        ) or expected_lease_until <= stamp:
+            return None
+        self.status = ScheduledTaskStatus.NEEDS_OWNER
+        self.last_error = reason
+        self.lease_until = None
+        self.updated_at = stamp
+        return StateTransition("scheduled_agent_task", self.task_id, "processing", self.status.value,
+                               "scheduled_agent_task_handed_to_owner", trace_id)
+
+    def apply_owner_acknowledgement(self, *, trace_id: str) -> StateTransition | None:
+        """确认店家接手是内部事项结算，客户消息的发送状态由桥接回执另行证明。"""
+        if self.status not in {ScheduledTaskStatus.NEEDS_OWNER, ScheduledTaskStatus.FAILED}:
+            return None
+        previous = self.status.value
+        self.status = ScheduledTaskStatus.COMPLETED
+        self.updated_at = self.completed_at = now()
+        return StateTransition("scheduled_agent_task", self.task_id, previous, self.status.value,
+                               "scheduled_agent_task_owner_acknowledged", trace_id)
+
     def to_dict(self) -> dict[str, Any]:
         """转换为只包含可序列化字段的字典表示。"""
         return {
@@ -470,6 +497,8 @@ class CustomerProfile:
     preferred_time_tags: list[str] = field(default_factory=list)
     profile_facts: list[str] = field(default_factory=list)
     smoke_preference: str | None = None
+    usual_party_size: int | None = None
+    is_test_profile: bool = False
     response_score: float = 0.5
     fatigue_score: float = 0.0
     no_contact: bool = False
@@ -488,7 +517,7 @@ class CustomerProfile:
             private_fields.append("private_remark")
         if self.notes:
             private_fields.append("notes")
-        return {
+        context = {
             "customer_id": self.customer_id,
             "display_name": self.visible_name(),
             "public_name": self.visible_name(),
@@ -503,6 +532,9 @@ class CustomerProfile:
             "no_contact": self.no_contact,
             "private_fields_omitted": private_fields,
         }
+        if self.usual_party_size is not None:
+            context["usual_party_size"] = self.usual_party_size
+        return context
 
 
 @dataclass(slots=True)

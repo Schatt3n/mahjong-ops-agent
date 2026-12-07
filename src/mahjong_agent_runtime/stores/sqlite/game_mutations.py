@@ -150,69 +150,77 @@ class SQLiteGameMutationsStoreMixin:
         """更新牌局条件；首次确认自招档位与持久化回告唤醒在同一事务内提交。"""
 
         with self._write_transaction():
-            game = self.require_game(game_id)
-            previously_known_stake = bool(stake_options(game.requirement))
-            if game.status not in {GameStatus.FORMING, GameStatus.INVITING}:
-                raise ValueError(f"game requirement is immutable in status={game.status.value}: {game_id}")
-            protected = sorted(PROTECTED_REQUIREMENT_PATCH_FIELDS.intersection(requirement_patch))
-            if protected:
-                raise ValueError(f"requirement patch contains protected fields: {','.join(protected)}")
-            lifecycle_fields = {
-                "planned_end_at",
-                "lifecycle_expires_at",
-                "lifecycle_ttl_hours",
-                "latest_start_at",
-                "recruitment_opens_at",
-                "recruitment_status",
-                "recruitment_lead_hours",
-            }
-            # 只补偏好或档位时保留已确认的带日期开场时间，避免重算成建局当天。
-            if {"planned_start_at", "start_at", "start_time", "start_time_kind"} & requirement_patch.keys():
-                lifecycle_fields.add("planned_start_at")
-            base_requirement = {
-                key: value for key, value in game.requirement.items() if key not in lifecycle_fields
-            }
-            merged = merge_requirement_patch(base_requirement, dict(requirement_patch))
-            prospective = replace(
-                game,
-                requirement=refresh_requirement_seat_snapshot(merged, game.parties, game.remaining_seats()),
+            return self._update_game_requirement_in_transaction(
+                game_id=game_id, requirement_patch=requirement_patch, reason=reason, trace_id=trace_id,
             )
-            apply_game_lifecycle(prospective)
-            conflicts = ready_commitment_conflicts(
-                prospective,
-                active_game_participant_ids(prospective),
-                list(self.games.values()),
+
+    def _update_game_requirement_in_transaction(
+        self, *, game_id: str, requirement_patch: dict[str, Any], reason: str, trace_id: str,
+    ) -> tuple[Game, StateTransition]:
+        """允许已持写事务的协商路径与一般更新共用条件和招募的不变量。"""
+        game = self.require_game(game_id)
+        previously_known_stake = bool(stake_options(game.requirement))
+        if game.status not in {GameStatus.FORMING, GameStatus.INVITING}:
+            raise ValueError(f"game requirement is immutable in status={game.status.value}: {game_id}")
+        protected = sorted(PROTECTED_REQUIREMENT_PATCH_FIELDS.intersection(requirement_patch))
+        if protected:
+            raise ValueError(f"requirement patch contains protected fields: {','.join(protected)}")
+        lifecycle_fields = {
+            "planned_end_at",
+            "lifecycle_expires_at",
+            "lifecycle_ttl_hours",
+            "latest_start_at",
+            "recruitment_opens_at",
+            "recruitment_status",
+            "recruitment_lead_hours",
+        }
+        # 只补偏好或档位时保留已确认的带日期开场时间，避免重算成建局当天。
+        if {"planned_start_at", "start_at", "start_time", "start_time_kind"} & requirement_patch.keys():
+            lifecycle_fields.add("planned_start_at")
+        base_requirement = {
+            key: value for key, value in game.requirement.items() if key not in lifecycle_fields
+        }
+        merged = merge_requirement_patch(base_requirement, dict(requirement_patch))
+        prospective = replace(
+            game,
+            requirement=refresh_requirement_seat_snapshot(merged, game.parties, game.remaining_seats()),
+        )
+        apply_game_lifecycle(prospective)
+        conflicts = ready_commitment_conflicts(
+            prospective,
+            active_game_participant_ids(prospective),
+            list(self.games.values()),
+        )
+        if conflicts:
+            raise ValueError(
+                "updated requirement conflicts with committed ready games: "
+                + ",".join(item.game_id for item in conflicts)
             )
-            if conflicts:
-                raise ValueError(
-                    "updated requirement conflicts with committed ready games: "
-                    + ",".join(item.game_id for item in conflicts)
-                )
-            game.requirement = prospective.requirement
-            game.planned_start_at = prospective.planned_start_at
-            game.planned_end_at = prospective.planned_end_at
-            game.expires_at = prospective.expires_at
-            game.recruitment_opens_at = prospective.recruitment_opens_at
-            game.recruitment_status = prospective.recruitment_status
-            game.updated_at = now()
-            transition = StateTransition(
-                "game_requirement",
-                game.game_id,
-                "configured",
-                "configured",
-                reason or "update_game_requirement",
-                trace_id,
-            )
-            self._save_game(game)
-            self._append_transition(transition)
-            _, recruitment_transition = self._sync_game_recruitment_task_in_transaction(game, trace_id=trace_id)
-            self._save_game(game)
-            if recruitment_transition is not None:
-                self._append_transition(recruitment_transition)
-            if (game.requirement.get("recruitment_mode") == "board_only"
-                    and not previously_known_stake and stake_options(game.requirement)):
-                self._activate_board_stake_updates_in_transaction(game, trace_id=trace_id, at=game.updated_at)
-            return game, transition
+        game.requirement = prospective.requirement
+        game.planned_start_at = prospective.planned_start_at
+        game.planned_end_at = prospective.planned_end_at
+        game.expires_at = prospective.expires_at
+        game.recruitment_opens_at = prospective.recruitment_opens_at
+        game.recruitment_status = prospective.recruitment_status
+        game.updated_at = now()
+        transition = StateTransition(
+            "game_requirement",
+            game.game_id,
+            "configured",
+            "configured",
+            reason or "update_game_requirement",
+            trace_id,
+        )
+        self._save_game(game)
+        self._append_transition(transition)
+        _, recruitment_transition = self._sync_game_recruitment_task_in_transaction(game, trace_id=trace_id)
+        self._save_game(game)
+        if recruitment_transition is not None:
+            self._append_transition(recruitment_transition)
+        if (game.requirement.get("recruitment_mode") == "board_only"
+                and not previously_known_stake and stake_options(game.requirement)):
+            self._activate_board_stake_updates_in_transaction(game, trace_id=trace_id, at=game.updated_at)
+        return game, transition
 
     def join_game(
         self,
@@ -223,6 +231,7 @@ class SQLiteGameMutationsStoreMixin:
         seat_count: int = 1,
         trace_id: str,
         schedule_full_table_notice: bool = False,
+        full_table_notice_for_joiner: bool = True,
         expected_participation_terms: dict[str, Any] | None = None,
     ) -> tuple[Game, list[StateTransition]]:
         """通过参与者状态机加入牌局，授权依据随同席位事务核对。"""
@@ -235,6 +244,7 @@ class SQLiteGameMutationsStoreMixin:
             seat_count=seat_count,
             trace_id=trace_id,
             schedule_full_table_notice=schedule_full_table_notice,
+            full_table_notice_for_joiner=full_table_notice_for_joiner,
             expected_participation_terms=expected_participation_terms,
         )
 
@@ -314,3 +324,17 @@ class SQLiteGameMutationsStoreMixin:
             if row is None:
                 raise ValueError(f"game not found: {game_id}")
             return self._hydrate_game(_loads(row["payload"]))
+
+    def game_participation_revision(self, game_id: str, customer_id: str) -> int:
+        """在两个精确对象上各读取最新审计序号，不加载全量审计。"""
+        targets = (("game", game_id), ("game_participant", f"{game_id}:{customer_id}"))
+        revision = 0
+        with self._lock:
+            for target in targets:
+                row = self._connection.execute(
+                    "SELECT id FROM runtime_state_transitions WHERE entity_type = ? AND entity_id = ? ORDER BY id DESC LIMIT 1",
+                    target,
+                ).fetchone()
+                if row is not None:
+                    revision = max(revision, int(row["id"]))
+        return revision

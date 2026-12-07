@@ -7,7 +7,7 @@ from typing import Any
 
 from ...models import ConversationTaskContext
 from ...stores import AgentStore
-from ..customer_play_preference import attendance_preference_agrees
+from ..customer_play_preference import attendance_preference_agrees, customer_party_history
 from ..model_context import outbound_message_draft_for_model_context
 
 
@@ -16,6 +16,7 @@ class CustomerContextBundle:
     """可安全放入内部模型上下文的客户专属事实。"""
 
     profile: dict[str, Any] | None
+    party_history: dict[str, Any]
     task_memories: list[dict[str, Any]]
     pending_memory_candidates: list[dict[str, Any]]
     outbound_message_drafts: list[dict[str, Any]]
@@ -35,10 +36,12 @@ def build_customer_context(
 
     profile = store.customers.get(sender_id)
     profile_context = profile.to_model_context() if profile else None
-    if profile is not None:
-        preference = store.completed_game_preference(sender_id)
-        if preference is not None and attendance_preference_agrees(profile, preference):
-            profile_context["attendance_preference"] = preference
+    preference = store.completed_game_preference(sender_id) if profile is not None else None
+    if profile is not None and preference is not None and attendance_preference_agrees(profile, preference):
+        profile_context["attendance_preference"] = preference
+    party_history = dict(
+        customer_party_history(store, sender_id, completed_preference=preference)
+    )
     task_memories = store.task_memory_context(conversation_id, sender_id)
     pending_memory_candidates = store.pending_memory_candidates_for_context(conversation_id, sender_id)
     outbound_message_drafts = [
@@ -54,6 +57,7 @@ def build_customer_context(
     ]
     return CustomerContextBundle(
         profile=profile_context,
+        party_history=party_history,
         task_memories=task_memories,
         pending_memory_candidates=pending_memory_candidates,
         outbound_message_drafts=outbound_message_drafts,

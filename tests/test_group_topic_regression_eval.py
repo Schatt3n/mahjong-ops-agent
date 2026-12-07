@@ -271,13 +271,15 @@ def test_query_successor_policy_rejects_changed_source_case_or_policy(tmp_path, 
 
 def test_existing_option_fixture_really_has_three_host_seats_and_tomorrow_anchor(tmp_path):
     from mahjong_agent_runtime import SQLiteAgentStore
+    from mahjong_agent_runtime.models import using_clock
     module=runner()
     case=next(c for c in module.load_cases(module.DEFAULT_DATASET) if c['case_id']=='delegation_existing_option_needs_choice')
     profiles={a['id']:a['profile'] for a in module.validate_scenario(case['scenario'])['actors']}
     anchor=datetime.fromisoformat('2026-11-05T12:00:00+08:00')
     store=SQLiteAgentStore(tmp_path/'fixture.sqlite3')
     try:
-        fixtures=module.seed_games(store,profiles,module.resolve_times(case['setup'],anchor),run_id='fixture')
+        with using_clock(lambda: anchor):
+            fixtures=module.seed_games(store,profiles,module.resolve_times(case['setup'],anchor),run_id='fixture')
         assert len(fixtures)==1
         game=fixtures[0]['persisted_game']
         assert game['planned_start_at']=='2026-11-06T14:00:00+08:00'

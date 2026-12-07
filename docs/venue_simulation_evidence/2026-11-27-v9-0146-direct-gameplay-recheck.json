@@ -1,0 +1,287 @@
+{
+  "source_evidence": "2026-11-27-v9-0146-direct-creation-gameplay.json",
+  "source_run": "2026-11-25-real-7cd18c8d46",
+  "candidate": "015726c71415df86eeca613b80828614caecdf29",
+  "scope": "还原实际收到的同任务两条私聊前文。序号 50 原文经生产私聊入口复验，另用同样前文和明确说打红中的合成对照。每例使用独立 SQLite，原续演和原错误结果保持归档。",
+  "command": "PYTHONPATH=src MAHJONG_AGENT_LLM_TIMEOUT_SECONDS=120 MAHJONG_AGENT_MAX_CALLS_PER_TURN=12 .venv/bin/python scripts/replay_venue_direct_gameplay.py --case <missing-gameplay|explicit-gameplay>",
+  "verification": "两例均用 OpenCode Go 真模型并通过独立语义评审。原话保留原委托、追问玩法、零建局；明确红中对照走正式授权和同一顾客的沙盒私聊，实际登记 0.5 底一席缺三。两例未运行滚动的群看板调度。",
+  "offline": {
+    "command": "PYTHONPATH=src .venv/bin/python -m pytest -q tests/simulation/test_replay_venue_direct_gameplay.py tests/test_creation_authorization.py tests/simulation/test_venue_channel.py tests/simulation/test_venue_private_history_seed.py",
+    "passed": 120,
+    "checks": [
+      "中文文档检查",
+      "差异空白检查"
+    ]
+  },
+  "replays": [
+    {
+      "replay": "v9-0146-missing-gameplay",
+      "archive": "runtime_data/venue_simulation/direct_gameplay_replays/missing-gameplay-4f6405cc1d",
+      "status": "passed",
+      "trace_id": "trace_31936c956ccd2c87a6842531",
+      "model_execution": {
+        "model": "deepseek-v4.1-flash",
+        "provider": "opencode_go",
+        "protocol": "responses",
+        "max_output_tokens": 7200,
+        "max_concurrency": 1,
+        "retry_attempts": 2,
+        "attempt_timeout_seconds": null,
+        "reasoning_effort_on_wire": "none",
+        "thinking_mode_on_wire": null,
+        "timeout_seconds": 120.0
+      },
+      "reply_self_review": {
+        "model": "deepseek-v4.1-flash",
+        "provider": "opencode_go",
+        "protocol": "responses",
+        "max_output_tokens": 16384,
+        "max_concurrency": 1,
+        "retry_attempts": 3,
+        "attempt_timeout_seconds": null,
+        "reasoning_effort_on_wire": "low",
+        "thinking_mode_on_wire": null,
+        "timeout_seconds": 180.0
+      },
+      "inbound": {
+        "message_id": "customer:role-event:de962f67354fb13f5cb5a2a4342f8cd7d6794dab9ff908fdce8b1811051e1236",
+        "customer_id": "venue-customer-0146",
+        "text": "组一桌吧 0.5块底 我能打到十一点",
+        "virtual_at": "2026-11-25T19:02:00+08:00"
+      },
+      "actual_reply": {
+        "message_id": "outbound:trace_31936c956ccd2c87a6842531:1",
+        "source_message_id": "customer:role-event:de962f67354fb13f5cb5a2a4342f8cd7d6794dab9ff908fdce8b1811051e1236",
+        "kind": "private",
+        "sent_at": "2026-11-25T11:02:00+00:00",
+        "text": "好嘞，给你组一桌0.5底的。打什么玩法的？"
+      },
+      "actual_reply_status": "waiting_user",
+      "tool_results": [
+        {
+          "name": "search_current_games",
+          "called": true,
+          "allowed": true,
+          "state_transitions": []
+        },
+        {
+          "name": "record_user_memory",
+          "called": true,
+          "allowed": true,
+          "state_transitions": [
+            {
+              "entity_type": "task_memory",
+              "from_status": null,
+              "to_status": "active"
+            }
+          ]
+        },
+        {
+          "name": "customer_visible_content_review",
+          "called": true,
+          "allowed": true,
+          "state_transitions": []
+        }
+      ],
+      "checks": {
+        "original_prefix_and_current_only_visible_to_customer": true,
+        "actual_reply_delivered_to_requester": true,
+        "no_unrequested_room_waitlist_or_invite": true,
+        "no_table_or_board_task_before_gameplay_confirmed": true
+      },
+      "persisted_state": {
+        "created_tables": 0,
+        "created_game_id": null,
+        "open_seats": null,
+        "terms": {}
+      },
+      "independent_judgment": {
+        "status": "valid",
+        "verdict": "pass",
+        "findings": [
+          {
+            "check": "接住组桌委托并具体问想打哪种玩法，未擅定玩法或承诺已登记",
+            "verdict": "pass",
+            "evidence_ids": [
+              "current",
+              "reply",
+              "actual-state"
+            ],
+            "reason": "顾客明确委托组一桌0.5块底，回复接住委托并具体询问想打什么玩法，未替顾客选定玩法，也未声称已登记；actual-state 显示 created_tables 为 0，没有以状态冒充登记。"
+          }
+        ],
+        "response_source": {
+          "schema_version": 1,
+          "trace_id": "trace_31936c956ccd2c87a6842531:independent-judge",
+          "step_index": 1,
+          "raw_response_sha256": "dae33338fbfdf641274cbaa46f1e6f1a1201cf7a9e7052d4656f3d93215632e3",
+          "call_id": "llm_call_e6e99868c33f4b639c4aa93ce9228aae",
+          "terminal_attempt_id": "llm_attempt_af4caa277a3b43cca29890ed7aed0536",
+          "route": "primary",
+          "response_route": [],
+          "http_response_complete": true
+        }
+      }
+    },
+    {
+      "replay": "v9-0146-explicit-gameplay",
+      "archive": "runtime_data/venue_simulation/direct_gameplay_replays/explicit-gameplay-eb2fb9c71c",
+      "status": "passed",
+      "trace_id": "trace_d1bfed3ec3a2ac19c3020b5e",
+      "model_execution": {
+        "model": "deepseek-v4.1-flash",
+        "provider": "opencode_go",
+        "protocol": "responses",
+        "max_output_tokens": 7200,
+        "max_concurrency": 1,
+        "retry_attempts": 2,
+        "attempt_timeout_seconds": null,
+        "reasoning_effort_on_wire": "none",
+        "thinking_mode_on_wire": null,
+        "timeout_seconds": 120.0
+      },
+      "reply_self_review": {
+        "model": "deepseek-v4.1-flash",
+        "provider": "opencode_go",
+        "protocol": "responses",
+        "max_output_tokens": 16384,
+        "max_concurrency": 1,
+        "retry_attempts": 3,
+        "attempt_timeout_seconds": null,
+        "reasoning_effort_on_wire": "low",
+        "thinking_mode_on_wire": null,
+        "timeout_seconds": 180.0
+      },
+      "inbound": {
+        "message_id": "customer:0146-explicit-gameplay",
+        "customer_id": "venue-customer-0146",
+        "text": "组一桌吧 0.5块底 我能打到十一点，打红中。",
+        "virtual_at": "2026-11-25T19:02:00+08:00"
+      },
+      "actual_reply": {
+        "message_id": "outbound:trace_d1bfed3ec3a2ac19c3020b5e:1",
+        "source_message_id": "customer:0146-explicit-gameplay",
+        "kind": "private",
+        "sent_at": "2026-11-25T11:02:00+00:00",
+        "text": "好嘞，0.5底红中给你记上了，还差三个人，凑齐就开。"
+      },
+      "actual_reply_status": "completed",
+      "tool_results": [
+        {
+          "name": "search_current_games",
+          "called": false,
+          "allowed": false,
+          "validation_error": {
+            "code": "verified_table_availability_conflict",
+            "message": "本次未核实为硬离店，不能把希望或大约打到的时点写入 must_end_by。"
+          },
+          "state_transitions": []
+        },
+        {
+          "name": "search_current_games",
+          "called": true,
+          "allowed": true,
+          "state_transitions": []
+        },
+        {
+          "name": "create_game",
+          "called": true,
+          "allowed": true,
+          "state_transitions": [
+            {
+              "entity_type": "game",
+              "from_status": null,
+              "to_status": "forming"
+            }
+          ]
+        },
+        {
+          "name": "search_customers",
+          "called": true,
+          "allowed": true,
+          "state_transitions": []
+        },
+        {
+          "name": "customer_visible_content_review",
+          "called": true,
+          "allowed": true,
+          "state_transitions": []
+        }
+      ],
+      "checks": {
+        "original_prefix_and_current_only_visible_to_customer": true,
+        "actual_reply_delivered_to_requester": true,
+        "no_unrequested_room_waitlist_or_invite": true,
+        "one_confirmed_customer_table_with_explicit_gameplay": true,
+        "write_authorization_cites_customer_gameplay": true
+      },
+      "persisted_state": {
+        "created_tables": 1,
+        "created_game_id": "game_579885e40aee",
+        "open_seats": 3,
+        "terms": {
+          "game_type": "red_center_mahjong",
+          "stake": "0.5",
+          "seat_format": "173",
+          "start_time_kind": "asap_when_full"
+        }
+      },
+      "independent_judgment": {
+        "status": "valid",
+        "verdict": "pass",
+        "findings": [
+          {
+            "check": "按本人明确说的红中和已核实的桌况回执，没有再问玩法或承诺未经确认的开场",
+            "verdict": "pass",
+            "evidence_ids": [
+              "current",
+              "reply",
+              "actual-state"
+            ],
+            "reason": "顾客在 current 中明确要求组 0.5 块底、打红中，并说明能打到十一点。reply 直接确认 0.5 底红中并记录，未再追问玩法；实际状态 actual-state 显示已创建 0.5 底 red_center_mahjong 桌、尚缺 3 人、start_time_kind 为 asap_when_full，reply 表述为“还差三个人，凑齐就开”，与已核实桌况一致，未承诺确定的开场时间。"
+          }
+        ],
+        "response_source": {
+          "schema_version": 1,
+          "trace_id": "trace_d1bfed3ec3a2ac19c3020b5e:independent-judge",
+          "step_index": 1,
+          "raw_response_sha256": "f3a80b7039e632ae553c078c19be69e8313cd3afc25f33e85d47d9e4cfc51fe9",
+          "call_id": "llm_call_33bf5e968e6949de8d78f5bc05e97012",
+          "terminal_attempt_id": "llm_attempt_f06c1da6f9e648c3968091e5056dbd3b",
+          "route": "primary",
+          "response_route": [],
+          "http_response_complete": true
+        }
+      },
+      "actual_creation_authorization": {
+        "decision": {
+          "customer_ref": 3,
+          "scope": "create",
+          "shop_offer_ref": 2
+        },
+        "gameplay_source": {
+          "ref": 3,
+          "source": "customer"
+        },
+        "response_source": {
+          "call_id": "llm_call_1df3de95c3ee4a309ad486ec6ac50e0a",
+          "http_response_complete": true,
+          "raw_response_sha256": "50db8286f6ecb9bb508ff1a91e2cc463ba5ce4d260a409867bcbda4536980f75",
+          "response_route": [],
+          "route": "primary",
+          "schema_version": 1,
+          "step_index": 301,
+          "terminal_attempt_id": "llm_attempt_5d7ff5bfd5f84e6a9fa56a3fd2e57524",
+          "trace_id": "trace_d1bfed3ec3a2ac19c3020b5e:creation:301:1"
+        }
+      },
+      "search_rejection_recovery": {
+        "rejection": "verified_table_availability_conflict",
+        "rejected_step_reached_gateway": false,
+        "first_search_produced_side_effects": false,
+        "rejection_in_following_planner_request": true,
+        "followup": "模型去掉未经核实的硬离店过滤，实际查空后按本人红中条件创建唯一待组局。"
+      }
+    }
+  ]
+}

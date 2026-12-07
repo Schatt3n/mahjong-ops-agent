@@ -6,9 +6,12 @@ from __future__ import annotations
 
 from typing import Any
 from datetime import datetime, time
+from functools import lru_cache
 from math import isfinite
 import re
+import unicodedata
 from datetime import timedelta
+from ..knowledge import default_terminology_repository
 from ..models import (
     DEFAULT_TZ,
     Game,
@@ -89,10 +92,37 @@ PROTECTED_REQUIREMENT_PATCH_FIELDS = {
     "recruitment_lead_hours",
 }
 
+
+def _game_type_key(value: str) -> str:
+    """对结构化的玩法名称做全串比较，避免把复合条件误当别名。"""
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+@lru_cache(maxsize=1)
+def _game_type_aliases() -> dict[str, str]:
+    """索引目录已登记的主玩法；歧义别名和子规则不能替代主玩法。"""
+    aliases: dict[str, set[str]] = {}
+    for term in default_terminology_repository().terms:
+        code = term.canonical.get("requested_game")
+        if term.category != "game_type" or not isinstance(code, str) or not code:
+            continue
+        for label in (*term.aliases, code):
+            aliases.setdefault(_game_type_key(label), set()).add(code)
+    return {label: next(iter(codes)) for label, codes in aliases.items() if len(codes) == 1}
+
+
+def canonical_game_type(value: Any) -> Any:
+    """将已登记的主玩法别名换成稳定标识，保留未知值及独立的子玩法。"""
+    return _game_type_aliases().get(_game_type_key(value), value) if isinstance(value, str) else value
+
+
 def normalize_requirement(requirement: dict[str, Any] | None) -> dict[str, Any]:
-    """规范化模型提交的业务条件；区间独立保存，不推断自然语言或选择固定底注。"""
+    """规范化结构化的玩法和档位，区间独立保存，避免推断自然语言或选定底注。"""
 
     normalized = dict(requirement or {})
+    for key in ("game_type", "requested_game"):
+        if key in normalized:
+            normalized[key] = canonical_game_type(normalized[key])
     stake_value = first_present_value(
         normalized,
         "stake",
@@ -173,7 +203,7 @@ def current_game_query_end_deadline(requirement: dict[str, Any]) -> datetime | N
 
 
 def current_game_query_start_range(requirement: dict[str, Any]) -> tuple[datetime, datetime] | None:
-    """读取带时区的开局闭区间。只用于现成局查询，避免静默收窄到单一钟点。"""
+    """读取查局和候补共用的带时区开局闭区间，避免静默收窄到单一钟点。"""
     if "start_time_range" not in requirement:
         return None
     window = requirement["start_time_range"]

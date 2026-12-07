@@ -2,18 +2,26 @@
 
 from datetime import datetime, timedelta
 import json
+from unittest.mock import Mock
 
 import pytest
 
-from mahjong_agent_runtime import AgentAction, InMemoryAgentStore, InMemoryTraceRecorder, SQLiteAgentStore, ToolCall, ToolGateway, UserMessage
+from mahjong_agent_runtime import (
+    AgentAction, AgentRuntime, InMemoryAgentStore, InMemoryTraceRecorder, SQLiteAgentStore, StaticAgentClient,
+    ToolCall, ToolGateway, UserMessage,
+)
 from mahjong_agent_runtime.domains.context_builders.tool_results import tool_result_for_context
 from mahjong_agent_runtime.domains.game_participants import LateParticipationRequiresConfirmation
+from mahjong_agent_runtime.group_chat.late_arrival_delivery import handle_late_arrival_delivery
 from mahjong_agent_runtime.group_chat.models import ChannelIdentity, GroupRoomPolicy
 from mahjong_agent_runtime.late_arrival import (
-    LATE_ARRIVAL_QUESTION_TASK_TYPE, LATE_ARRIVAL_UPDATE_TASK_TYPE, late_arrival_context,
-    late_arrival_delivery_context, late_arrival_seat_status, record_late_arrival_decision, request_late_arrival,
+    LATE_ARRIVAL_QUESTION_TASK_TYPE, LATE_ARRIVAL_UPDATE_TASK_TYPE, TABLE_ETA_REMINDER_TASK_TYPE, late_arrival_context,
+    late_arrival_delivery_context, late_arrival_delivery_receipt, late_arrival_seat_status,
+    record_late_arrival_decision, request_late_arrival,
+    schedule_table_eta_reminder,
 )
-from mahjong_agent_runtime.models import MessageReference, using_clock
+from mahjong_agent_runtime.models import MessageReference, ScheduledTaskStatus, using_clock
+from mahjong_agent_runtime.scheduled_tasks import ScheduledAgentTaskScheduler
 from mahjong_agent_runtime.services import ToolExecutionService
 
 
@@ -40,16 +48,17 @@ def _private(account):
     return "private:" + account
 
 
-def _seed(store, *, peer=False, reachable=True, duration_hours=4, start=START):
+def _seed(store, *, peer=False, reachable=True, duration_hours=4, start=START, flexible=False):
     accounts = ["host", "guest"] + (["peer"] if peer else [])
     store.upsert_group_room_policy(GroupRoomPolicy(room_id=ROOM, channel=CHANNEL))
     for account in accounts:
         store.upsert_channel_identity(ChannelIdentity(channel=CHANNEL, external_user_id=account,
             customer_id=account, public_name=account, private_conversation_id=_private(account),
             can_private_message=account != "peer" or reachable))
+    opening = ({"start_time_kind": "asap_when_full", "opening_not_before_at": start.isoformat()} if flexible
+               else {"start_time_kind": "scheduled", "planned_start_at": start.isoformat()})
     game, _ = store.create_game(conversation_id=_private("host"), organizer_id="host", organizer_name="桌主",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "2", "start_time_kind": "scheduled",
-                     "planned_start_at": start.isoformat(),
+        requirement={"game_type": "hangzhou_mahjong", "stake": "2", **opening,
                      **({"duration_hours": duration_hours} if duration_hours is not None else {})},
         known_players=[{"customer_id": account, "display_name": account, "seat_count": 1}
                        for account in accounts if account != "guest"], trace_id="setup-table")
@@ -62,12 +71,12 @@ def _input(store, account, text, message_id, trace_id, at, *, metadata=None):
                                        metadata=metadata or {}), trace_id)
 
 
-def _query(store, game, trace_id, *, other_match=False, truncated=False):
+def _query(store, game, trace_id, *, other_match=False, truncated=False, scope="specific_table"):
     matches = [{"match_kind": "exact", "game": game.to_dict()}]
     if other_match:
         matches.append({"match_kind": "exact", "game": {"game_id": "other"}})
     store.append_tool_turn(_private("guest"), json.dumps([{"name": "search_current_games", "called": True,
-        "allowed": True, "result": {"matches": matches, "selection_truncated": truncated}}]), trace_id)
+        "allowed": True, "result": {"matches": matches, "selection_truncated": truncated, "lookup_scope": scope}}]), trace_id)
 
 
 def _request(store, game, trace_id="inquiry", eta=ETA):
@@ -95,6 +104,262 @@ def _answer(store, account, task, decision="accepted"):
 
 def _tasks(store, task_type):
     return [task for task in store.scheduled_tasks.values() if task.task_type == task_type]
+
+
+def _review_result(task_type, *, violations=(), suggestion=""):
+    approved = not violations
+    return json.dumps({
+        "approved": approved, "needs_human": False, "reasoning_summary": "核对当前桌况",
+        "violations": list(violations), "item_reviews": [{
+            "item_id": task_type, "approved": approved, "violations": list(violations),
+            "suggested_safe_text": suggestion, "external_action_attributions": [], "follow_up_commitments": [],
+        }],
+    }, ensure_ascii=False)
+
+
+def _delivery_scheduler(store, planner, reviewer, messenger):
+    runtime = AgentRuntime(
+        llm_client=planner, store=store, reply_self_review_enabled=True, reply_self_review_client=reviewer,
+        trace_recorder=InMemoryTraceRecorder(),
+    )
+    return ScheduledAgentTaskScheduler(
+        store, lambda task, trace_id: handle_late_arrival_delivery(runtime, messenger, task, trace_id),
+        runtime.trace_recorder,
+    )
+
+
+def test_flexible_wait_and_eta_reminder_are_two_non_booked_responsibilities(store):
+    """原桌人齐开时可单独征询等候，另由本人要求到点按实际缺口提醒。"""
+    at = datetime.fromisoformat("2026-11-26T19:35:00+08:00")
+    eta = at.replace(hour=20, minute=3)
+    with using_clock(lambda: at):
+        game = _seed(store, flexible=True, start=at.replace(minute=30), duration_hours=None)
+        _input(store, "guest", "老板 看到19:30后红中1块那桌 还有位吗 我现在出门大概20:03到 能等到那时候吗",
+               "ask-0022", "inquiry", at)
+        _query(store, game, "inquiry", scope="personal")
+        assert not _request(store, game, eta=eta).called
+        _query(store, game, "inquiry")
+        requested = _request(store, game, eta=eta)
+        assert requested.allowed and requested.result["contact_started"] is False
+        question, = _tasks(store, LATE_ARRIVAL_QUESTION_TASK_TYPE)
+        assert question.subject_id == "host" and question.payload["arrival_is_estimate"] is True
+        assert question.payload["expires_at"] == eta.isoformat()
+        assert requested.result["late_arrival_request"]["planned_start_at"] is None
+        assert _request(store, game, eta=eta).state_transitions == []
+        assert not _tasks(store, TABLE_ETA_REMINDER_TASK_TYPE)
+        _receipt(store, question)
+
+    second = at + timedelta(minutes=2)
+    args = {"game_id": game.game_id, "arrival_at": eta.isoformat(), "condition": "not_ready_or_no_seat"}
+    call = ToolCall("schedule_table_eta_reminder", args)
+    with using_clock(lambda: second):
+        _input(store, "guest", "行 那我20:03左右到 要是人没齐或者没位了跟我说一声",
+               "remind-0022", "remind", second)
+        _query(store, game, "remind")
+        result = schedule_table_eta_reminder(store, call, "remind", _private("guest"), "guest", "客人")
+        assert result.called and result.allowed
+        reminder, = _tasks(store, TABLE_ETA_REMINDER_TASK_TYPE)
+        assert reminder.due_at == eta and reminder.subject_id == "guest" and reminder.payload["source_message_id"] == "remind-0022"
+        assert not schedule_table_eta_reminder(store, call, "remind", _private("guest"), "guest", "客人").state_transitions
+        assert late_arrival_delivery_context(store, reminder, at=second) is None
+        assert late_arrival_context(store, conversation_id=_private("host"), sender_id="host", at=second).keys() == {
+            "pending_late_arrival_decisions"
+        }
+        _input(store, "host", "可以等到八点零三", "answer-msg:host", "answer:host", second)
+        assert _answer(store, "host", question).allowed
+        update, = _tasks(store, LATE_ARRIVAL_UPDATE_TASK_TYPE)
+        assert update.subject_id == "guest" and late_arrival_delivery_context(store, update, at=second)["decision"] == "accepted"
+        assert late_arrival_seat_status(store, game=game, customer_id="guest", at=second) == "pending"
+        update_text = "可以等到八点零三左右，还差三位，你先别出门。"
+        planner = StaticAgentClient([json.dumps({"text": update_text}, ensure_ascii=False)])
+        reviewer = StaticAgentClient([_review_result(update.task_type, suggestion=update_text)])
+        messenger = Mock()
+        messenger.send_private_message.return_value = "update-delivered"
+        scheduler = _delivery_scheduler(store, planner, reviewer, messenger)
+        assert scheduler.run_task_once(update.task_id, at=second) == 1
+        prompt = planner.calls[0]["messages"]
+        facts = json.loads(prompt[1]["content"])
+        assert facts["missing_players"] == 3 and facts["departure_guidance"] == "wait_for_table_to_fill"
+        assert "先别出门" in prompt[0]["content"]
+        assert "不重复问顾客来不来" in prompt[0]["content"] and "你还来吗" not in prompt[0]["content"]
+        assert messenger.send_private_message.call_args.args == ("guest", update_text)
+        assert store.resolve_message_reference(conversation_id=_private("guest"), message_id="update-delivered").text == update_text
+        assert not store.require_game(game.game_id).planned_start_at and store.require_game(game.game_id).remaining_seats() == 3
+        assert late_arrival_seat_status(store, game=game, customer_id="guest", at=second) == "accepted"
+    with using_clock(lambda: eta - timedelta(minutes=1)):
+        store.join_game(game_id=game.game_id, customer_id="visitor", display_name="另一顾客", trace_id="control-roster-change")
+    with using_clock(lambda: eta):
+        target = late_arrival_delivery_context(store, reminder, at=eta)
+        assert target["reminder_status"] == "not_ready" and target["reminder_remaining_seats"] == 2
+        assert target["recipient"].customer_id == "guest"
+        after = store.require_game(game.game_id)
+        assert after.planned_start_at is None and after.planned_end_at is None and after.remaining_seats() == 2
+        assert "guest" not in {person.customer_id for person in after.participants}
+        assert late_arrival_delivery_context(store, reminder, at=eta + timedelta(minutes=10)) is None
+        store.upsert_group_room_policy(GroupRoomPolicy(room_id=ROOM, channel=CHANNEL, outbound_enabled=False))
+        assert late_arrival_delivery_context(store, reminder, at=eta) is None
+
+
+def test_declined_wait_delivery_can_offer_another_table_after_actual_answer(store):
+    """原桌实际拒绝才向询局人回告并征询另组意愿，原桌和席位保持。"""
+    stamp = START - timedelta(minutes=10)
+    text = "这桌等不到你，要不要按你的时间另组？"
+    with using_clock(lambda: stamp):
+        game = _seed(store, flexible=True, duration_hours=None)
+        before = store.require_game(game.game_id).to_dict()
+        _input(store, "guest", "我大概18:30到，这桌能等吗？", "wait-ask", "inquiry", stamp)
+        _query(store, game, "inquiry")
+        assert _request(store, game).allowed
+        question, = _tasks(store, LATE_ARRIVAL_QUESTION_TASK_TYPE)
+        _receipt(store, question)
+        _input(store, "host", "我等不了这么晚", "answer-msg:host", "answer:host", stamp)
+        assert _answer(store, "host", question, decision="declined").allowed
+        update, = _tasks(store, LATE_ARRIVAL_UPDATE_TASK_TYPE)
+        planner = StaticAgentClient([json.dumps({"text": text}, ensure_ascii=False)])
+        reviewer = StaticAgentClient([_review_result(update.task_type, suggestion=text)])
+        messenger = Mock()
+        messenger.send_private_message.return_value = "decline-delivered"
+        scheduler = _delivery_scheduler(store, planner, reviewer, messenger)
+
+        assert scheduler.run_task_once(update.task_id, at=stamp) == 1
+        assert scheduler.run_task_once(update.task_id, at=stamp) == 0
+        receipt = late_arrival_delivery_receipt(store, update, at=stamp)
+        assert receipt.recipient_id == "guest" and receipt.text == text
+        messenger.send_private_message.assert_called_once()
+        assert messenger.send_private_message.call_args.args == ("guest", text)
+        assert "问要不要按顾客的时间另组一桌" in planner.calls[0]["messages"][0]["content"]
+        assert "另组须等顾客同意" in planner.calls[0]["messages"][0]["content"]
+        assert store.require_game(game.game_id).to_dict() == before and set(store.games) == {game.game_id}
+
+
+@pytest.mark.parametrize(("condition", "fills", "should_deliver"), [
+    ("not_ready_or_no_seat", False, True),
+    ("not_ready_or_no_seat", True, False),
+    ("no_seat", False, False),
+])
+def test_eta_reminder_after_guest_joins_uses_remaining_seats_and_actual_ownership(store, condition, fills, should_deliver):
+    """已经占位的本人仍收到约好的缺人提醒，不能把满桌当作他没座。"""
+    stamp = START - timedelta(minutes=10)
+    text = "这桌现在还差两位，先别出门。"
+    with using_clock(lambda: stamp):
+        game = _seed(store, flexible=True, duration_hours=None)
+        request = ("我大概18:30到 没位了跟我说" if condition == "no_seat"
+                   else "我大概18:30到 人没齐或者没位了跟我说")
+        _input(store, "guest", request, "eta-before-seat", "remind-before-seat", stamp)
+        _query(store, game, "remind-before-seat")
+        task, _ = store.ensure_table_eta_reminder(game_id=game.game_id, sender_id="guest",
+            conversation_id=_private("guest"), at=stamp, condition=condition,
+            arrival_at=ETA, trace_id="remind-before-seat")
+    with using_clock(lambda: stamp + timedelta(minutes=1)):
+        store.join_game(game_id=game.game_id, customer_id="guest", display_name="客人", trace_id="guest-joins-later")
+        if fills:
+            for visitor in ("third", "fourth"):
+                store.join_game(game_id=game.game_id, customer_id=visitor, display_name=visitor, trace_id=visitor)
+    planner = StaticAgentClient([json.dumps({"text": text}, ensure_ascii=False)])
+    reviewer = StaticAgentClient([_review_result(task.task_type, suggestion=text)])
+    messenger = Mock()
+    messenger.send_private_message.return_value = "eta-after-seat"
+    scheduler = _delivery_scheduler(store, planner, reviewer, messenger)
+    with using_clock(lambda: ETA):
+        assert scheduler.run_task_once(task.task_id, at=ETA) == 1
+        assert scheduler.run_task_once(task.task_id, at=ETA) == 0
+        receipt = late_arrival_delivery_receipt(store, task, at=ETA)
+    if should_deliver:
+        assert receipt.recipient_id == "guest" and receipt.text == text
+        assert messenger.send_private_message.call_args.args == ("guest", text)
+        facts = json.loads(planner.calls[0]["messages"][1]["content"])
+        assert facts == {"availability": "not_ready", "missing_players": 2, "seat_reserved": True}
+    else:
+        assert receipt is None and not planner.calls
+        messenger.send_private_message.assert_not_called()
+    assert store.require_game(game.game_id).remaining_seats() == (0 if fills else 2)
+
+
+@pytest.mark.parametrize("second_draft", ["approved", "unsafe", "repeated", "unrelated"])
+def test_eta_reminder_rewrites_unverified_action_and_delivers_only_fresh_approval(store, second_draft):
+    """到点的真实桌况可重新写成短提醒，未经独立复审的原稿和建议均不会发出。"""
+    stamp = START - timedelta(minutes=10)
+    with using_clock(lambda: stamp):
+        game = _seed(store, flexible=True, duration_hours=None)
+        _input(store, "guest", "我大概18:30到 人没齐或没位跟我说", "eta-0022", "remind-0022", stamp)
+        _query(store, game, "remind-0022")
+        task, _ = store.ensure_table_eta_reminder(game_id=game.game_id, sender_id="guest",
+            conversation_id=_private("guest"), at=stamp, condition="not_ready_or_no_seat",
+            arrival_at=ETA, trace_id="remind-0022")
+    original = "刚帮你复查了下，11月26日17:30后这桌还差三位，没开。"
+    suggestion = "这桌没凑齐。"
+    revised = original if second_draft == "repeated" else "这桌现在还差三位。"
+    violations = ("unsupported_action_claim", "unrequested_query_action")
+    if second_draft == "unrelated":
+        violations = ("semantic_contradiction", "unverified_external_action")
+    planner = StaticAgentClient([json.dumps({"text": body}, ensure_ascii=False) for body in (original, revised)])
+    reviews = [_review_result(task.task_type, violations=violations, suggestion=suggestion)]
+    if second_draft == "approved":
+        reviews.append(_review_result(task.task_type, suggestion=revised))
+    elif second_draft == "unsafe":
+        reviews.append(_review_result(task.task_type, violations=("semantic_contradiction",), suggestion=suggestion))
+    reviewer = StaticAgentClient(reviews)
+    messenger = Mock()
+    messenger.send_private_message.return_value = "eta-delivered"
+    scheduler = _delivery_scheduler(store, planner, reviewer, messenger)
+    with using_clock(lambda: ETA):
+        assert scheduler.run_task_once(task.task_id, at=ETA - timedelta(seconds=1)) == 0
+        assert scheduler.run_task_once(task.task_id, at=ETA) == 1
+        assert scheduler.run_task_once(task.task_id, at=ETA) == 0
+    assert len(planner.calls) == (1 if second_draft == "unrelated" else 2)
+    first_prompt = planner.calls[0]["messages"]
+    assert json.loads(first_prompt[1]["content"]) == {
+        "availability": "not_ready", "missing_players": 3, "seat_reserved": False,
+    }
+    if second_draft != "unrelated":
+        second_prompt = planner.calls[1]["messages"]
+        assert first_prompt == second_prompt[:2]
+        assert original not in str(second_prompt) and suggestion not in str(second_prompt)
+        assert set(json.loads(second_prompt[2]["content"])["violations"]) == set(violations)
+    review_payloads = [json.loads(call["messages"][-1]["content"]) for call in reviewer.calls]
+    assert [payload["review_items"][0]["text"] for payload in review_payloads] == (
+        [original] if second_draft in {"repeated", "unrelated"} else [original, revised])
+    for payload in review_payloads:
+        message = payload["current_message"]
+        assert message["text"] == "" and message["metadata"]["input_source"] == "system_trigger"
+        assert payload["review_items"][0]["recipient_id"] == "guest"
+    saved = store.scheduled_tasks[task.task_id]
+    if second_draft == "approved":
+        assert saved.status == ScheduledTaskStatus.COMPLETED
+        messenger.send_private_message.assert_called_once()
+        assert messenger.send_private_message.call_args.args == ("guest", revised)
+        receipt = store.resolve_message_reference(conversation_id=_private("guest"), message_id="eta-delivered")
+        assert receipt.recipient_id == "guest" and receipt.text == revised
+    else:
+        assert saved.status == ScheduledTaskStatus.PENDING
+        messenger.send_private_message.assert_not_called()
+        assert store.resolve_message_reference(conversation_id=_private("guest"), message_id=task.idempotency_key) is None
+    assert store.require_game(game.game_id).remaining_seats() == 3
+
+
+def test_eta_reminder_conditions_replacement_and_scope(store):
+    """改约时间保留一份新任务，未命中或过期时不外发，当前查到的只能是原桌。"""
+    stamp = START - timedelta(minutes=10)
+    with using_clock(lambda: stamp):
+        game = _seed(store, flexible=True, duration_hours=None)
+        _input(store, "guest", "我大概18:30到 没位了跟我说", "eta-1", "eta-trace-1", stamp)
+        _query(store, game, "eta-trace-1", scope="personal")
+        args = dict(game_id=game.game_id, sender_id="guest", conversation_id=_private("guest"),
+                    at=stamp, condition="no_seat")
+        with pytest.raises(ValueError, match="唯一一张原桌"):
+            store.ensure_table_eta_reminder(**args, arrival_at=ETA, trace_id="eta-trace-1")
+        _query(store, game, "eta-trace-1")
+        first, _ = store.ensure_table_eta_reminder(**args, arrival_at=ETA, trace_id="eta-trace-1")
+        assert late_arrival_delivery_context(store, first, at=ETA) is None  # 仍有空席，不命中没位
+        _input(store, "guest", "改一下 我大概18:31到 没位了跟我说", "eta-2", "eta-trace-2", stamp)
+        _query(store, game, "eta-trace-2")
+        later, _ = store.ensure_table_eta_reminder(**args, arrival_at=ETA + timedelta(minutes=1), trace_id="eta-trace-2")
+        assert later.payload["previous_reminder_id"] == first.task_id
+        store.update_game_status(game_id=game.game_id, status="cancelled", reason="受控原桌取消", trace_id="control-cancel")
+        assert late_arrival_delivery_context(store, first, at=ETA) is None
+        target = late_arrival_delivery_context(store, later, at=later.due_at)
+        assert target["reminder_status"] == "unavailable" and target["recipient"].customer_id == "guest"
+        assert late_arrival_delivery_context(store, later, at=later.due_at + timedelta(minutes=10)) is None
 
 
 @pytest.mark.parametrize(("text", "asked", "expected"), [
@@ -405,6 +670,27 @@ def test_late_arrival_denies_untrusted_source_or_unworkable_request(store, condi
         assert not result.allowed and not result.called and not result.state_transitions
         assert result.result["contact_started"] is False
         assert not _tasks(store, LATE_ARRIVAL_QUESTION_TASK_TYPE)
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_booked_late_arrival_needs_no_open_pool_lookup_and_keeps_original_seat(store, private):
+    """原桌已经满席时，本人私聊的晚到误调用可直接停止；群消息无权获得席位结论。"""
+    with using_clock(lambda: TOUCH):
+        game = _seed(store, peer=True)
+        for customer in ("guest", "fourth"):
+            store.join_game(game_id=game.game_id, customer_id=customer, display_name=customer, trace_id="booked")
+        booked = store.require_game(game.game_id)
+        assert booked.status.value == "ready" and booked.remaining_seats() == 0
+        _input(store, "guest", "我赶不上五点半，六点半到行吗？", "late-booked", "inquiry", TOUCH,
+               metadata=None if private else {"source": "group", "room_id": ROOM})
+        prior_tasks = store.scheduled_tasks.copy()
+        result = _request(store, game)
+        code = "late_arrival_already_seated" if private else "late_arrival_current_table_lookup_required"
+        assert result.result["validation_error"]["code"] == code
+        assert result.result.get("retryable_no_effect", False) is (not private)
+        assert not result.allowed and not result.called and not result.state_transitions
+        assert not result.result["contact_started"] and store.scheduled_tasks == prior_tasks
+        assert store.require_game(game.game_id).to_dict() == booked.to_dict()
 
 
 def test_wrong_recipient_receipt_cannot_enable_answer(store):

@@ -119,12 +119,20 @@ class ActionProcessor:
             )
 
         started = time.perf_counter()
-        # 已提交的业务结果仍需要模型继续处理。预留一段原有时间和一个原有模型额度，
-        # 让慢读耗尽常规网络重试后还能重新请求本步骤，不重放此前已经完成的工具步骤。
         calls_before_request = budget.calls_this_turn
-        recovery_reserved = not checkpoint_recovery and budget.calls_this_turn < budget.max_calls_per_turn and any(
+        follows_commit = any(
             result.called and result.allowed and not result.error and not result.deduplicated
             and result.state_transitions for result in turn_tool_evidence or ()
+        )
+        # 只认上一步网关实际查得的结果，防止旧查询或话术审查反馈反复触发这段传输预算。
+        follows_read = any(
+            result.called and result.allowed and not result.error and not result.deduplicated
+            and (definition := self.tool_execution_service.tool_gateway.tools.get(result.name)) is not None
+            and definition.execution_mode == "read_only" for result in previous_step_tool_results or ()
+        )
+        continuation = "after_committed_transition" if follows_commit else "after_read_result" if follows_read else ""
+        recovery_reserved = (
+            not checkpoint_recovery and bool(continuation) and calls_before_request < budget.max_calls_per_turn
         )
         self.trace_recorder.record(trace_id, "llm_request_started", {"step_index": step_index})
         try:
@@ -135,7 +143,8 @@ class ActionProcessor:
             else:
                 raw_response = self._complete_action_request(
                     message, built_messages=built_messages, trace_id=trace_id, run_id=run_id, run_version=run_version,
-                    step_index=step_index, budget=budget, recovery_reserved=recovery_reserved,
+                    step_index=step_index, budget=budget, continuation=continuation,
+                    recovery_reserved=recovery_reserved,
                 )
         except Exception as exc:
             diagnostics = completion_diagnostics(exc)
@@ -200,12 +209,19 @@ class ActionProcessor:
 
     def _complete_action_request(
         self, message: UserMessage, *, built_messages: list[dict[str, str]], trace_id: str,
-        run_id: str, run_version: int, step_index: int, budget: TokenBudget, recovery_reserved: bool,
+        run_id: str, run_version: int, step_index: int, budget: TokenBudget, continuation: str,
+        recovery_reserved: bool,
     ) -> str:
-        """仅在已提交步骤之后恢复真实传输超时，复用同一模型输入和绝对时限。"""
+        """收到真实读取或写入结果后优先完成一次主请求，必要时在原期限内重投同一输入。"""
         deadline = time.monotonic() + self.llm_timeout_seconds
-        first_timeout = self.llm_timeout_seconds * 2 / 3 if recovery_reserved else self.llm_timeout_seconds
+        # 后续步骤带有已执行工具的结果。给首请求连续的时间，避免外层预留和 HTTP
+        # 层重试各拆一次，使供应商始终来不及返回响应头。重投只使用剩余时间和额度。
+        first_timeout = self.llm_timeout_seconds * 0.8 if recovery_reserved else self.llm_timeout_seconds
         try:
+            if continuation and isinstance(self.llm_client, OpenAICompatibleAgentClient):
+                return self.llm_client.complete(
+                    built_messages, trace_id=trace_id, timeout_seconds=first_timeout, reserve_retry_time=False,
+                )
             return self.llm_client.complete(built_messages, trace_id=trace_id, timeout_seconds=first_timeout)
         except Exception as error:
             if (not recovery_reserved or not is_completion_transport_timeout(error)
@@ -225,7 +241,7 @@ class ActionProcessor:
             if remaining <= 0 or self.run_is_stale(message, run_version):
                 raise
             self.trace_recorder.record(trace_id, "llm_request_started", {
-                "step_index": step_index, "recovery": "after_committed_transition", "timeout_seconds": remaining,
+                "step_index": step_index, "recovery": continuation, "timeout_seconds": remaining,
             })
             # 给保留的一次网络请求使用剩余时限，避免在最后一个短窗口内再对半拆分。
             complete = (self.llm_client.complete_once if isinstance(self.llm_client, OpenAICompatibleAgentClient)
@@ -398,6 +414,7 @@ class ActionProcessor:
             trace_id=trace_id,
             context_payload=context_payload,
             budgets=budgets,
+            step_index=step_index,
             run_id=run_id,
             run_version=run_version,
         )

@@ -78,15 +78,8 @@ def local_client(case, *, remember_query=False):
         provider='deepseek', thinking_mode='enabled', reasoning_effort='high', max_tokens=16384, retry_attempts=1), urlopen=transport)
 
 
-@pytest.fixture(scope='module', params=[*((index, False) for index in range(9)), (8, True)])
-def actual_case(tmp_path_factory, request):
-    """每个场景生成一份主内核和独立判定的离线证据，供同参数的用例复用。"""
-    def semantic_transport(request, **kwargs):
-        payload = json.loads(json.loads(request.data)['messages'][-1]['content'])
-        return Response(json.dumps({'reason': '离线接线判决', 'criteria': [
-            {'id': item['id'], 'reason': '离线合同', 'verdict': 'clear'} for item in payload['expectation']['checks']]}))
-    case = runner.load_cases()[request.param[0]]; client = local_client(case, remember_query=request.param[1])
-
+def local_creation_client(case, config):
+    """替身只回答独立建桌授权，真实网关继续核对原话及落库状态。"""
     def creation_transport(request, **_kwargs):
         """给独立授权链路本地协议响应，真实网关仍核对本轮顾客引用。"""
         payload = json.loads(json.loads(request.data)['messages'][-1]['content'])
@@ -95,7 +88,18 @@ def actual_case(tmp_path_factory, request):
         assert customer['text'] in {turn['text'] for turn in case['turns'] if turn['kind'] == 'delegation'}
         return Response(json.dumps({'scope': 'create', 'customer_ref': customer['ref'], 'shop_offer_ref': None}))
 
-    creation_client = OpenAICompatibleAgentClient(config=client.config, urlopen=creation_transport)
+    return OpenAICompatibleAgentClient(config=config, urlopen=creation_transport)
+
+
+@pytest.fixture(scope='module', params=[*((index, False) for index in range(9)), (8, True)])
+def actual_case(tmp_path_factory, request):
+    """每个场景生成一份主内核和独立判定的离线证据，供同参数的用例复用。"""
+    def semantic_transport(request, **kwargs):
+        payload = json.loads(json.loads(request.data)['messages'][-1]['content'])
+        return Response(json.dumps({'reason': '离线接线判决', 'criteria': [
+            {'id': item['id'], 'reason': '离线合同', 'verdict': 'clear'} for item in payload['expectation']['checks']]}))
+    case = runner.load_cases()[request.param[0]]; client = local_client(case, remember_query=request.param[1])
+    creation_client = local_creation_client(case, client.config)
     runtime_factory = runner.owner.AgentRuntime
     args = SimpleNamespace(max_steps=8, max_tokens_per_call=64000, max_calls_per_turn=10, skip_text_generation=True,
         skip_review=False, timeout_seconds=5, review_client=client)
@@ -187,6 +191,10 @@ def test_multiturn_judge_resume_reuses_main_evidence_and_previous_valid_verdict(
     """中间轮判定超时只补该判决，前轮有效判决和所有主流程快照仍为原证据。"""
     case = next(case for case in runner.load_cases() if len(case['turns']) >= 3)
     client = local_client(case)
+    runtime_factory = runner.owner.AgentRuntime
+    creation_client = local_creation_client(case, client.config)
+    monkeypatch.setattr(runner.owner, 'AgentRuntime',
+        lambda **options: runtime_factory(**options, creation_authorization_client=creation_client))
     args = SimpleNamespace(max_steps=8, max_tokens_per_call=64000, max_calls_per_turn=10, skip_text_generation=True,
                            skip_review=False, timeout_seconds=5, review_client=client)
     marker = {'stage': 'judge', 'category': 'unattributed_timeout', 'retryable': True, 'reason': 'read_timeout'}

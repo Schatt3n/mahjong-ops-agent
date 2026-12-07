@@ -360,3 +360,13 @@ class InMemoryGamesStoreMixin:
         if game is None:
             raise ValueError(f"game not found: {game_id}")
         return game
+
+    def game_participation_revision(self, game_id: str, customer_id: str) -> int:
+        """从审计尾部读取原桌或该席位最新顺序，找到后停止。"""
+        targets = {("game", game_id), ("game_participant", f"{game_id}:{customer_id}")}
+        with self._lock:
+            for revision in range(len(self.transitions), 0, -1):
+                transition = self.transitions[revision - 1]
+                if (transition.entity_type, transition.entity_id) in targets:
+                    return revision
+        return 0

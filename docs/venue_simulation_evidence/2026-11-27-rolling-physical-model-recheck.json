@@ -1,0 +1,278 @@
+{
+  "base_commit": "015726c",
+  "mode": "OpenCode Go DeepSeek Flash 沙盒真实角色",
+  "attempts": [
+    {
+      "run": "table-opening-ima6i0c2",
+      "archive": "runtime_data/venue_simulation/real-table-physical-20261127/table-opening-ima6i0c2",
+      "report_sha256": "93da3bc6013b61ca1a30d12ef415bc34af02456951c76ed3d51dddc8e8715091",
+      "fixture": "anonymous_companion",
+      "status": "failed",
+      "checks": {
+        "captain_has_one_anonymous_seat_and_one_known_companion": true,
+        "peer_terms_actually_delivered_to_both": true,
+        "peer_history_private_to_captain_and_friend": true,
+        "fixture_calendars_match_case": true,
+        "real_model_actions": true,
+        "companion_saw_peer_terms": true,
+        "exact_private_invitation_source": true,
+        "bystander_cannot_see_table_chat": true,
+        "confirmed_once_with_four_real_votes": false,
+        "opening_fits_every_actual_calendar": false,
+        "same_table_confirmations_used_for_arrival": false,
+        "four_arrivals_and_four_departures_verified": false,
+        "played_four_hours_in_persisted_game": false,
+        "room_occupied_until_departure_and_rebookable": false,
+        "same_room_rebooked_in_sqlite": false
+      },
+      "settlement": null,
+      "companion_action": {
+        "action": "wait"
+      },
+      "verified_arrivals": 0,
+      "verified_departures": 0,
+      "actual_starts": 0,
+      "room_rebooking": {
+        "status": "not_attempted"
+      }
+    },
+    {
+      "run": "table-opening-1r1l2a5q",
+      "archive": "runtime_data/venue_simulation/real-table-physical-20261127/table-opening-1r1l2a5q",
+      "report_sha256": "141ba6537bbaafc2c30ff4eb712c073de312ec0b0f981c486dbf68b858b44d87",
+      "fixture": "four_named_members",
+      "status": "failed",
+      "checks": {
+        "peer_terms_actually_delivered_to_both": true,
+        "peer_history_private_to_captain_and_friend": true,
+        "fixture_calendars_match_case": true,
+        "table_starts_ready_with_four_named_seats": true,
+        "real_model_actions": true,
+        "bystander_cannot_see_table_chat": true,
+        "confirmed_once_with_four_real_votes": false,
+        "opening_fits_every_actual_calendar": false,
+        "same_table_confirmations_used_for_arrival": false,
+        "four_arrivals_and_four_departures_verified": false,
+        "played_four_hours_in_persisted_game": false,
+        "room_occupied_until_departure_and_rebookable": false,
+        "same_room_rebooked_in_sqlite": false
+      },
+      "settlement": {
+        "proposal_id": "table-opening-offer|2026-11-27T18:06:00+08:00|customer:role-event:4249e4bf4166c20c6bb67c48b6a482d19c391aaf18fa0a146706ca3a80a807be",
+        "start_at": "2026-11-27T18:06:00+08:00",
+        "accepted_count": 3,
+        "declined_count": 1,
+        "committed": false
+      },
+      "companion_action": null,
+      "verified_arrivals": 0,
+      "verified_departures": 0,
+      "actual_starts": 0,
+      "room_rebooking": {
+        "status": "not_attempted"
+      }
+    },
+    {
+      "run": "table-opening-twnrzwey",
+      "archive": "runtime_data/venue_simulation/real-table-physical-20261127/table-opening-twnrzwey",
+      "report_sha256": "3627ba61887e37da94e719e9e2884c225604061b39f95f19e31c98eaef2aaf26",
+      "fixture": "four_named_members",
+      "status": "failed",
+      "checks": {
+        "peer_terms_actually_delivered_to_both": true,
+        "peer_history_private_to_captain_and_friend": true,
+        "fixture_calendars_match_case": true,
+        "table_starts_ready_with_four_named_seats": true,
+        "real_model_actions": true,
+        "bystander_cannot_see_table_chat": true,
+        "confirmed_once_with_four_real_votes": true,
+        "opening_fits_every_actual_calendar": true,
+        "same_table_confirmations_used_for_arrival": true,
+        "four_arrivals_and_four_departures_verified": false,
+        "played_four_hours_in_persisted_game": false,
+        "room_occupied_until_departure_and_rebookable": false,
+        "same_room_rebooked_in_sqlite": false
+      },
+      "settlement": {
+        "proposal_id": "table-opening-offer|2026-11-27T18:30:00+08:00|customer:role-event:22efcf9df266a0f0a9cf4ed6faad582c1ce13695dfd03631cf85e6c0c1e0eb0e",
+        "start_at": "2026-11-27T18:30:00+08:00",
+        "accepted_count": 4,
+        "declined_count": 0,
+        "committed": true
+      },
+      "companion_action": null,
+      "verified_arrivals": 2,
+      "verified_departures": 0,
+      "actual_starts": 0,
+      "room_rebooking": {
+        "status": "not_attempted"
+      }
+    }
+  ],
+  "third_run_arrival_decisions": [
+    {
+      "actor": "0001",
+      "event_at": "2026-11-27T10:32:00.000000+00:00",
+      "availability": {
+        "event_condition": "ordinary_day",
+        "earliest_arrival": "2026-11-27T18:51:00+08:00",
+        "travel_minutes": 19,
+        "location": "near_store"
+      },
+      "action": {
+        "action": "send",
+        "kind": "private",
+        "recipient_id": "simulation-agent",
+        "text": "老板，我这边现在过来最早十八点五十一到，会晚一些。这桌来得及吗？"
+      },
+      "status": "completed"
+    },
+    {
+      "actor": "0013",
+      "event_at": "2026-11-27T10:32:00.000000+00:00",
+      "availability": {
+        "event_condition": "ordinary_day",
+        "earliest_arrival": "2026-11-27T18:45:00+08:00",
+        "travel_minutes": 13,
+        "location": "near_store"
+      },
+      "action": {
+        "action": "arrive"
+      },
+      "status": "arrive"
+    },
+    {
+      "actor": "0015",
+      "event_at": "2026-11-27T10:32:00.000000+00:00",
+      "availability": {
+        "event_condition": "ordinary_day",
+        "earliest_arrival": "2026-11-27T19:06:00+08:00",
+        "travel_minutes": 34,
+        "location": "across_town"
+      },
+      "action": {
+        "action": "send",
+        "kind": "private",
+        "recipient_id": "simulation-agent",
+        "text": "老板好，不好意思，我从城那边过来，最早十九点零六才能到，这桌还能给我留个位置吗？要实在等不了就下次再搭。"
+      },
+      "status": "needs_help"
+    },
+    {
+      "actor": "0018",
+      "event_at": "2026-11-27T10:32:00.000000+00:00",
+      "availability": {
+        "event_condition": "ordinary_day",
+        "earliest_arrival": "2026-11-27T18:48:00+08:00",
+        "travel_minutes": 16,
+        "location": "near_store"
+      },
+      "action": {
+        "action": "arrive"
+      },
+      "status": "arrive"
+    }
+  ],
+  "third_run_persisted_state": {
+    "game_status": "ready",
+    "planned_start_at": "2026-11-27T18:30:00+08:00",
+    "actual_started_at": null,
+    "occupied_rooms": 0
+  },
+  "analysis": "四份同版确认已实际送达并登记 18:30，四个到场决定均已发生，只有两位选择实际签到。另两场分别停在同行等待和有人不接受初次提议。第三场到场唤醒时重新以当前时点计算整段通勤，给已确认且无新出行变化的顾客展示更晚的最早可达时间。原场没有实际开打、占房、离场或复订。",
+  "arrival_projection_recheck": {
+    "run": "table-opening-3pr98wp9",
+    "archive": "runtime_data/venue_simulation/real-table-physical-20261127/table-opening-3pr98wp9",
+    "report_sha256": "ef76ba90ce063ac6159e7aef19b60d9cb347d90a497fe025dc60abcb3f6a326f",
+    "checks": {
+      "peer_terms_actually_delivered_to_both": true,
+      "peer_history_private_to_captain_and_friend": true,
+      "fixture_calendars_match_case": true,
+      "table_starts_ready_with_four_named_seats": true,
+      "real_model_actions": true,
+      "bystander_cannot_see_table_chat": true,
+      "confirmed_once_with_four_real_votes": true,
+      "opening_fits_every_actual_calendar": true,
+      "same_table_confirmations_used_for_arrival": true,
+      "four_arrivals_and_four_departures_verified": false,
+      "played_four_hours_in_persisted_game": false,
+      "room_occupied_until_departure_and_rebookable": false,
+      "same_room_rebooked_in_sqlite": false
+    },
+    "settlement": {
+      "proposal_id": "table-opening-offer|2026-11-27T18:30:00+08:00|customer:role-event:845c1d4d7a6b507342cef381fc5ee70d08a91468e5b1e19bf44be871ab2b86fa",
+      "start_at": "2026-11-27T18:30:00+08:00",
+      "accepted_count": 4,
+      "declined_count": 0,
+      "committed": true
+    },
+    "physical": {
+      "status": "blocked",
+      "candidate_games": 1,
+      "actually_started": 1,
+      "occupied_one_minute_before_end": 1,
+      "four_hour_finishes": 0,
+      "released_rooms": 0,
+      "same_room_rebookable": 0,
+      "post_release_room_unavailable": 0,
+      "missing_departures_at_four_hours": 1,
+      "arrival_plans": 1,
+      "verified_arrival_decisions": 4,
+      "verified_departure_decisions": 3,
+      "arrival_sources": {
+        "model": 4
+      },
+      "departure_sources": {
+        "model": 3
+      },
+      "participation_routes": {
+        "table_opening": 4
+      }
+    },
+    "actual_start_result": {
+      "actual_started_at": "2026-11-27T18:33:00+08:00",
+      "expected_play_end_at": "2026-11-27T22:33:00+08:00",
+      "reservation_id": "room_reservation_fe9b6446b998",
+      "room_id": "东一包间",
+      "status": "started",
+      "transitions": [
+        {
+          "entity_id": "room_reservation_fe9b6446b998",
+          "entity_type": "room_reservation",
+          "from_status": null,
+          "occurred_at": "2026-11-27T18:33:00+08:00",
+          "reason": "game_play_started",
+          "to_status": "occupied",
+          "trace_id": "venue-physical:role-event:e7542212906fac28e1cbdab33c71ce094362d4640b7096eaf69e09b77208f7d6"
+        },
+        {
+          "entity_id": "game_c69ca0f5b540",
+          "entity_type": "game_play",
+          "from_status": "ready",
+          "occurred_at": "2026-11-27T18:33:00+08:00",
+          "reason": "game_play_started",
+          "to_status": "playing",
+          "trace_id": "venue-physical:role-event:e7542212906fac28e1cbdab33c71ce094362d4640b7096eaf69e09b77208f7d6"
+        }
+      ]
+    },
+    "at_four_hours": {
+      "missing_actor_ids": [
+        "venue-sender-0013"
+      ],
+      "reason": "missing_departures_at_four_hours",
+      "room_still_occupied": true,
+      "status": "still_playing"
+    },
+    "room_rebooking": {
+      "status": "not_attempted"
+    },
+    "persisted_state": {
+      "game_status": "ready",
+      "actually_started_at": "2026-11-27T18:33:00+08:00",
+      "actually_ended_at": null,
+      "room_occupied_count": 1
+    },
+    "conclusion": "四人均以实际 OpenCode 动作签到；正式事务记录开打和房间占用。到四小时，三人实际选择离开，一人继续等待，原房确实保留占用。此档未观察到最后一人随后离场和同房复订。"
+  }
+}

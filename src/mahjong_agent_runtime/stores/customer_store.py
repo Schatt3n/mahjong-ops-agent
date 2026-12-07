@@ -54,10 +54,11 @@ class CustomerStore(Protocol):
         requirement: dict[str, Any],
         *,
         exclude_customer_ids: list[str] | None = None,
+        ineligible_customer_ids: set[str] | None = None,
         limit: int = 8,
         sender_id: str | None = None,
         conversation_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """查询customers；只返回满足当前作用域和约束的结果。"""
+        """查询合适顾客，额外不合资格的候选不参与同桌关系算分。"""
         ...
 

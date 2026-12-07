@@ -43,6 +43,7 @@ class AgentRuntimeScenario:
     llm_outputs: list[dict[str, Any]]
     expected: dict[str, Any] = field(default_factory=dict)
     tags: list[str] = field(default_factory=list)
+    creation_authorization_outputs: list[dict[str, Any]] = field(default_factory=list)
 
 
 class RegressionAgentClient:
@@ -148,6 +149,9 @@ def scenario_from_record(record: dict[str, Any]) -> AgentRuntimeScenario:
     llm_outputs = record.get("llm_outputs")
     if not isinstance(llm_outputs, list) or not llm_outputs:
         raise ValueError(f"{scenario_id} missing non-empty llm_outputs")
+    authorization_outputs = record.get("creation_authorization_outputs", [])
+    if not isinstance(authorization_outputs, list) or not all(isinstance(item, dict) for item in authorization_outputs):
+        raise ValueError(f"{scenario_id} creation_authorization_outputs must be a list of objects")
     input_payload = record.get("input")
     if not isinstance(input_payload, dict):
         raise ValueError(f"{scenario_id} missing input object")
@@ -158,6 +162,7 @@ def scenario_from_record(record: dict[str, Any]) -> AgentRuntimeScenario:
         input=dict(input_payload),
         llm_outputs=[dict(item) for item in llm_outputs if isinstance(item, dict)],
         expected=dict(record.get("expected") or {}),
+        creation_authorization_outputs=authorization_outputs,
     )
 
 
@@ -244,11 +249,15 @@ def run_scenario(scenario: AgentRuntimeScenario) -> tuple[int, int, list[str]]:
         seed_pre_turns(store, scenario.input)
         trace = InMemoryTraceRecorder()
         client = RegressionAgentClient(scenario.llm_outputs)
+        # 多人占席的审批独立回放，不能消耗主模型脚本或跳过正式授权校验。
+        authorizer = (RegressionAgentClient(scenario.creation_authorization_outputs)
+                      if scenario.creation_authorization_outputs else None)
         runtime = AgentRuntime(
             llm_client=client,
             store=store,
             tool_gateway=ToolGateway(store=store),
             trace_recorder=trace,
+            creation_authorization_client=authorizer,
         )
         message = message_from_input(scenario.input)
         result = runtime.handle_user_message(message, trace_id=f"trace_eval_{scenario.id}")

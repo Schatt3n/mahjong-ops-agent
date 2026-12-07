@@ -66,6 +66,26 @@ def test_stake_request_safely_retries_after_search_in_supplemented_turn(store):
     assert retried.result['stake_update']['status'] == 'registered'
 
 
+def test_stake_request_does_not_send_known_table_back_to_same_search(store):
+    """已查明档位的原桌仍可能有未知桌况，核档工具应返回不可用且不产生问询。"""
+    game, _ = store.create_game(conversation_id='group:room:customer:organizer', organizer_id='organizer',
+        organizer_name='客户A', requirement={'game_type': 'sichuan_mahjong', 'stake': '1',
+        'start_time_kind': 'asap_when_full'}, known_players=[], trace_id='seed')
+    before = set(store.scheduled_tasks)
+    store.append_user_turn(UserMessage('private:requester', 'requester', '客户B',
+        '麻烦帮我问下那桌打不打无烟', message_id='inquiry'), 'inquiry')
+    lookup = execute(store, 'search_current_games', {'lookup_scope': 'specific_table',
+        'requirement': {'game_type': 'sichuan_mahjong', 'stake': '1', 'start_time_kind': 'asap_when_full'}})
+    assert [entry['game']['game_id'] for entry in lookup.result['matches']] == [game.game_id]
+    store.append_tool_turn('private:requester', json.dumps([lookup.to_dict()]), 'inquiry')
+
+    refused = execute(store, 'request_board_stake_confirmation', {'game_id': game.game_id})
+    assert not refused.called and not refused.allowed and not refused.state_transitions
+    assert refused.result['validation_error']['code'] == 'board_stake_confirmation_not_applicable'
+    assert 'required_tool' not in refused.result.get('next_step_policy', {})
+    assert set(store.scheduled_tasks) == before
+
+
 @pytest.mark.parametrize('gender', ['男', '女', '未知'])
 def test_private_inquiry_can_ask_owner_then_only_owner_can_update_stake(store, gender):
     store.upsert_customer(CustomerProfile('requester', '客户B', gender=gender))

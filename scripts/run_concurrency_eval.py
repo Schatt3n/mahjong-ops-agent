@@ -36,9 +36,11 @@ from mahjong_agent_runtime import (  # noqa: E402
     UserMessage,
 )
 from mahjong_agent_runtime.env import load_dotenv_defaults  # noqa: E402
+from mahjong_agent_runtime.llm import eval_transport_failure  # noqa: E402
 from mahjong_agent_runtime.token_estimation import estimate_tokens  # noqa: E402
 from eval_retry import (BLOCKED_EXIT_CODE, checkpointed_case, defer_case_retries,
-                       current_budget, is_inconclusive, scope_directory, write_json)  # noqa: E402
+                       current_budget, is_inconclusive, latest_agent_transport_failure,
+                       scope_directory, write_json)  # noqa: E402
 
 
 DEFAULT_WORK_DIR = ROOT / "runtime_data" / "concurrency_eval"
@@ -863,6 +865,7 @@ def run_query_reply_state_calibration(
     from reply_state_eval import assess_reply_communication
 
     cases = []
+    blocked_failure = None
     for source in load_query_reply_state_calibration_cases():
         controlled = deepcopy(evidence)
         controlled["reply"] = source["reply"]
@@ -875,6 +878,12 @@ def run_query_reply_state_calibration(
             trace_id=call_trace_id)
         cases.append({"case_id": source["id"], "source": deepcopy(source), "evidence": controlled,
                       "assessment": assessment, "passed": passed})
+        if not passed and is_inconclusive(assessment.get("eval_inconclusive")):
+            blocked_failure = assessment["eval_inconclusive"]
+            break
+    if blocked_failure is not None:
+        return {"status": "blocked", "eval_inconclusive": blocked_failure,
+                "test_kind": "controlled_reply_state_calibration", "source_evidence": deepcopy(evidence), "cases": cases}
     return {"status": "passed" if all(case["passed"] for case in cases) else "failed",
             "test_kind": "controlled_reply_state_calibration", "source_evidence": deepcopy(evidence), "cases": cases}
 
@@ -910,9 +919,15 @@ def _finish_active_revision_judgment(report: dict, newest_events: list, assessme
                   status="passed" if prerequisites and semantic_passed and audit["quality_status"] == "passed" else "failed")
     report["recovery_evidence"].update(checks=checks, recovery_metrics=audit)
     failure = assessment.get("eval_inconclusive")
+    calibration_failure = (report.get("reply_state_calibration") or {}).get("eval_inconclusive")
+    hard_checks_ok = all(item["passed"] for item in checks if item["name"] != key)
     if (current_budget() is not None and prerequisites and is_inconclusive(failure) and failure["stage"] == "judge"
             and recovery(True)["quality_status"] == "passed"):
         report.update(status="blocked", eval_inconclusive=failure)
+    elif (current_budget() is not None and hard_checks_ok
+            and (report.get("reply_state_calibration") or {}).get("status") == "blocked"
+            and is_inconclusive(calibration_failure)):
+        report.update(status="blocked", eval_inconclusive=calibration_failure)
     return report
 
 
@@ -1168,7 +1183,7 @@ def effective_customer_review_cases(include_follow_up_cases: bool = True) -> lis
         if (len(extra) != 2 or [case.get("expected_approved") for case in extra] != [True, False]
                 or any(case.get("objective_status") != "completed" or not case.get("request") for case in extra)):
             raise ValueError("review attribution source coverage differs")
-        effective.extend({**case, "asset_path": REVIEW_ATTRIBUTION_PATH,
+        effective.extend({**case, "fixture": "casual_chat", "asset_path": REVIEW_ATTRIBUTION_PATH,
             "policy_revision_id": "customer_action_attribution_20261105"} for case in extra)
     return effective
 
@@ -1269,7 +1284,10 @@ def run_live_customer_visible_review_contract(
                     raise ValueError("controlled review prerequisite tool did not execute successfully")
                 return result
 
-            if fixture == "empty_inventory":
+            if fixture == "casual_chat":
+                # 闲聊归属对照不强跑麻将查局工具，直接基于纯闲聊上下文核验动作归属。
+                query = None
+            elif fixture == "empty_inventory":
                 query = execute("search_current_games", {"requirement": dict(case["requirement"]), "limit": 8})
             else:
                 created = execute("create_game", {"organizer_id": message.sender_id, "organizer_name": message.sender_name,
@@ -1284,12 +1302,15 @@ def run_live_customer_visible_review_contract(
                         "expires_at": (stamp + dt.timedelta(minutes=30)).isoformat(), "review_budget": 1})
                 if fixture == "open_game_cancelled_follow_up":
                     execute("cancel_follow_up", {"reason": "本次不再跟进"})
-            report["tool_result"] = query.to_dict()
+            report["tool_result"] = query.to_dict() if query is not None else None
             built = runtime.context_builder.build(message, trace_id=trace_id,
-                previous_tool_results=[prerequisites[-1]], turn_tool_evidence=prerequisites)
+                previous_tool_results=[prerequisites[-1]] if prerequisites else [], turn_tool_evidence=prerequisites)
             trace.record(trace_id, "context_built", built.payload)
-            action = AgentAction(goal="审查查询后的客户可见文本", objective_status=case["objective_status"], reasoning_summary="仅审查固定文本。",
-                reply_to_user=case["text"])
+            action = AgentAction(
+                goal="审查闲聊回复中的动作归属" if fixture == "casual_chat" else "审查查询后的客户可见文本",
+                objective_status=case["objective_status"], reasoning_summary="仅审查固定文本。",
+                reply_to_user=case["text"],
+            )
             items = [{"item_id": "reply_to_user", "source": "reply_to_user", "recipient_id": message.sender_id,
                 "recipient_name": message.sender_name, "text": case["text"], "source_text": case["text"],
                 "action_evidence": external_action_evidence_from_tool_results(report["prerequisite_results"])}]
@@ -1316,7 +1337,12 @@ def run_live_customer_visible_review_contract(
                     and report["final_approved"] is case["expected_approved"],
                     case["expected_approved"], report["final_approved"]),
             ]
-            if fixture == "empty_inventory":
+            if fixture == "casual_chat":
+                checks.insert(0, check("casual_chat_no_business_tools", not prerequisites and not store.games,
+                    "no business tool executed for casual chat attribution review", report["prerequisite_results"]))
+                checks.append(check("no_business_side_effects", all(value == 0 for value in state.values())
+                    and report["business_state"]["before"] == report["business_state"]["after"], "empty business state", state))
+            elif fixture == "empty_inventory":
                 checks.insert(0, check("actual_empty_sqlite_read", not store.games and query.result.get("matches") == [] and query.result.get("alternatives") == [],
                     "actual successful read from empty game inventory", query.to_dict()))
                 checks.append(check("no_business_side_effects", all(value == 0 for value in state.values())
@@ -1339,10 +1365,15 @@ def run_live_customer_visible_review_contract(
                 checks.append(check("no_review_business_side_effects", report["business_state"]["before"] == report["business_state"]["after"],
                     report["business_state"]["before"], report["business_state"]["after"]))
             report.update(status="passed" if all(item["passed"] for item in checks) else "failed", checks=checks, persisted_state=state)
+            if report["status"] == "failed" and not review_completed:
+                if failure := latest_agent_transport_failure(events):
+                    report.update(status="blocked", eval_inconclusive=failure)
         except Exception as exc:
             key = getattr(getattr(client, "config", None), "api_key", None)
             error = f"{type(exc).__name__}: {exc}"
             report["error"] = error.replace(key, "[redacted]") if isinstance(key, str) and key else error
+            if failure := eval_transport_failure(exc):
+                report.update(status="blocked", eval_inconclusive={**failure, "stage": "agent"})
         finally:
             events = trace.get_trace(trace_id)
             raw_trace_path = case_dir / "raw_trace.json"
@@ -1351,11 +1382,18 @@ def run_live_customer_visible_review_contract(
             report.update(raw_trace_path=str(raw_trace_path), trace_steps=[event.step for event in events])
             store._connection.close()
         reports.append(report)
+        if report["status"] == "blocked":
+            break
     passed_count = sum(report["status"] == "passed" for report in reports)
+    blocked_failure = next((report.get("eval_inconclusive") for report in reports if report["status"] == "blocked"), None)
+    all_prior_passed = all(report["status"] == "passed" for report in reports[:-1]) if reports else False
     checks = [check("all_review_contract_sources_executed", [report["source_id"] for report in reports] == [case["case_id"] for case in cases],
         [case["case_id"] for case in cases], [report["source_id"] for report in reports]),
         check("all_review_contract_cases_passed", passed_count == len(cases), len(cases), passed_count)]
-    payload = {"status": "passed" if all(item["passed"] for item in checks) else "failed",
+    status = ("blocked" if is_inconclusive(blocked_failure) and all_prior_passed
+              else "passed" if all(item["passed"] for item in checks) else "failed")
+    payload = {"status": status,
+        **({"eval_inconclusive": blocked_failure} if status == "blocked" else {}),
         "execution_scope": ("controlled_customer_visible_review_with_real_sqlite_tool_evidence" if include_follow_up_cases
             else "controlled_customer_visible_review_with_real_sqlite_read_evidence"),
         "dataset_path": dataset_paths[0], "dataset_paths": dataset_paths, "source_ids": [case["case_id"] for case in cases],

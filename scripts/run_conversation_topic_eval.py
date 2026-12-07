@@ -138,9 +138,18 @@ def checks_for(turn, before, after, tools, *, original_game_id=None, original_ta
         checks['query_memory_changes_are_grounded'] = turn.get('allow_grounded_current_task_memory') is True and grounded_current_task_memory(
             before, after, tools, request=request, trace_id=trace_id)
     if 'max_duration_hours' in turn:
-        checks['duration_constraint_persisted'] = any(item.get('field') == 'max_duration_hours'
-            and item.get('value') == turn['max_duration_hours'] for item in after['memories']) or any(
-                game.get('requirement', {}).get('max_duration_hours') == turn['max_duration_hours'] for game in games)
+        checks['duration_constraint_persisted'] = any(
+            item.get('field') == 'max_duration_hours'
+            and owner.eval_values_equal(item.get('value'), turn['max_duration_hours'], field_path='max_duration_hours')
+            for item in after['memories']
+        ) or any(
+            owner.eval_values_equal(
+                game.get('requirement', {}).get('max_duration_hours'),
+                turn['max_duration_hours'],
+                field_path='max_duration_hours',
+            )
+            for game in games
+        )
     if 'required_duration_filter' in turn:
         queries = [tool['result'] for tool in tools if tool['name'] == 'search_current_games' and tool.get('called') and not tool.get('error')]
         checks['nonempty_duration_query'] = any(query.get('requirement', {}).get('max_duration_hours') == turn['required_duration_filter']

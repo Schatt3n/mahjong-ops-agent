@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from mahjong_agent_runtime.action_contract import parse_action_with_repairs
 
 
@@ -38,6 +40,62 @@ def test_parse_action_repairs_status_when_all_other_fields_are_terminal() -> Non
             "reason": "all other contract fields describe a terminal reply with no tool work",
         }
     ]
+
+
+@pytest.mark.parametrize("status", ["waiting_user", "completed"])
+def test_parse_action_restores_omitted_tools_for_an_explicit_terminal_reply(status: str) -> None:
+    plan = [
+        {"step_id": "clarify", "title": "确认顾客条件", "status": "in_progress", "depends_on": []},
+        {"step_id": "lookup", "title": "等确认后查局", "status": "pending", "tool": "search_current_games",
+         "depends_on": ["clarify"]},
+    ]
+    payload = terminal_payload(objective_status=status, objective_plan=plan, reply_to_user="你几点方便？")
+    del payload["tool_calls"]
+
+    action, errors, repairs = parse_action_with_repairs(json.dumps(payload, ensure_ascii=False))
+
+    assert not errors
+    assert action.objective_status == status and action.reply_to_user == payload["reply_to_user"]
+    assert not action.tool_calls and action.objective_plan == plan
+    assert [(repair["field"], repair["to"]) for repair in repairs] == [("tool_calls", [])]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_error"),
+    [
+        ({"objective_status": "needs_tool"}, "needs_tool requires at least one tool_call"),
+        ({"reply_to_user": "  "}, "completed requires non-empty reply_to_user"),
+        ({"response_mode": "silent", "silence_reason": "无需打扰", "reply_to_user": ""},
+         "missing required key: tool_calls"),
+        ({"needs_human": True}, "needs_human=true requires objective_status=needs_human"),
+        ({"stop_reason": {"can_stop": True, "why": "等待。", "pending_work": ["查局"], "depends_on_tool_results": True}},
+         "missing required key: tool_calls"),
+        ({"stop_reason": {"can_stop": False, "why": "继续。", "pending_work": [], "depends_on_tool_results": True}},
+         "completed requires stop_reason.can_stop=true"),
+        ({"stop_reason": {"can_stop": True, "why": "", "pending_work": [], "depends_on_tool_results": True}},
+         "stop_reason.why must be non-empty string"),
+        ({"objective_plan": [{"step_id": "lookup", "title": "查局", "status": "in_progress",
+                              "tool": "search_current_games", "depends_on": []}]},
+         "missing required key: tool_calls"),
+        ({"objective_plan": 42}, "objective_plan must be array"),
+        ({"objective_state": {"fact_assertions": [{"scope": {"call_id": "absent"}}]}},
+         "objective_state.fact_assertions[0].scope.call_id='absent' must reference exactly one"),
+        ({"tool_calls": None}, "tool_calls must be array"),
+        ({"tool_calls": {}}, "tool_calls must be array"),
+    ],
+)
+def test_parse_action_does_not_restore_omitted_or_invalid_tools_for_other_actions(
+    overrides: dict[str, object], expected_error: str,
+) -> None:
+    payload = terminal_payload(objective_status="completed")
+    del payload["tool_calls"]
+    payload.update(overrides)
+
+    action, errors, repairs = parse_action_with_repairs(json.dumps(payload, ensure_ascii=False))
+
+    assert any(expected_error in error for error in errors)
+    assert action.goal == "contract_error" and not action.tool_calls
+    assert repairs == []
 
 
 def test_parse_action_accepts_optional_self_assessment() -> None:

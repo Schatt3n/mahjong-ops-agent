@@ -27,6 +27,12 @@ def test_expansion_gate_keeps_mock_partial_actors_and_duplicate_reviews_out():
     assert not audit_rolling_expansion(no_link, 12)["checks"]["actual_cross_channel_response"]
     duplicate = report | {"semantic_samples": report["semantic_samples"][:11] + [report["semantic_samples"][0]]}
     assert not audit_rolling_expansion(duplicate, 12)["checks"]["semantic_review_reached_target"]
+    mismatch = report | {"checks": report["checks"] | {"no_verified_public_seat_count_contradictions": False}}
+    gate = audit_rolling_expansion(mismatch, 12)
+    assert gate["status"] == "failed" and gate["checks"]["semantic_review_reached_target"]
+    assert not gate["checks"]["overall_main_and_actor_acceptance"]
+    mismatch = report | {"public_seat_count_audit": {"contradictions": [{"reply_message_id": "delivered"}]}}
+    assert audit_rolling_expansion(mismatch, 12)["status"] == "failed"
 
 
 def test_archived_timers_and_outages_do_not_count_as_actual_model_days():

@@ -23,7 +23,22 @@ def _schedule_follow_up(store, call, trace_id: str, conversation_id: str, sender
     stamp = now()
     due = datetime.fromisoformat(call.arguments["due_at"])
     expires = datetime.fromisoformat(call.arguments["expires_at"])
-    if due.tzinfo is None or expires.tzinfo is None or not stamp + timedelta(seconds=60) <= due <= expires <= stamp + timedelta(days=1):
+    source_turn = next(
+        (turn for turn in reversed(store.recent_turns(conversation_id))
+         if turn.role.value == "user" and turn.sender_id == sender_id
+         and not turn.metadata.get("context_invalidated")
+         and turn.metadata.get("input_source") != "system_trigger"),
+        None,
+    )
+    # 慢模型请求可能消耗数分钟；60 秒最小间隔按本轮入站时钟与当前时钟的较早者核对，
+    # 同时要求 due 仍在未来且不超 24 小时有效期，避免慢请求把“五分钟后再查”误拒后越推越晚。
+    min_anchor = (
+        min(stamp, source_turn.occurred_at)
+        if source_turn is not None and source_turn.trace_id == trace_id and source_turn.occurred_at <= stamp
+        else stamp
+    )
+    if (due.tzinfo is None or expires.tzinfo is None
+            or due <= stamp or not min_anchor + timedelta(seconds=60) <= due <= expires <= stamp + timedelta(days=1)):
         raise FollowUpTimeWindowError("复查须至少间隔60秒，且在24小时内的有效期内")
     key, history = follow_up_tasks(store, conversation_id, sender_id)
     latest = history[-1] if history else None
@@ -34,7 +49,6 @@ def _schedule_follow_up(store, call, trace_id: str, conversation_id: str, sender
     if count >= limit or due > expires:
         raise ValueError("该目标复查次数或有效期已耗尽，不能继续重设")
     context = store.current_task_context(conversation_id, sender_id)
-    source_turn = next((turn for turn in reversed(store.recent_turns(conversation_id)) if turn.role.value == "user" and turn.sender_id == sender_id and not turn.metadata.get("context_invalidated") and turn.metadata.get("input_source") != "system_trigger"), None)
     source_id = latest.payload.get("source_message_id") if latest else None
     if not source_id and source_turn:
         source_id = source_turn.metadata.get("source_message_id")

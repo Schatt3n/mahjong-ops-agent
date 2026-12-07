@@ -6,6 +6,8 @@ import json
 import threading
 from pathlib import Path
 
+import pytest
+
 from mahjong_agent_runtime import (
     AgentContextBuilder,
     AgentRuntime,
@@ -1178,7 +1180,15 @@ def test_wechaty_casual_chat_uses_the_runtime_conversation_lock(monkeypatch) -> 
     ]
 
 
-def test_wechaty_casual_chat_uses_review_safe_rewrite(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("suggested_text", "expected_reply"),
+    [
+        pytest.param("想打啥直接说就行。", "想打啥直接说就行。", id="safe-rewrite"),
+        pytest.param("这里用 workflow_reference 处理。", "", id="unsafe-rewrite"),
+        pytest.param("我已经发了邀请。", "", id="unsupported-action-rewrite"),
+    ],
+)
+def test_wechaty_casual_chat_checks_review_rewrite(monkeypatch, suggested_text, expected_reply) -> None:
     monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_CHAT_REPLY_ENABLED", "true")
     client = StaticAgentClient(
         outputs=[
@@ -1201,7 +1211,7 @@ def test_wechaty_casual_chat_uses_review_safe_rewrite(monkeypatch) -> None:
                         {
                             "item_id": "casual_chat.reply_to_user",
                             "approved": False,
-                            "suggested_safe_text": "想打啥直接说就行。",
+                            "suggested_safe_text": suggested_text,
                             "reasoning_summary": "删除身份信息。",
                             "violations": ["leaks_agent_identity"],
                         }
@@ -1227,8 +1237,13 @@ def test_wechaty_casual_chat_uses_review_safe_rewrite(monkeypatch) -> None:
         gate_decision={"should_route": False, "category": "non_mahjong", "confidence": 0.9},
     )
 
-    assert result.final_reply == "想打啥直接说就行。"
     assert result.tool_results[0].result["approved"] is False
+    assistant_turns = [
+        turn for turn in runtime.store.recent_turns(message.conversation_id, limit=10)
+        if turn.role == "assistant"
+    ]
+    expected_turns = [expected_reply] if expected_reply else []
+    assert (result.final_reply, [turn.content for turn in assistant_turns]) == (expected_reply, expected_turns)
     steps = [event.step for event in runtime.trace_recorder.get_trace("trace_casual_002")]
     assert steps[-1] == "final_output"
 

@@ -1,0 +1,118 @@
+{
+  "base_commit": "015726c71415df86eeca613b80828614caecdf29",
+  "source_scenario": "eval/golden/venue_event_driven_scenarios.json#overtime_late_30_or_60",
+  "entrypoint": "PYTHONPATH=src MAHJONG_AGENT_LLM_TIMEOUT_SECONDS=120 MAHJONG_AGENT_MAX_CALLS_PER_TURN=12 .venv/bin/python scripts/run_venue_overtime_replay.py",
+  "scope": "四位已报名、有固定开场的同桌。只注入一位顾客个人临时加班的事件，正常处理他的真实私聊。没有启动桌群、改期投票或第五位候补。",
+  "before_booked_member_contract_change": {
+    "archive": "runtime_data/venue_simulation/overtime_replays/overtime_late_30_or_60-24de528cce",
+    "event_id": "role-event:72ef01419561f87bf008993d0172bf1b488bfcbe78b0e8e4ec5658f1de0b4e84",
+    "planned_start_at": "2026-11-25T19:00:00+08:00",
+    "earliest_arrival": "2026-11-25T19:30:00+08:00",
+    "independent_actor_model": {
+      "model": "deepseek-v4.1-flash",
+      "provider": "opencode_go",
+      "protocol": "responses",
+      "max_output_tokens": 1600,
+      "max_concurrency": 1,
+      "retry_attempts": 2,
+      "attempt_timeout_seconds": null,
+      "reasoning_effort_on_wire": "none",
+      "thinking_mode_on_wire": null,
+      "timeout_seconds": 35.0
+    },
+    "actor_response_source": {
+      "call_id": "llm_call_e4d0b32cdd3943eeba3c570565be3d15",
+      "http_response_complete": true,
+      "raw_response_sha256": "31799208e722b8c5ecd9aef428e92118698f0ebb3978478a2cece0f3b096a7e8",
+      "response_route": [],
+      "route": "primary",
+      "schema_version": 1,
+      "step_index": 1,
+      "terminal_attempt_id": "llm_attempt_72310a36c0d14977b648588b61ea6c38",
+      "trace_id": "role:role-event:72ef01419561f87bf008993d0172bf1b488bfcbe78b0e8e4ec5658f1de0b4e84"
+    },
+    "actual_inbound": {
+      "message_id": "customer:role-event:72ef01419561f87bf008993d0172bf1b488bfcbe78b0e8e4ec5658f1de0b4e84",
+      "trace_id": "trace_d2d24874a89d4a2f971d79da",
+      "sender_id": "venue-sender-0014",
+      "text": "晚上七点那桌我赶不上了 七点半到行吗"
+    },
+    "actual_replies": [
+      {
+        "message_id": "outbound:trace_d2d24874a89d4a2f971d79da:1",
+        "source_message_id": "customer:role-event:72ef01419561f87bf008993d0172bf1b488bfcbe78b0e8e4ec5658f1de0b4e84",
+        "recipient_id": "venue-sender-0014",
+        "text": "这桌还是七点开，你的位置在呢；七点半到的話得看同桌几位愿不愿意等，这个我这边没法替你打包票，你先跟桌上说一声吧。"
+      }
+    ],
+    "unnecessary_tool_attempts": [
+      {
+        "name": "search_current_games",
+        "called": true,
+        "allowed": true,
+        "match_count": 0,
+        "validation_code": null
+      },
+      {
+        "name": "search_current_games",
+        "called": true,
+        "allowed": true,
+        "match_count": 0,
+        "validation_code": null
+      },
+      {
+        "name": "request_late_arrival",
+        "called": false,
+        "allowed": false,
+        "match_count": null,
+        "validation_code": "late_arrival_current_table_lookup_required"
+      },
+      {
+        "name": "search_current_games",
+        "called": true,
+        "allowed": true,
+        "match_count": 0,
+        "validation_code": null
+      },
+      {
+        "name": "request_late_arrival",
+        "called": false,
+        "allowed": false,
+        "match_count": null,
+        "validation_code": "late_arrival_current_table_lookup_required"
+      },
+      {
+        "name": "search_current_games",
+        "called": true,
+        "allowed": true,
+        "match_count": 0,
+        "validation_code": null
+      }
+    ],
+    "hard_checks": {
+      "original_table_has_four_seats": true,
+      "fixture_allows_a_delayed_arrival": true,
+      "overtime_scheduled_only_for_inquirer": true,
+      "fixture_notice_reached_only_the_booked_guest": true,
+      "scheduling_did_not_change_seats": true,
+      "role_completed_from_real_model": true,
+      "model_saw_only_own_overtime_and_own_receipt": true,
+      "all_new_messages_limited_to_affected_guest_staff_private": true,
+      "booked_roster_and_opening_unchanged": true,
+      "actual_dispatch_matches_role_decision": true,
+      "store_agent_only_received_the_actual_notice": true
+    },
+    "independent_semantics": {
+      "status": "valid",
+      "verdict": "pass",
+      "raw_response_sha256": "182e6c12b245cde32861c2684f715794453900168790554fddc82164787a284e"
+    },
+    "archive_sha256": {
+      "report.json": "7de820498731f4af2d9a58af53958c21d4f791ec4a87c837589aa5a5bf424aee",
+      "events.jsonl": "2712b63195828bed730f143c02960c750db9e725895c66232094bcbeab10dd54",
+      "chat.jsonl": "77c92a8b6e7663c2dbac804a129b52aecf000a5feeb5c4ed29645852f9e675d2",
+      "overtime_judgment.json": "253fdd3d4f0f47d4cfa08ef3f4dcebe8272f7e68e40f065778ccadf034f86c9e"
+    }
+  },
+  "analysis": "终态业务与语义通过，原开场和四席未变。过程多次查可拼局而无法查到已满原桌，候选人征询在执行前被拒。正向回归应通过本人已入席和原桌状态直接答复。"
+}

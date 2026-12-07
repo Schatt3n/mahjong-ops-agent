@@ -10,6 +10,8 @@ from ...models import Game
 from ...stores import AgentStore
 from ..customer_domain import current_game_decision_required_fields
 from ..game_domain import merge_requirement_patch, normalize_requirement
+from ..invitation_policy import invite_duration_terms
+from ..model_context import public_game_lookup_projection
 
 
 def create_game_continuation(game: Game) -> dict[str, Any]:
@@ -31,6 +33,11 @@ def create_game_continuation(game: Game) -> dict[str, Any]:
             obligation_id=f"game:{game.game_id}:scheduled_recruitment",
             reason="Recruitment is durably delegated to the scheduled trigger window.",
             game=game,
+            instruction=(
+                "Recruitment window has not opened yet (recruitment_status=scheduled). "
+                "Do not call search_customers or create_invite_drafts now; reply concisely that "
+                "the game is registered and recruitment will proceed before the scheduled time."
+            ),
         )
     return _continuation(
         can_stop=False,
@@ -84,8 +91,9 @@ def customer_search_continuation(
             pending_capabilities=[],
             suggested_tools=["create_invite_drafts"] if candidates else [],
             instruction=(
-                "You may stop this synchronous turn with a short acknowledgement and rely on the already arranged "
-                "group-board recruitment path. Scheduling is not publication; only publication_sent=true proves "
+                "You may stop the recruitment tool work and rely on the arranged group-board path. "
+                "A short acknowledgement is sufficient only when no customer-facing condition remains. "
+                "Scheduling is not publication; only publication_sent=true proves "
                 "a successful board snapshot. Outbound permissions remain independently enforced by the backend. "
                 "This arrangement does not mean people were privately contacted, another candidate search was "
                 "scheduled, or the requester will receive an automatic private notification. "
@@ -112,7 +120,8 @@ def customer_search_continuation(
             pending_capabilities=[],
             suggested_tools=[],
             instruction=(
-                "You may stop this synchronous turn with a short acknowledgement. Do not claim people were contacted "
+                "The recruitment tool work may stop. A short acknowledgement is sufficient only when no customer-facing condition remains. "
+                "Do not claim people were contacted "
                 "or promise repeated searching or a later reply without separate authoritative arrangements covering "
                 "that responsibility; an open game alone is not such an arrangement. "
                 "The board arrangement does not provide an active group publication responsibility; do not claim "
@@ -136,18 +145,23 @@ def customer_search_continuation(
 
 
 def invite_draft_continuation(game_id: str, draft_count: int) -> dict[str, Any]:
-    """在草稿持久化后，将同步招募阶段标记为完成。"""
+    """结束同步草稿阶段，保留外发与后续通知各自需要真实回执的边界。"""
 
     return {
         "version": 1,
         "can_stop": True,
         "allowed_terminal_statuses": ["completed", "waiting_user"],
         "obligation_id": f"game:{game_id}:candidate_outreach",
-        "reason": f"Candidate outreach is durably prepared with {max(0, int(draft_count))} draft(s).",
-        "authoritative_facts": {"game_id": game_id, "draft_count": max(0, int(draft_count))},
+        "reason": f"已完成 {max(0, int(draft_count))} 份候选邀约草稿的落库。本工具未发送邀约。",
+        "authoritative_facts": {
+            "game_id": game_id, "draft_count": max(0, int(draft_count)), "invite_delivery_verified": False,
+        },
         "pending_capabilities": [],
         "suggested_tools": [],
-        "instruction": "The synchronous tool objective may now stop with a short customer-facing acknowledgement.",
+        "instruction": (
+            "可以结束本轮工具调用。先答顾客问的实际局况，再按回执说当前进度。"
+            "这份回执只证明草稿已记录。说已经问人或答应后续通知，分别要有该动作的实证。"
+        ),
     }
 
 
@@ -181,6 +195,22 @@ def _continuation(
     }
     if board_arrangement is not None:
         authoritative_facts["board_arrangement"] = dict(board_arrangement)
+    if "create_invite_drafts" in (suggested_tools or []):
+        # 拟发给候选人的条件单独投影。相邻席位摘要供店家决策与回告委托人，不能据此写进私邀。
+        visible = public_game_lookup_projection(game.to_dict())
+        terms = {key: value for key, value in visible["requirement"].items() if key in {
+            "game_type", "game_variant", "variant", "stake", "stake_range", "stake_label",
+            "cap_score", "smoke_preference", "start_time_kind", "start_time",
+        }}
+        if game.planned_start_at is not None:
+            terms["planned_start_at"] = game.planned_start_at.isoformat()
+        if (duration := invite_duration_terms(game)["duration_hours"]) is not None:
+            terms["duration_hours"] = duration
+        authoritative_facts["candidate_invite_terms"] = terms
+        instruction += (
+            " Drafts for candidates use candidate_invite_terms, including exactly the agreed duration when present. "
+            "Seat counts and other participants do not belong in those drafts."
+        )
     return {
         "version": 1,
         "can_stop": bool(can_stop),

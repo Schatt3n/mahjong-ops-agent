@@ -111,6 +111,14 @@ class SQLiteAccessorsStoreMixin:
             rows = self._connection.execute("SELECT payload FROM runtime_invite_drafts").fetchall()
             return {item.draft_id: item for item in (_invite_from_payload(_loads(row["payload"])) for row in rows)}
 
+    def invite_drafts_for_game(self, game_id: str) -> list[InviteDraft]:
+        """用单桌索引读取该局全部邀约，不扫描其他桌。"""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT payload FROM runtime_invite_drafts WHERE game_id = ?", (game_id,),
+            ).fetchall()
+            return [_invite_from_payload(_loads(row["payload"])) for row in rows]
+
     @property
     def outbound_message_drafts(self) -> dict[str, OutboundMessageDraft]:
         with self._lock:

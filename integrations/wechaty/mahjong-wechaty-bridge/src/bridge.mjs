@@ -11,7 +11,7 @@ import path from 'node:path'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createAgentWechatSetup } from './agent-wechat.mjs'
-import { sourceBuild, outboundState, listenerStatus, verifyRuntime } from './bridge-operations.mjs'
+import { sourceBuild, outboundState, listenerStatus, verifyRuntime, roomMemberDeparturePayload } from './bridge-operations.mjs'
 
 const DEFAULT_ENDPOINT = 'http://127.0.0.1:8790/api/channels/wechaty/raw'
 const DEFAULT_REFERENCE_ENDPOINT = 'http://127.0.0.1:8790/api/message-references/link'
@@ -29,7 +29,7 @@ const INGRESS_SPOOL_DIR = process.env.MAHJONG_WECHATY_INGRESS_SPOOL_DIR || path.
 const DELIVERY_LEDGER_PATH =
   process.env.MAHJONG_WECHATY_DELIVERY_LEDGER_PATH || path.join(LOCAL_DATA_DIR, 'wechaty_delivery_ledger.jsonl')
 const FULL_TABLE_NOTICE = 'group_game_full_notice'
-const EXACT_PRIVATE_NOTICES = new Set([FULL_TABLE_NOTICE, 'late_arrival_question', 'late_arrival_update'])
+const EXACT_PRIVATE_NOTICES = new Set([FULL_TABLE_NOTICE, 'late_arrival_question', 'late_arrival_update', 'table_departure_follow_up'])
 const CONTACT_ALIASES_PATH =
   process.env.MAHJONG_WECHATY_CONTACT_ALIASES_PATH || path.join(LOCAL_DATA_DIR, 'wechaty_contact_aliases.local.json')
 
@@ -615,7 +615,8 @@ async function postJson(url, payload, timeoutMs = 90_000, additionalHeaders = {}
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
-    ...(agentWechat ? { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) } : {}),
+    ...(agentWechat || Object.hasOwn(additionalHeaders, 'X-Mahjong-Bridge-Token')
+      ? { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) } : {}),
   })
   const body = await response.text()
   let parsed = null
@@ -670,6 +671,16 @@ async function postJsonWithRetry(url, payload, attempts = 4, headers = {}) {
   throw lastError || new Error('forward failed')
 }
 
+/** 退群可触发业务写入，因此只有带独立控制令牌的本机连接可转发其精确信封。 */
+async function postRoomDeparture(payload, attempts = 4) {
+  const target = new URL(endpoint)
+  if (!bridgeControlToken || !['127.0.0.1', '[::1]', 'localhost'].includes(target.hostname) ||
+      target.username || target.password || !['http:', 'https:'].includes(target.protocol)) {
+    throw Object.assign(new Error('room departure requires the local authenticated Runtime'), { status: 403 })
+  }
+  return postJsonWithRetry(target, payload, attempts, { 'X-Mahjong-Bridge-Token': bridgeControlToken })
+}
+
 /** 根据源消息 ID 生成安全且稳定的重放文件名，避免同一消息产生无界临时文件。 */
 function spoolPathForPayload(payload) {
   const sourceId = cleanText(payload?.source_message_id || payload?.message_id || `${Date.now()}`)
@@ -701,14 +712,19 @@ async function replayIngressSpool() {
   const files = fs.readdirSync(INGRESS_SPOOL_DIR).filter((item) => item.endsWith('.json')).sort()
   for (const filename of files) {
     const fullPath = path.join(INGRESS_SPOOL_DIR, filename)
+    let roomDeparture = false
     try {
       const record = JSON.parse(fs.readFileSync(fullPath, 'utf8'))
-      const result = await postJsonWithRetry(endpoint, record.payload, 3)
-      await maybeAutoSendReply(record.payload, result)
+      roomDeparture = record.payload?.event_type === 'room_member_departed'
+      const result = roomDeparture ? await postRoomDeparture(record.payload, 3)
+        : await postJsonWithRetry(endpoint, record.payload, 3)
+      if (!roomDeparture) await maybeAutoSendReply(record.payload, result)
       fs.unlinkSync(fullPath)
       console.log(`[${nowText()}] replayed ingress message_id=${record.payload?.message_id || '-'} trace_id=${result.trace_id || '-'}`)
     } catch (error) {
       console.error(`[${nowText()}] ingress replay deferred file=${filename}: ${error?.message || String(error)}`)
+      // 未配置退群控制令牌时保留待办，普通消息继续重放。
+      if (roomDeparture && error.status === 403) continue
       break
     }
   }
@@ -1448,6 +1464,19 @@ bot?.on('logout', (user) => {
 
 bot?.on('error', (error) => {
   console.error(`[${nowText()}] error:`, error)
+})
+
+// 1.20.2 的 Puppet 监听器同时提供离群成员、操作者和平台时间。只按精确信封转发，不读群提示正文。
+bot?.on('room-leave', async (room, leavers, actor, occurredAt) => {
+  const listenerId = await safeCall('userSelf.id', () => bot.userSelf().id)
+  const payload = roomMemberDeparturePayload({ room, leavers, actor, occurredAt, listenerId })
+  if (!payload) return
+  try {
+    await postRoomDeparture(payload)
+  } catch (error) {
+    persistIngressForReplay(payload, error)
+    console.error(`[${nowText()}] room departure queued for replay: ${error?.status || 'network_failure'}`)
+  }
 })
 
 bot?.on('message', async (message) => {

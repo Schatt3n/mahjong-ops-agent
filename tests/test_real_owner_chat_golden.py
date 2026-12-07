@@ -31,6 +31,37 @@ from mahjong_agent_runtime.models import DEFAULT_TZ
 
 ROOT = Path(__file__).resolve().parents[1]
 DATASET_PATH = ROOT / "eval" / "golden" / "real_owner_chat_golden.jsonl"
+NOVEMBER_DURATION_RECORD = "owner_chat_wechat_duration_inquiry_20261127_b"
+NOVEMBER_DURATION_SCENARIOS = {
+    "wechat_20261127_duration_inquiry_empty",
+    "wechat_20261127_duration_inquiry_five_hours",
+    "wechat_20261127_duration_inquiry_compatible",
+}
+DURATION_PHASES_RECORD = "owner_chat_duration_phases_regression_20261206_001"
+DURATION_PHASES_SCENARIOS = {
+    "duration_rejection_inquiry_before_group",
+    "duration_rejection_negotiating_in_group",
+    "duration_limit_update_with_other_player",
+}
+
+
+def assert_live_golden_case_catalog(cases: list[dict]) -> None:
+    """分别固定已有黄金覆盖范围、11月原话库存用例与12月三阶段相邻反例。"""
+    historical_case_ids = {
+        case["case_id"]
+        for case in cases
+        if case["record_id"] not in {NOVEMBER_DURATION_RECORD, DURATION_PHASES_RECORD}
+    }
+    screenshot_cases = [(case["case_id"], case["scenario_id"]) for case in cases
+                        if case["record_id"] == NOVEMBER_DURATION_RECORD]
+    duration_phase_cases = {
+        case["scenario_id"] for case in cases if case["record_id"] == DURATION_PHASES_RECORD
+    }
+    assert len(historical_case_ids) == 38
+    assert len(screenshot_cases) == len(NOVEMBER_DURATION_SCENARIOS)
+    assert set(screenshot_cases) == {(scene_id, scene_id) for scene_id in NOVEMBER_DURATION_SCENARIOS}
+    assert duration_phase_cases == DURATION_PHASES_SCENARIOS
+    assert not historical_case_ids & NOVEMBER_DURATION_SCENARIOS
 
 
 def future_planned_start_at(clock: str) -> str:
@@ -332,7 +363,7 @@ def test_real_owner_live_eval_seed_games_keep_expected_seat_counts(tmp_path: Pat
     later_game = later_store.active_games("owner_real_customer_chat")[0]
     assert later_game.seat_summary()["claimed_seats"] == 2
     assert later_game.seat_summary()["remaining_seats"] == 2
-    assert later_game.requirement["user_visible_summary"] == "两个人，18.30 星月的局，371 她"
+    assert later_game.requirement["user_visible_summary"] == "两个人，18:30星月的局，还差两个"
 
     accept_store = module.SQLiteAgentStore(tmp_path / "accept.sqlite3")
     module.setup_accept_existing_offer(accept_store)
@@ -578,7 +609,7 @@ def test_flexible_time_query_score_matches_omitted_time_for_canonical_game_start
 def test_live_reply_semantics_load_existing_golden_cases_and_fail_without_judgement() -> None:
     module = _live_eval_for_inquiry_tests()
     cases = module.golden_reply_cases()
-    assert len({case["case_id"] for case in cases}) == 38
+    assert_live_golden_case_catalog(cases)
     assert all(case["scenario_id"] for case in cases)
     scenarios = {scenario.scenario_id: scenario for scenario in module.live_eval_scenarios()}
     original = module.reply_semantic_expectation(scenarios["profile_default_matched_game"])
@@ -632,9 +663,11 @@ def test_synthetic_live_semantics_preserve_original_bytes_and_match_every_fixtur
         for field, value in resolved_hard_snapshots()[(case["id"], case["live_scenario_id"])].items():
             assert getattr(scene, field) == value
         assert case["expected"]["reply_reference_is_example"] is True
-    assert len(scenarios) == 36
+    assert NOVEMBER_DURATION_SCENARIOS <= scenarios.keys()
+    assert DURATION_PHASES_SCENARIOS <= scenarios.keys()
+    assert len(scenarios.keys() - NOVEMBER_DURATION_SCENARIOS - DURATION_PHASES_SCENARIOS) == 36
     assert {case["scenario_id"] for case in all_cases} == set(scenarios)
-    assert len({case["case_id"] for case in all_cases}) == 38
+    assert_live_golden_case_catalog(all_cases)
     for scene in scenarios.values():
         expected = module.reply_semantic_expectation(scene)
         assert expected["golden_sources"] and expected["required_meaning"]
@@ -800,7 +833,9 @@ def test_real_owner_live_eval_duration_limit_scenario_requires_task_memory(tmp_p
     store = module.SQLiteAgentStore(tmp_path / "duration_limit.sqlite3")
     module.setup_duration_limit_update(store)
     active_game = store.active_games("owner_real_customer_chat")[0]
-    assert active_game.requirement["user_visible_summary"] == "还没有，还差俩"
+    assert active_game.seat_summary()["claimed_seats"] == 1
+    assert active_game.seat_summary()["remaining_seats"] == 3
+    assert active_game.requirement["user_visible_summary"] == "七点无烟，还差三个"
     assert active_game.requirement["duration_hours"] is None
 
     store.record_task_memory(
@@ -1644,8 +1679,11 @@ def test_proactive_help_review_is_metadata_only_and_preserves_original_optional_
     assert {"id": f"{original['id']}.optional_help_offer", "description": optional["description"]} in expectation["required_meaning"]
     for field, value in resolved_hard_snapshots()[(original["id"], original["live_scenario_id"])].items():
         assert getattr(scene, field) == value
-    assert len(module.live_eval_scenarios()) == 36
-    assert len({case["case_id"] for case in module.golden_reply_cases()}) == 38
+    scenario_ids = {scenario.scenario_id for scenario in module.live_eval_scenarios()}
+    assert NOVEMBER_DURATION_SCENARIOS <= scenario_ids
+    assert DURATION_PHASES_SCENARIOS <= scenario_ids
+    assert len(scenario_ids - NOVEMBER_DURATION_SCENARIOS - DURATION_PHASES_SCENARIOS) == 36
+    assert_live_golden_case_catalog(module.golden_reply_cases())
 
 
 @pytest.mark.parametrize("hour,minute", [(10, 0), (16, 0), (20, 0), (23, 59), (0, 1), (15, 42)])

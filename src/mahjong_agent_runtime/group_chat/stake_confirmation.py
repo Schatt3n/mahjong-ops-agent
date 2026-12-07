@@ -22,14 +22,15 @@ BOARD_STAKE_CONFIRMATION_TASK_TYPE = "group_board_stake_confirmation"
 BOARD_STAKE_UPDATE_TASK_TYPE = "group_board_stake_update"
 
 
-def _current_board_inquiry(store, conversation_id, sender_id, trace_id, game_id, *, needs_stake):
-    """只认本人当轮持久化的条件备选；另一轮、他人会话或模型猜出的局号不能触发联系。"""
+def _current_board_searches(store, conversation_id, sender_id, trace_id):
+    """从本人当轮的持久化对话读取真实查询，工具提案和上轮结果不构成当前依据。"""
     turns = [turn for turn in store.recent_turns(conversation_id, limit=40)
              if turn.trace_id == trace_id and not turn.metadata.get("context_invalidated")]
     source = next((turn for turn in reversed(turns) if turn.role.value == "user" and turn.sender_id == sender_id
                    and not turn.metadata.get("system_trigger") and not turn.metadata.get("internal_event")), None)
     if source is None:
-        return None
+        return None, []
+    searches = []
     for turn in turns:
         if turn.role.value != "tool":
             continue
@@ -42,12 +43,22 @@ def _current_board_inquiry(store, conversation_id, sender_id, trace_id, game_id,
                 continue
             if result.get("name") != "search_current_games" or not result.get("called") or not result.get("allowed") or result.get("error"):
                 continue
-            for option in result.get("result", {}).get("alternatives", []):
-                if (option.get("match_kind") == HOST_CONFIRMATION_REQUIRED
-                        and (not needs_stake or "stake" in option.get("decision_required_fields", []))
-                        and option.get("game", {}).get("game_id") == game_id):
-                    return source
-    return None
+            searches.append(result.get("result", {}))
+    return source, searches
+
+
+def _has_board_inquiry_option(searches, game_id, *, needs_stake):
+    """核对是否有对应桌的真实备选，申请核档时要求查询回执明确列出档位待核。"""
+    return any(option.get("match_kind") == HOST_CONFIRMATION_REQUIRED
+               and (not needs_stake or "stake" in option.get("decision_required_fields", []))
+               and option.get("game", {}).get("game_id") == game_id
+               for result in searches for option in result.get("alternatives", []))
+
+
+def _current_board_inquiry(store, conversation_id, sender_id, trace_id, game_id, *, needs_stake):
+    """只认本人当轮持久化的条件备选，另查的工具结果不能冒充征询许可。"""
+    source, searches = _current_board_searches(store, conversation_id, sender_id, trace_id)
+    return source if _has_board_inquiry_option(searches, game_id, needs_stake=needs_stake) else None
 
 
 def _missing_current_search(call):
@@ -232,7 +243,17 @@ def _queue_board_questions(store, game, policy, host, requester, trace_id):
 def request_board_stake_confirmation(store, call, trace_id, conversation_id, sender_id, sender_name):
     """一桌只核实一次；保存本人私聊的回告责任，模型不能指定收件人。"""
     game_id = call.arguments["game_id"]
-    if not _current_board_inquiry(store, conversation_id, sender_id, trace_id, game_id, needs_stake=True):
+    source, searches = _current_board_searches(store, conversation_id, sender_id, trace_id)
+    if not _has_board_inquiry_option(searches, game_id, needs_stake=True):
+        # 本轮的实际查询已定位原桌，重复查局不能让其他未知项变成待核档位。
+        if source and any(option.get("game", {}).get("game_id") == game_id
+                          for result in searches for key in ("matches", "alternatives")
+                          for option in result.get(key, [])):
+            return ToolResult(name=call.name, called=False, allowed=False,
+                error="已查询到这桌，本轮没有需要发局人核实的档位。",
+                result={"validation_error": {"code": "board_stake_confirmation_not_applicable"},
+                        "instruction": "沿用已查桌况。不要再次查询同一桌或把档位工具用于核实其他条件。"
+                                       "当前无法核实的条件据实说明，不能声称已联系他人。"})
         return _missing_current_search(call)
     contact = _contactable_board_host(store, game_id)
     if contact is None:

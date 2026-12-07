@@ -4,16 +4,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import replace
 from datetime import datetime
 from math import isfinite
-from typing import Any
+import re
+from typing import TYPE_CHECKING, Any
+import unicodedata
 
+from ..customer_visible_contract import customer_visible_candidate_invite_violations
 from ..models import Game, GameParticipant, GameStatus, InviteDraft, InviteStatus, MessageReference, StateTransition, ToolCall
 from .game_domain import recruitment_open_time
-from .game_participants import participation_table_terms, planned_start_has_passed
+from .game_participants import TABLE_GROUP_DEPARTURE_SOURCE, participation_table_terms, planned_start_has_passed
 from .stake_values import parse_number
 from .value_utils import first_present_value
+
+if TYPE_CHECKING:
+    from ..stores.conversation_store import ConversationStore
 
 CONFIRMED_CANDIDATE_STATUSES = {"accepted", "confirmed", "arrived"}
 
@@ -21,6 +28,26 @@ UNCONFIRMED_CANDIDATE_STATUSES = {"declined", "negotiating", "no_reply"}
 
 _MANUAL_DELIVERY_CLAIM = "manual_delivery_claim"
 _MANUAL_DELIVERY_RECEIPT = "manual_delivery_receipt"
+INVITE_AGREED_DURATION_REQUIRED = "candidate_invite.agreed_duration_required"
+INVITE_DECLINE_NOT_WITHDRAWAL = "candidate_reply.no_seat_withdrawal"
+_DURATION_DIGITS = dict(zip("一二三四五六七八九", range(1, 10))) | {"两": 2, "零": 0, "": 0}
+_INVITE_DURATION_NUMBER = r"\d+(?:\.\d+)?|[一二两三四五六七八九十零]+"
+_INVITE_DURATION = re.compile(
+    rf"(?<![\d.])(?P<number>{_INVITE_DURATION_NUMBER}|半)\s*(?:个\s*)?(?P<half>半\s*)?"
+    rf"(?:(?:小时|钟头)(?P<trailing_half>半)?(?:\s*(?P<minutes>{_INVITE_DURATION_NUMBER})\s*分(?:钟)?)?"
+    rf"|(?P<minutes_only>分钟))(?!\s*(?:[前后半]|(?:{_INVITE_DURATION_NUMBER})\s*分))"
+)
+_INEXACT_DURATION_PREFIX = re.compile(
+    r"(?:约(?:莫)?|大约|大概|差不多|最多|至少|不超过|不到|[~～—–]|(?:\d|[一二两三四五六七八九十])\s*[至到])"
+    r"\s*(?:打\s*)?$"
+)
+_INEXACT_DURATION_SUFFIX = re.compile(r"^\s*(?:左右|上下|以内|之内|以下|以上|出头|起步|起)")
+_INVITE_SEAT_WITHDRAWAL = re.compile(
+    r"(?:^|[,，。！!\n])\s*(?:(?:这|那|本)桌(?:的(?:位子|位置|席位))?\s*)?"
+    r"(?:(?:给|帮)你\s*)?(?:(?:已经|已)\s*)?"
+    r"(?:退掉|退席|退座|退位|取消(?:了)?(?:座位|席位|位子)|撤掉(?:了)?(?:座位|席位|位子))了?"
+    r"(?=\s*(?:[,，。!！;；\n]|$))"
+)
 
 
 def invite_creation_metadata(metadata: object) -> dict[str, Any]:
@@ -39,6 +66,88 @@ def invite_duration_terms(game: Game) -> dict[str, float | None]:
     }
 
 
+def _duration_number(raw: str) -> float | None:
+    """读邀请里明确写出的常用中文或阿拉伯时长数字，不从开场钟点推导。"""
+    if raw == "半":
+        return 0.5
+    if "十" not in raw:
+        return _DURATION_DIGITS.get(raw, parse_number(raw))
+    tens, _, units = raw.partition("十")
+    if tens in _DURATION_DIGITS and units in _DURATION_DIGITS:
+        return (_DURATION_DIGITS[tens] or 1) * 10 + _DURATION_DIGITS[units]
+    return None
+
+
+def invite_includes_agreed_duration(text: str, hours: float | None) -> bool:
+    """有固定约定时，候选人应从这条私邀本身读到相符的时长。"""
+    if hours is None:
+        return True
+    content = unicodedata.normalize("NFKC", text)
+    for match in _INVITE_DURATION.finditer(content):
+        if (_INEXACT_DURATION_PREFIX.search(content[:match.start()])
+                or _INEXACT_DURATION_SUFFIX.match(content[match.end():])):
+            continue
+        number = _duration_number(match["number"])
+        if number is None:
+            continue
+        number += 0.5 if match["half"] or match["trailing_half"] else 0
+        if match["minutes_only"]:
+            number /= 60
+        elif match["minutes"]:
+            minutes = _duration_number(match["minutes"])
+            if minutes is None:
+                continue
+            number += minutes / 60
+        if abs(number - hours) < 1e-9:
+            return True
+    return False
+
+
+def invite_decline_without_seat_release(tool_results: list[dict[str, Any]]) -> bool:
+    """读取同轮可信回执，确认当前只拒绝邀约，未释放已经报名的席位。"""
+    for tool in reversed(tool_results):
+        if (isinstance(tool, dict) and tool.get("name") == "record_candidate_reply" and tool.get("called") is True
+                and tool.get("allowed") is True and not tool.get("error")):
+            result = tool.get("result")
+            policy = result.get("next_step_policy") if isinstance(result, dict) else None
+            return isinstance(policy, dict) and policy.get("declined_invitation_without_seat_release") is True
+    return False
+
+
+def invite_decline_claims_seat_release(text: str) -> bool:
+    """只识别无席位释放时的明确退席完成话术，其他说法交独立审查。"""
+    return bool(_INVITE_SEAT_WITHDRAWAL.search(unicodedata.normalize("NFKC", text)))
+
+
+def _invite_matches_current_terms(draft: InviteDraft, game: Game, source: MessageReference | None) -> bool:
+    """用同一份持久引用核对原始邀约对象、桌况和时长。"""
+    return (
+        source is not None
+        and source.message_id == draft.draft_id
+        and source.conversation_id == game.conversation_id
+        and source.business_ref_type == "invite_draft"
+        and source.business_ref_id == draft.draft_id
+        and source.recipient_id == draft.customer_id
+        and source.text == draft.message_text
+        and source.metadata.get("original_participation_terms") == participation_table_terms(game)
+        and source.metadata.get("original_invite_duration_terms") == invite_duration_terms(game)
+    )
+
+
+def declined_current_invite_customer_ids(
+    store: ConversationStore, game: Game, drafts: Iterable[InviteDraft],
+) -> set[str]:
+    """拒邀按桌况版本排除，已退专属群的顾客在重新报名原桌前一直排除。"""
+    customer_ids = {row.customer_id for row in game.participants if row.source == TABLE_GROUP_DEPARTURE_SOURCE}
+    for draft in drafts:
+        if draft.game_id != game.game_id or draft.status != InviteStatus.DECLINED:
+            continue
+        source = store.resolve_message_reference(conversation_id=game.conversation_id, message_id=draft.draft_id)
+        if _invite_matches_current_terms(draft, game, source):
+            customer_ids.add(draft.customer_id)
+    return customer_ids
+
+
 def manual_invite_block_reason(
     draft: InviteDraft, game: Game | None, source: MessageReference | None, *, at: datetime,
 ) -> str | None:
@@ -47,6 +156,8 @@ def manual_invite_block_reason(
         return "invite_delivery_requires_reconciliation"
     if draft.status != InviteStatus.PENDING_APPROVAL:
         return "invite_not_pending_approval"
+    if violations := customer_visible_candidate_invite_violations(draft.message_text):
+        return violations[0]
     if (game is None or game.status not in {GameStatus.FORMING, GameStatus.INVITING}
             or game.actual_started_at is not None or game.remaining_seats() <= 0
             or (game.expires_at is not None and at >= game.expires_at)):
@@ -60,12 +171,10 @@ def manual_invite_block_reason(
     if any(draft.customer_id in claim["known_member_ids"] or draft.customer_id == claim["contact_id"]
            for claim in game.seat_claims()):
         return "invite_recipient_already_seated"
-    if (source is None or source.message_id != draft.draft_id or source.conversation_id != game.conversation_id
-            or source.business_ref_type != "invite_draft" or source.business_ref_id != draft.draft_id
-            or source.recipient_id != draft.customer_id or source.text != draft.message_text
-            or source.metadata.get("original_participation_terms") != participation_table_terms(game)
-            or source.metadata.get("original_invite_duration_terms") != invite_duration_terms(game)):
+    if not _invite_matches_current_terms(draft, game, source):
         return "invite_terms_or_source_changed"
+    if not invite_includes_agreed_duration(draft.message_text, invite_duration_terms(game)["duration_hours"]):
+        return INVITE_AGREED_DURATION_REQUIRED
     return None
 
 

@@ -31,7 +31,7 @@ from tests.simulation.venue_actors import (  # noqa: E402
 from tests.simulation.venue_channel import SandboxChannel  # noqa: E402
 from tests.simulation.venue_cohort import VenueCohort  # noqa: E402
 from tests.simulation.venue_disturbance import (  # noqa: E402
-    DISTURBANCE_CASES, DisturbanceFixtureActor, DisturbanceFixtureAgent, VenueDisturbances,
+    DISTURBANCE_CASES, DisturbanceFixtureActor, DisturbanceFixtureAgent, DisturbanceFixtureWithdrawalReview, VenueDisturbances,
 )
 from tests.simulation.venue_dialogues import VenueDialogues  # noqa: E402
 from tests.simulation.venue_fixture import VenueFixtureAgent  # noqa: E402
@@ -48,7 +48,7 @@ from tests.simulation.venue_models import (  # noqa: E402
 )
 from tests.simulation.venue_private_history_seed import PRIVATE_HISTORY_EPISODES, load_reviewed_private_episode  # noqa: E402
 from tests.simulation.venue_role_journal import RoleSchedulerBusyError, VenueRoleJournal  # noqa: E402
-from tests.simulation.venue_role_traits import blend_venue_role_traits, load_reviewed_venue_role_traits  # noqa: E402
+from tests.simulation.venue_role_traits import blend_venue_role_traits, load_reviewed_venue_role_traits, with_venue_speech_examples  # noqa: E402
 from tests.simulation.venue_rolling_roles import RollingRoleTransportPaused, VenueRollingRoles  # noqa: E402
 from tests.simulation.venue_scenario import VENUE, VenueScenario  # noqa: E402
 from tests.simulation.venue_table_shop import VenueTableShop  # noqa: E402
@@ -130,7 +130,7 @@ def _model_execution(client, *, timeout_seconds: float | None) -> dict:
 
 
 def _initial_contact_evidence(store: SQLiteAgentStore, channel: SandboxChannel, nicknames: dict[str, str]) -> dict:
-    """在角色行动之前核对好友、昵称、独立私聊和空白业务画像。"""
+    """在角色行动前核对好友、独立私聊和当前沙盒的初始业务数据。"""
     profiles = store.customers
     channel_id = store.get_group_room_policy(channel.room_id).channel
     friends = channel.owner_friends
@@ -154,6 +154,11 @@ def _initial_contact_evidence(store: SQLiteAgentStore, channel: SandboxChannel, 
         ),
         "stored_customers": len(profiles),
         "initial_customer_relationships": len(store.customer_relationships),
+        "initial_business_rows": {
+            "games": len(store.games), "waiting_demands": len(store.waiting_demands),
+            "invite_drafts": len(store.invite_drafts), "outbound_message_drafts": len(store.outbound_message_drafts),
+            "scheduled_tasks": len(store.scheduled_tasks), "room_reservations": len(store.room_reservations),
+        },
     }
 
 
@@ -308,6 +313,8 @@ def run_simulation(
                     "applied_style_fields": dict(Counter(field for row in blend.attributions for field in row.speech_dimensions_changed))}
                 run_dir.joinpath("role_traits.json").write_text(json.dumps(
                     [entry.to_dict() for entry in blend.attributions], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            if scenario_name == "rolling-roles":
+                people = with_venue_speech_examples(people, seed=seed)
             write_personas(run_dir / "personas.json", people)
             venue = {**VENUE, "opens": "09:00"} if scenario_name == "disturbances" else VENUE
             (run_dir / "venue.json").write_text(json.dumps(venue, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -401,6 +408,13 @@ def run_simulation(
                 report["show_verified_write_scope"] = True
             report["initial_contacts"] = contacts = (starting["contacts"] if starting else
                                                        _initial_contact_evidence(store, channel, nicknames))
+            if not resume and scenario_name == "rolling-roles":
+                # 开始角色调度前，业务库只能有本档声明的房态夹具，聊天账本必须为空。
+                initial = contacts["initial_business_rows"]
+                if (initial["room_reservations"] != len(VENUE["initial_blocks"])
+                        or any(count for name, count in initial.items() if name != "room_reservations")
+                        or contacts["private_conversations_with_history"] or contacts["initial_archive_messages"]):
+                    raise ValueError("角色运行初态含夹具之外的业务数据或聊天历史")
             initial_profiles = starting["profiles"] if starting else _profile_snapshot(store)
         common = dict(people=people, actor=actor, judge=judge, channel=channel, store=store,
                       run_dir=run_dir, start_at=start_at, seed=seed, background_events=background_events,
@@ -415,6 +429,8 @@ def run_simulation(
             scenario = VenueFriendGroupLinkScenario(**common, active_users=active_users, workers=workers,
                 dialogue_turns=dialogue_turns, judge_users=judge_users)
         elif scenario_name == "disturbances":
+            if mode == "mock":
+                runtime.tool_execution_service.participation_authorization_client = DisturbanceFixtureWithdrawalReview()
             scenario = VenueDisturbances(**common, selected_case=disturbance_case)
         elif scenario_name in {"historical-group", "historical-private"}:
             variant = load_group_history_variant(history_variant) if history_variant else None
@@ -510,11 +526,14 @@ def run_simulation(
             retries = report.get("model_timeout_retries")
             if retries and all(item["transport_recovered"] for item in retries):
                 report["retry_outcome"] = "recovered"
-        elif judgment.get("verdict") != "fail" and report.get("acceptance", {}).get("status") != "failed" and (
-            report.get("model_transport_errors")
-            or report.get("acceptance", {}).get("status") == "inconclusive"
-            or not guard_ready
-            or checks_ok and judgment.get("verdict") == "inconclusive"
+        elif (
+            report["checks"].get("no_verified_public_seat_count_contradictions", True)
+            and judgment.get("verdict") != "fail"
+            and report.get("acceptance", {}).get("status") != "failed"
+            and (report.get("model_transport_errors")
+                 or report.get("acceptance", {}).get("status") == "inconclusive"
+                 or not guard_ready
+                 or checks_ok and judgment.get("verdict") == "inconclusive")
         ):
             report["status"] = "inconclusive"
     except RollingRoleTransportPaused as exc:

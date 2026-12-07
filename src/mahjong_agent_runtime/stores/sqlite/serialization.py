@@ -54,6 +54,12 @@ def customer_from_payload(payload: dict[str, Any]) -> CustomerProfile:
         preferred_time_tags=[str(item) for item in payload.get("preferred_time_tags") or []],
         profile_facts=[str(item) for item in payload.get("profile_facts") or []],
         smoke_preference=payload.get("smoke_preference"),
+        usual_party_size=(
+            int(payload["usual_party_size"])
+            if payload.get("usual_party_size") is not None
+            else None
+        ),
+        is_test_profile=bool(payload.get("is_test_profile", False)),
         response_score=float(payload.get("response_score") or 0.5),
         fatigue_score=float(payload.get("fatigue_score") or 0.0),
         no_contact=bool(payload.get("no_contact")),

@@ -31,13 +31,15 @@ class ReviewClient:
         self.payloads = []
 
     def complete(self, messages, **kwargs):
-        self.payloads.append(json.loads(messages[-1]["content"]))
+        payload = json.loads(messages[-1]["content"])
+        self.payloads.append(payload)
         if hasattr(self, "on_review"):
             self.on_review()
         return json.dumps({"approved": self.approved, "needs_human": False,
             "reasoning_summary": "只检查公开看板", "violations": [] if self.approved else ["unsafe"],
             "item_reviews": [{"item_id": "group_board", "approved": self.approved,
-                "suggested_safe_text": "", "reasoning_summary": "核对公开事实",
+                "suggested_safe_text": payload["review_items"][0]["text"] if self.approved else "",
+                "reasoning_summary": "核对公开事实",
                 "violations": [] if self.approved else ["unsafe"]}]})
 
 

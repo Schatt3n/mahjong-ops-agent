@@ -40,9 +40,23 @@ requirement_patch_schema = {
                              "description": "已确认的带时区ISO开场时间；结束时间自动由时长计算。"},
         "start_at": {"type": "string", "minLength": 1},
         "duration_hours": {"type": "number", "minimum": 0.1},
+        "max_duration_hours": {
+            "type": "number",
+            "minimum": 0.1,
+            "description": "顾客明确声明的本桌最长可打小时数上限，必须写进此结构化字段而不要放进 extra_constraints。",
+        },
+        "min_duration_hours": {
+            "type": "number",
+            "minimum": 0.1,
+            "description": "顾客明确声明的最短时长小时数。",
+        },
         "duration_kind": {"type": "string", "minLength": 1},
         "time_preference": {"type": "string"},
-        "extra_constraints": {"type": "array", "items": {"type": "string"}},
+        "extra_constraints": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "仅放无法用结构化字段表达的补充说明；固定时长或时长上限须写入 duration_hours/max_duration_hours。",
+        },
         "user_visible_summary": {"type": "string"},
         "stake_label": {"type": "string"},
     },
@@ -83,7 +97,7 @@ query_requirement_schema = {
     "properties": {
         **requirement_schema["properties"],
         "stake": {
-            "description": "固定底注，传数字或数值字符串；明确固定值使用 stake，不改写为上下界相同的 stake_range。",
+            "description": "固定底注，传数字或数值字符串；明确固定值使用 stake，不改写为上下界相同的 stake_range。个人查现成桌若顾客未改档位且存在可靠唯一常打底注（如 0.5）或区间，须实际写入 stake 或 stake_range，省略不会自动套用画像。",
         },
         # 显式声明检索已支持的 canonical 字段，避免模型只能在附加字段中猜参数。
         # 不收紧既有规范化器接受的标量/多值形式，也不把排序条件宣传为硬过滤。
@@ -98,7 +112,7 @@ query_requirement_schema = {
         },
         "duration_hours": {
             "type": "number", "minimum": 0.1,
-            "description": "本次明确要求的精确小时数；已知不同的局排除，未确认时长只作为待核实选项。与系统生命周期默认时长分开。",
+            "description": "本次明确要求的精确小时数。与已知开场日期或区间写入同一次 requirement，纠正开场查询时保留时长。已知不同的局排除，未确认时长只作为待核实选项。与系统生命周期默认时长分开。",
         },
         "max_duration_hours": {
             "type": "number", "minimum": 0.1,
@@ -110,26 +124,26 @@ query_requirement_schema = {
         },
         "start_time_kind": {
             "type": "string",
-            "description": "可选开场方式。客户选定固定时刻才用 scheduled，明确要求人齐开才用 asap_when_full。只盘点当前在组的局、宽时段或时间不限时，未另行指定开场方式就省略此键。",
+            "description": "可选开场方式。个人查现成桌带具体钟点或时间段时应使用 start_time_range 并省略此键，不要因为说了单个钟点就填 scheduled；仅明确要求人齐开且无时段时填 asap_when_full，或已有固定开场授权且未用 start_time_range 时填 scheduled。",
         },
         "start_time_range": {
             "type": "object", "required": ["start_at", "end_at"], "additionalProperties": False,
-            "description": "可接受的开局闭区间，使用两个带时区的 ISO 日期时间。不能同时提交固定开局时间；未定开局的局不能当作区间内确定匹配。",
+            "description": "个人查现成桌的首选开场时间字段，使用两个带时区的 ISO 日期时间闭区间；即使顾客只说单个钟点（如明天下午两点），也优先传 start_at 与 end_at 相同的 start_time_range 并省略 planned_start_at、start_time、start_time_kind。不能与 planned_start_at 同时提交；未定开局的局不能当作区间内确定匹配。",
             "properties": {"start_at": non_empty_string, "end_at": non_empty_string},
         },
         "start_time": {
             "type": "string", "minLength": 1,
-            "description": "客户选定开场的日内钟点优先用 HH:MM，不能从消息时间或宽时段起点编造。来源已确认日期/时区时须同时提交 planned_start_at，单独钟点不能保留日历约束。",
+            "description": "日内钟点 HH:MM，不能从消息时间或宽时段起点编造。已使用 start_time_range 查现成桌时省略此键；仅在不用 start_time_range 且已有完整日期/时区时才与 planned_start_at 一同提交。",
         },
         "planned_start_at": {
             "type": "string", "minLength": 1,
-            "description": "已确认固定时刻的完整带时区ISO日期时间；从同来源的当前事实保留日期、钟点和时区并实际传入查询，不只写在模型known_facts中。日期未知不猜，盘点或时间不限可省略。",
+            "description": "仅在已有固定开场授权且未使用 start_time_range 时提交的带时区ISO日期时间；普通个人查现成桌（含单个钟点）优先改用 start_time_range 并省略本字段。日期未知不猜，盘点或时间不限可省略。",
         },
         "requesting_party": {
             "type": "object",
             "additionalProperties": False,
             "properties": dict(requesting_party_schema["properties"]),
-            "description": "个人匹配的己方人数放在 requirement.requesting_party.seat_count；未知可省略，不是目标桌已有人数。",
+            "description": "个人查现成桌时，只要本轮或同任务前文已明确己方人数（如一人=1、272=2、三缺一=3），必须写入 requirement.requesting_party.seat_count 以校验容量，不得省略；未知才省略，不是目标桌已有人数。",
         },
     },
 }

@@ -11,7 +11,8 @@ from typing import Any
 
 from ...models import ToolCall, ToolResult
 from ...stores import AgentStore
-from ..game_domain import normalize_requirement
+from ..full_table_notice import full_table_join_reply_evidence
+from ..game_domain import START_KIND_SCHEDULED, normalize_requirement
 from ..invitation_policy import ClaimedSeatReplyConflict
 from ..model_context import game_for_model_context
 from .continuation import create_game_continuation
@@ -45,11 +46,18 @@ def create_game(store: AgentStore, call: ToolCall, trace_id: str, conversation_i
         known_players=list(call.arguments.get("known_players") or []),
         requesting_party=call.arguments.get("requesting_party"),
     )
+    requirement = normalize_requirement(dict(call.arguments.get("requirement") or {}))
+    # 建局已提交明确的带日期固定开场时刻但模型省略 start_time_kind 时，领域语义确定为 scheduled。
+    if (
+        not str(requirement.get("start_time_kind") or "").strip()
+        and any(requirement.get(key) for key in ("planned_start_at", "start_at", "start_datetime", "start_time_at"))
+    ):
+        requirement["start_time_kind"] = START_KIND_SCHEDULED
     game, transition = store.create_game(
         conversation_id=conversation_id,
         organizer_id=str(call.arguments["organizer_id"]),
         organizer_name=str(call.arguments["organizer_name"]),
-        requirement=normalize_requirement(dict(call.arguments.get("requirement") or {})),
+        requirement=requirement,
         known_players=known_players,
         trace_id=trace_id,
         alternative_to_game_id=call.arguments.get("alternative_to_game_id"),
@@ -90,6 +98,9 @@ def join_game(
         schedule_full_table_notice=True,
         expected_participation_terms=expected_participation_terms,
     )
+    notice = full_table_join_reply_evidence(
+        game, transitions, customer_id=str(call.arguments["customer_id"]), sender_id=sender_id,
+    )
     return ToolResult(
         name=call.name,
         called=True,
@@ -97,7 +108,9 @@ def join_game(
         result={
             "game": game_for_model_context(game, store.customers),
             "recorded_status": "confirmed",
-            "next_step_policy": CANDIDATE_REPLY_NEXT_STEP_POLICIES["confirmed"],
+            **({"full_table_notice": notice} if notice else {}),
+            "next_step_policy": ({"terminal_for_current_offer": True, "instruction": notice["reply_instruction"]}
+                                 if notice else CANDIDATE_REPLY_NEXT_STEP_POLICIES["confirmed"]),
             "cross_game_commitment": cross_game_commitment_summary(transitions),
         },
         state_transitions=transitions,
@@ -122,6 +135,7 @@ def update_game_requirement(store: AgentStore, call: ToolCall, trace_id: str, co
 def record_candidate_reply(
     store: AgentStore, call: ToolCall, trace_id: str, conversation_id: str, sender_id: str, sender_name: str, *,
     expected_participation_terms: dict[str, Any] | None = None,
+    booked_withdrawal_authorization: dict[str, Any] | None = None,
 ) -> ToolResult:
     """记录本人参与状态；把事务内的席位冲突回喂模型为未执行的工具请求。"""
     status = str(call.arguments["status"])
@@ -136,6 +150,7 @@ def record_candidate_reply(
             protect_claimed_seat=True,
             schedule_full_table_notice=True,
             expected_participation_terms=expected_participation_terms,
+            booked_withdrawal_authorization=booked_withdrawal_authorization,
         )
     except ClaimedSeatReplyConflict as exc:
         return ToolResult(
@@ -145,6 +160,26 @@ def record_candidate_reply(
             result={"validation_error": {"code": "claimed_seat_reply_conflict", "message": str(exc)}},
             error=str(exc),
         )
+    next_step_policy = CANDIDATE_REPLY_NEXT_STEP_POLICIES.get(status, {})
+    if (status == "declined"
+            and any(t.entity_type == "invite_draft" and t.to_status == "declined"
+                    for t in transitions)
+            and not any(t.entity_type == "game_participant"
+                        and (t.from_status or "").split(":", 1)[0] in {"joined", "confirmed"}
+                        for t in transitions)):
+        next_step_policy = {
+            **next_step_policy,
+            "declined_invitation_without_seat_release": True,
+            "instruction": (
+                next_step_policy["instruction"]
+                + " 这次只记录了不接受邀约，未释放座位。简短接住这次不参加，不说已退席、退掉这桌或取消留位。"
+            ),
+        }
+    notice = full_table_join_reply_evidence(
+        game, transitions, customer_id=str(call.arguments["customer_id"]), sender_id=sender_id,
+    )
+    if notice:
+        next_step_policy = {**next_step_policy, "instruction": notice["reply_instruction"]}
     return ToolResult(
         name=call.name,
         called=True,
@@ -152,7 +187,8 @@ def record_candidate_reply(
         result={
             "game": game_for_model_context(game, store.customers),
             "recorded_status": status,
-            "next_step_policy": CANDIDATE_REPLY_NEXT_STEP_POLICIES.get(status, {}),
+            **({"full_table_notice": notice} if notice else {}),
+            "next_step_policy": next_step_policy,
             "cross_game_commitment": cross_game_commitment_summary(transitions),
         },
         state_transitions=transitions,

@@ -372,7 +372,9 @@ function renderAgentHandoff(item){
   actions.className = 'handoff-actions';
   const claim = document.createElement('button');
   claim.type = 'button';
-  claim.textContent = '接手并暂停自动处理';
+  claim.textContent = item.kind === 'table_departure_follow_up'
+    ? (item.outreach_blocked ? '标记已阅' : '接手退群跟进')
+    : '接手并暂停自动处理';
   claim.disabled = pendingHandoffClaims.has(item.run_id);
   claim.onclick = () => claimAgentHandoff(item,claim);
   const trace = document.createElement('a');
@@ -380,7 +382,8 @@ function renderAgentHandoff(item){
   trace.textContent = '查看处理记录';
   trace.target = '_blank';
   trace.rel = 'noopener noreferrer';
-  actions.append(claim,trace);
+  actions.append(claim);
+  if(item.trace_id) actions.append(trace);
   entry.append(detail,request,actions);
   return entry;
 }
@@ -395,7 +398,10 @@ async function claimAgentHandoff(item,button){
     });
     if(!response.ok && response.status !== 409) throw new Error('handoff_unavailable');
     await loadAgentHandoffs();
-    agentHandoffStatus.textContent = response.ok ? '已接手。请在微信原会话继续回复。' : '此待办已更新，请查看最新列表。';
+    agentHandoffStatus.textContent = response.ok
+      ? (item.outreach_blocked ? '已阅退群记录。' : item.kind === 'table_departure_follow_up'
+        ? '已接手退群跟进。' : '已接手。请在微信原会话继续回复。')
+      : '此待办已更新，请查看最新列表。';
   }catch{
     agentHandoffStatus.textContent = '暂时无法接手，请重试。';
   }finally{
@@ -455,6 +461,7 @@ function renderGameSchedule(games){
       status.textContent=game.room_assignment ? '已满桌' : game.recruitment_status==='scheduled' ? `将在 ${new Date(game.recruitment_opens_at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})} 开始找人` : '可开始找人';
       line.appendChild(status);
       if(game.room_assignment) line.appendChild(renderRoomAssignment(game.room_assignment));
+      if(game.table_group) line.appendChild(renderTableGroup(game.table_group));
       section.appendChild(line);
     }
     gameSchedule.appendChild(section);
@@ -509,6 +516,100 @@ async function submitRoomAssignment(event){
     button.disabled=false;
   }
 }
+
+// 老板只从当前牌局选择专属群和已识别的人。显示名不传作业务标识。
+function renderTableGroup(binding){
+  const row = document.createElement('div');
+  row.className = 'room-assignment';
+  const summary = document.createElement('span');
+  summary.textContent = binding.paused ? '牌桌群托管已停用' : binding.room_id ? '牌桌群 · ' + binding.label : '';
+  if(binding.room_id && !binding.customers.length) summary.textContent += ' · 暂无已识别席位';
+  if(summary.textContent) row.append(summary);
+  if(binding.paused || (binding.room_id && !binding.customers.length)) return row;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'secondary';
+  button.textContent = binding.room_id ? '确认顾客主动退群' : '绑定牌桌群';
+  button.addEventListener('click', () => openTableGroupAction(binding));
+  row.append(button);
+  return row;
+}
+
+// 明确属实且仍处于退群状态时再提交。请求重试沿用相同标识，避免重复退席。
+function openTableGroupAction(binding){
+  const dialog = document.getElementById('tableGroupDialog');
+  const form = document.getElementById('tableGroupForm');
+  const button = form.querySelector('button[type=submit]');
+  const departure = Boolean(binding.room_id);
+  const operation = departure ? '确认顾客主动退群' : '绑定牌桌群';
+  document.getElementById('tableGroupTitle').textContent = operation;
+  document.getElementById('tableGroupHelp').textContent = departure
+    ? '请先确认本人主动退群，且还没有重新加入。本次按本人不打处理，私聊跟进受微信发送权限限制。'
+    : '只选为这一桌临时建的群。顾客主动退出这个群时，默认该顾客这桌不打。';
+  document.getElementById('tableGroupChoiceLabel').textContent = departure ? '主动退群的顾客' : '这桌的专属微信群';
+  button.textContent = operation;
+  const options = departure ? binding.customers : binding.choices;
+  form.elements.namedItem('choice').replaceChildren(
+    new Option('请选择', ''),
+    ...options.map(item => new Option(item.label, departure ? item.customer_id : item.room_id)),
+  );
+  form.dataset.gameId = binding.game_id;
+  form.dataset.roomId = binding.room_id || '';
+  form.dataset.requestId = createMessageId();
+  button.disabled = false;
+  document.getElementById('tableGroupStatus').hidden = true;
+  dialog.showModal();
+}
+
+// 席位释放和微信跟进是两份回执。重新打开的弹窗不能被上一次提交结果关闭。
+async function submitTableGroupAction(event){
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type=submit]');
+  const status = document.getElementById('tableGroupStatus');
+  const choice = form.elements.namedItem('choice');
+  if(button.disabled || !choice.value) return;
+  const departure = Boolean(form.dataset.roomId);
+  const requestId = form.dataset.requestId;
+  const request = departure
+    ? {game_id:form.dataset.gameId,room_id:form.dataset.roomId,customer_id:choice.value,request_id:requestId}
+    : {game_id:form.dataset.gameId,room_id:choice.value};
+  button.disabled = true;
+  status.hidden = true;
+  try{
+    const response = await fetch('/api/table-group/' + (departure ? 'confirm-departure' : 'bind'), {
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request),
+    });
+    const result = await response.json();
+    if(form.dataset.requestId !== requestId){
+      if(response.ok && result.ok) await loadState();
+      return;
+    }
+    if(!response.ok || !result.ok){
+      status.textContent = result.outcome === 'no_seat' ? '该顾客当前没有可释放的席位。'
+        : '牌局、席位或托管权限已变，请刷新后再确认。';
+      status.hidden = false;
+      return;
+    }
+    const output = document.getElementById('tableGroupOutput');
+    const followUp = result.follow_up === 'scheduled' ? '已安排私聊询问。'
+      : result.follow_up === 'owner_needed' ? '原因需要店家跟进。' : '';
+    output.textContent = departure
+      ? (result.outcome === 'seat_released' ? '已释放该顾客本人席位。' : '该顾客的席位包含同行，请核实后处理。') + followUp
+      : '已绑定这桌的专属微信群。';
+    output.hidden = false;
+    form.closest('dialog').close();
+    await loadState();
+  }catch{
+    if(form.dataset.requestId === requestId){
+      status.textContent = '暂未收到回执，可在这个窗口重试同一次操作。';
+      status.hidden = false;
+    }
+  }finally{
+    if(form.dataset.requestId === requestId) button.disabled = false;
+  }
+}
+
 function renderInviteDrafts(drafts){
   inviteDrafts.replaceChildren();
   const openItems = drafts.filter(item => ['pending_approval', 'delivery_reconciliation_required'].includes(item.status));

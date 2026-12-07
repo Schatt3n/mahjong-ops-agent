@@ -138,6 +138,7 @@ def test_unrelated_customer_cannot_read_roster_just_because_profiles_have_public
 
 @pytest.mark.parametrize("sent", [False, True])
 def test_candidate_invitation_is_internal_relatedness_without_new_roster_permission(store, sent):
+    """已送达邀约只供本人识别该桌，待发草稿不投影桌况，两个阶段都不披露名单。"""
     _seed_names(store)
     game = _game(store, conversation_id="another-private-conversation")
     drafts, _ = store.create_invite_drafts(
@@ -148,8 +149,19 @@ def test_candidate_invitation_is_internal_relatedness_without_new_roster_permiss
     if sent:
         store.update_invite_delivery_status(draft_id=drafts[0].draft_id, status="sent", trace_id="sent-invitation", reason="test")
     _, built = _context(store)
-    assert len(built.payload["active_game_visible_summaries"]) == 1
-    assert "public_participant_names" not in built.payload["active_game_visible_summaries"][0]
+    summaries = built.payload["active_game_visible_summaries"]
+    assert [summary["game_id"] for summary in summaries] == ([game.game_id] if sent else [])
+    assert all("public_participant_names" not in summary for summary in summaries)
+    assert built.payload.get("current_sender_invites", []) == (
+        [{"game_id": game.game_id, "text": "七点打吗"}] if sent else []
+    )
+    assert not built.payload.get("sender_active_game_memberships")
+    for relation in built.payload["sender_relationships"]:
+        assert relation["visibility"] == "internal_matching_only" and relation["customer_visible"] is False
+    visible = json.dumps(summaries, ensure_ascii=False)
+    assert all(name not in visible for name in ("夏日", "笑脸", "可星"))
+    serialized = json.dumps(built.payload, ensure_ascii=False)
+    assert all(marker not in serialized for marker in ("PRIVATE_DISPLAY", "PRIVATE_REMARK", "PRIVATE_NOTES"))
 
 
 def test_declined_member_is_not_projected_or_granted_roster_permission(store):

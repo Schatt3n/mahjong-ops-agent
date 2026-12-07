@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 
 from mahjong_agent_runtime import SQLiteAgentStore
+from mahjong_agent_runtime.group_chat.board_engine import EMPTY_BOARD_TEXT
 from mahjong_agent_runtime.models import DEFAULT_TZ, GameStatus, using_clock
 
 from .sim_adapter import build_runtime
@@ -161,8 +162,8 @@ def test_same_group_renumbering_does_not_move_a_quoted_claim_to_another_game(tmp
     archive = SandboxChannel(reopened_runtime, room_id=room, identities=members, archive_path=channel.archive_path)
     old_item, = reopened.get_board_snapshot_by_message_id(room, first_board).items
     new_item, = reopened.get_board_snapshot_by_message_id(room, refreshed_b).items
-    assert old_item.game_id == game_a and old_item.rendered_text.endswith("173")
-    assert new_item.game_id == game_b and new_item.rendered_text.endswith("272")
+    assert old_item.game_id == game_a and old_item.rendered_text.endswith("173 2小时")
+    assert new_item.game_id == game_b and new_item.rendered_text.endswith("272 2小时")
     assert reopened.require_game(game_a).status == GameStatus.CANCELLED
     assert reopened.require_game(game_b).remaining_seats() == 2
     for message, expected_game in ((original, game_a), (current, game_b)):
@@ -241,7 +242,7 @@ def test_published_table_accepts_before_expiry_and_releases_hold_when_unfilled(t
     assert persisted.remaining_seats() == 2 and persisted.actual_started_at is None and persisted.actual_ended_at is None
     assert reopened.room_reservations[reservation.reservation_id].status == "released"
     saved = reopened.get_board_snapshot_by_message_id(room, published_message)
-    assert saved.items[0].game_id == game_id and saved.items[0].rendered_text.endswith("173")
+    assert saved.items[0].game_id == game_id and saved.items[0].rendered_text.endswith("173 2小时")
     assert reopened.get_game_claim_by_source(channel.group_conversation_id, before.message_id).game_id == game_id
     assert receipt["message_id"] not in {row["message_id"] for row in channel.events_for("early")}
 
@@ -264,13 +265,27 @@ def test_board_clock_refresh_omits_expired_table_without_an_intervening_chat(tmp
     tick = board.next_due()
     assert tick is not None and tick <= deadline
     refreshed = board.publish_due(deadline)
-    assert refreshed["status"] == "completed" and refreshed["snapshots"] == [] and refreshed["archive_outputs"] == []
+    snapshot, = refreshed["snapshots"]
+    cleared, = refreshed["archive_outputs"]
+    task, = refreshed["tasks"]
+    assert refreshed["status"] == task["status"] == "completed"
+    assert task["snapshot"] == snapshot and snapshot["items"] == []
+    assert (cleared["direction"], cleared["kind"], cleared["sender_id"], cleared["recipient_id"]) == (
+        "outbound", "group", AGENT_ID, channel.room_id,
+    )
+    assert cleared["conversation_id"] == snapshot["conversation_id"] == channel.group_conversation_id
+    assert cleared["message_id"] == snapshot["external_message_id"] != first_board
+    assert cleared["text"] == snapshot["rendered_text"] == EMPTY_BOARD_TEXT
+    assert datetime.fromisoformat(cleared["sent_at"]) == datetime.fromisoformat(snapshot["created_at"]) == deadline
+    assert board.receipts_at(deadline) == [cleared] and cleared in channel.events_for("host")
     reopened = SQLiteAgentStore(store.path)
     assert reopened.require_game(game_id).closed_reason == "expired_without_full_table"
-    assert reopened.get_board_snapshot_by_message_id(channel.room_id, first_board).items[0].game_id == game_id
+    assert reopened.get_latest_board_snapshot(channel.room_id).to_dict() == snapshot
+    original = reopened.get_board_snapshot_by_message_id(channel.room_id, first_board)
+    previous, = original.items
+    assert previous.game_id == game_id and previous.rendered_text.endswith("173 2小时")
     expiry, = board.published_item_expirations(channel.events())[first_board]
-    original = store.get_board_snapshot_by_message_id(channel.room_id, first_board)
-    assert expiry == {"item_no": 1, "published_text": original.items[0].rendered_text,
+    assert expiry == {"item_no": 1, "game_id": game_id, "published_text": previous.rendered_text,
                       "cancelled_at": deadline.isoformat()}
     assert board.published_item_expirations([]) == {}
 

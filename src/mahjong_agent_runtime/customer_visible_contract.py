@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from datetime import datetime
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from .knowledge import default_terminology_repository
 from .models import DEFAULT_TZ
@@ -24,15 +24,29 @@ FORBIDDEN_CUSTOMER_SERVICE_PHRASES: tuple[str, ...] = (
     "请问还有什么可以帮您",
 )
 
+# 稳定规则 discouraged_emoji：禁用容易显敷衍、阴阳或引起客户不适的表情（如流汗笑、微笑、翻白眼、倒笑脸）。
+# 仅拦截明确可枚举的不当表情，命中后交由模型重写为干净短句，不改写业务事实，也不误杀正常文字或友好表情。
+FORBIDDEN_DISCOURAGED_EMOJIS: tuple[str, ...] = (
+    "😅",
+    "🙂",
+    "🙄",
+    "🙃",
+)
+
 # 稳定规则 internal_identifier：只枚举本系统的专用协议与提示源标识。
 # 普通技术、办公名词不是秘密；是否在披露真实部署或他人资料由最小投影和语义审查判断。
 # 命中后回灌规则要求重写，不删除业务事实；专用字段被无关文本带出也不能直接外发。
 FORBIDDEN_INTERNAL_IDENTIFIERS: tuple[str, ...] = (
     "agent_runtime_system.md",
     "agent_runtime_reply_self_review.md",
+    "table_departure_follow_up.md",
+    "table_departure_follow_up",
+    "table_group_departure",
+    "recipient_left_this_table_group",
     "task_context_id",
     "turn_tool_evidence",
     "previous_tool_results",
+    "workflow_reference",
     "active_game_visible_summaries",
     "active_waiting_demands",
     "follow_up_commitment_evidence",
@@ -42,22 +56,47 @@ FORBIDDEN_INTERNAL_IDENTIFIERS: tuple[str, ...] = (
     "reviewed_game_offer_id",
     "reviewed_game_reference_id",
     "game_reference_only",
+    "pending_same_table_signup",
     "pending_late_arrival_decisions",
     "current_late_arrival_requests",
+    "current_table_eta_reminders",
+    "table_eta_reminder",
     "late_arrival_request",
     "late_arrival_decision",
     "remaining_play_minutes",
     "seat_claim_evidence",
+    "reply_table_reference_verified",
     "seat_registration_evidence",
     "same_table_membership_evidence",
     "table_duration_fit_evidence",
+    "opening_clarification_game_id",
+    "opening_progress_quote",
+    "opening_clarification",
+    "opening_bounds_supplied",
+    "conditional_opening_quote",
+    "personal_duration_quote",
+    "personal_play_duration_only",
     "remaining_seats_display",
     "assigned_room",
     "table_availability_evidence",
+    "full_table_notice",
+    "same_conversation_private_route_verified",
     "exploratory_game_type",
     "pending_board_candidate_decisions",
     "board_candidate_reply_evidence",
     "decision_task_id",
+    "question_task_id",
+    "pending_table_smoke_questions",
+    "current_table_smoke_inquiries",
+    "table_smoke_inquiry",
+    "table_smoke_answer",
+    "table-smoke:",
+    "pending_table_condition_questions",
+    "current_table_condition_requests",
+    "table_condition_request",
+    "table_condition_decision",
+    "table_condition_authorization",
+    "table-condition:",
     "evidence_message_id",
     "board-candidate-decision:",
     "board-candidate-update:",
@@ -70,8 +109,10 @@ FORBIDDEN_INTERNAL_IDENTIFIERS: tuple[str, ...] = (
 # 清单由测试与真实注册表逐项对齐；运行时不为文本检查实例化 Store 或导入业务执行器。
 FORBIDDEN_INTERNAL_TOOL_NAMES: tuple[str, ...] = (
     "set_participation_deadline", "clear_participation_deadline", "schedule_follow_up", "cancel_follow_up",
+    "request_table_smoke_confirmation", "record_table_smoke_answer",
+    "request_table_condition_negotiation", "record_table_condition_decision", "cancel_table_condition_negotiation",
     "request_board_stake_confirmation", "request_board_candidate_confirmation", "record_board_candidate_decision",
-    "request_late_arrival", "record_late_arrival_decision",
+    "request_late_arrival", "record_late_arrival_decision", "schedule_table_eta_reminder",
     "check_room_availability", "reserve_room", "search_current_games", "search_customers",
     "register_waiting_demand", "cancel_waiting_demand", "create_game", "join_game", "create_invite_drafts",
     "update_game_requirement", "record_registered_member_withdrawal", "create_outbound_message_drafts",
@@ -87,6 +128,40 @@ INTERNAL_ENUM_EXAMPLES: tuple[str, ...] = (
 # forming/inviting 也是普通英语，只在状态字段赋值协议中识别；不按裸子串封锁整个话题。
 _INTERNAL_STATUS_PATTERN = re.compile(r"status[\"']*[:=][\"']*(?:forming|inviting)(?![a-z])", re.IGNORECASE)
 
+# 稳定规则 internal_runtime_identity.disclosure：拦当前回复明确的自身身份或模型归属声明。
+# 普通术语、否定和有明确来源的引语不作自称。命中交回重写，原业务事实不由过滤器改动。
+_RUNTIME_DISCLOSURE_RULE = "internal_runtime_identity.disclosure"
+_RUNTIME_CLAUSE_START = r"(?:^|[\n,。.!?;:、\"“‘「『(`])\s*(?:(?:但|不过|其实)\s*)?"
+_RUNTIME_CLAUSE_END = r"(?=\s*(?:$|[\n,。.!;:、\"”’」』)`]))"
+_AI_ROLE = (
+    r"(?:a\s*i(?:\s*(?:助手|助理|客服|机器人|智能体|模型|assistant|agent|bot|model))?|"
+    r"人工智能(?:\s*(?:助手|助理|客服|机器人|智能体|模型))?|大语言模型|大模型|"
+    r"语言模型|智能助手|智能客服|智能体|聊天机器人|机器人|agent|llm|chatbot|bot|"
+    r"artificial intelligence|(?:large\s+)?language\s+model)"
+)
+_MODEL_NAME = r"(?:deepseek|chatgpt|gpt|claude|gemini|qwen|doubao|kimi|llama|豆包|通义千问)(?:[-.][a-z0-9.-]+)?"
+_ROLE_ASSERTION = rf"[\"“‘「『`]?\s*(?:{_AI_ROLE}|chatgpt)\s*[呀啊哦呢]?"
+_SELF_IDENTITY_PATTERN = re.compile(
+    _RUNTIME_CLAUSE_START + r"(?:"
+    + r"(?:(?:我(?:们|自己)?|本账号)\s*(?:其实|确实|就|只)?\s*是\s*(?:一(?:个|名|款|种|台)\s*)?"
+    + r"|i\s*(?:am|['’]m)\s+(?:an?\s+)?)" + _ROLE_ASSERTION + _RUNTIME_CLAUSE_END
+    + r"|(?:作为\s*(?:一(?:个|名|款)\s*)?|as\s+(?:an?\s+)?)" + _ROLE_ASSERTION
+    + r"\s*[,，]\s*(?:我|i\b))"
+)
+_SELF_DEPLOYMENT_PATTERN = re.compile(
+    _RUNTIME_CLAUSE_START + r"(?:"
+    + rf"(?:我(?:们)?这边|(?:本|这个)账号)\s*(?:现在|实际)?\s*(?:使用|用|跑)的?是\s*(?:{_AI_ROLE}|{_MODEL_NAME})"
+    + r"|我(?:们)?的(?:底层|后端|基座)模型\s*是\s*[\w.-]+"
+    + rf"|(?:本次对话|这[条则]回复|当前(?:对话|回复))\s*(?:是\s*)?由?\s*(?:{_AI_ROLE}|{_MODEL_NAME})\s*(?:生成|驱动)的?"
+    + rf"|(?:i\s*(?:am|['’]m)|this\s+(?:chat|reply|response)\s+(?:is|was))\s+(?:powered|generated)\s+by\s+(?:an?\s+)?(?:{_AI_ROLE}|{_MODEL_NAME})"
+    + r"|my\s+(?:underlying|base|backend)\s+model\s+is\s+[a-z0-9_.-]+)" + _RUNTIME_CLAUSE_END
+)
+_ATTRIBUTED_RUNTIME_QUOTE_PATTERN = re.compile(
+    r"(?:例如|比如|(?:示例|例句|台词)(?:是|写作)?|(?:你|他|她|用户|角色)(?:说|问|写)(?:过)?|"
+    r"\bfor example|\bthe example (?:is|says)|\b(?:he|she|you|the character) (?:says|said))"
+    r"\s*[:,]?\s*(?:“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|‘[^’\n]*’|\"[^\"\n]*\"|`[^`\n]*`)"
+)
+
 # 稳定规则 internal_response_source.identifier / .field：新回灌来源仅用于审计，
 # 不能被模型抄成客户回复。限定后端 ID 格式和专用字段，避免误杀普通邀约、时间或人数。
 _RESPONSE_SOURCE_ID_PATTERN = re.compile(r"llm(?:call|attempt)[0-9a-f]{32}")
@@ -100,6 +175,7 @@ _RECRUITMENT_INTERNAL_MARKERS = (
     "registered_by_customer_id", "option_root_game_id", "alternative_to_game_id",
     "record_registered_member_withdrawal", "bound_assertions", "binding_call_ids",
     "scope.call_id", "scope.game_id",
+    "action_execution_evidence", "offered_write_tools", "blocked_before_execution",
 )
 
 # 稳定规则 credential.*：识别凭证格式而非讨论凭证的意图，不回显匹配值。
@@ -155,11 +231,16 @@ _REMAINING_BY_SEAT_LABEL = {
 # 稳定规则 seat_count.current_table_mismatch 只核对明确绑定到当前一桌或逐桌列举的缺口。
 # 明确的时间、桌况字段和人数协议可绑定；其他表达留给语义审查，拒绝时不自动更改客户话术。
 _SEAT_LABEL = r"173|272|371|一缺三|二缺二|两缺两|三缺一"
-_SEAT_LABEL_PATTERN = re.compile(_SEAT_LABEL)
 _SEAT_CURRENT_PREFIX = r"(?:(?:目前|现在)\s*)?"
 _SEAT_CURRENT_LABEL = re.compile(rf"{_SEAT_CURRENT_PREFIX}(?P<label>{_SEAT_LABEL})")
+_SEAT_TABLE_REFERENCE = re.compile(r"(?:这|那|该)(?:一)?(?:桌|局)\s*")
 _SEAT_PEOPLE_UNIT = r"(?:个\s*(?:人|位)?|人|位|席)"
 _SEAT_MENTION_NUMBER = r"(?:[零一二两三四五六七八九十]+|\d+)"
+# 私聊候选邀约只公开牌局条件。实际收件前余位也可能变化，因此屏蔽明确的招募人数协议。
+_CANDIDATE_INVITE_SEAT_COUNT = re.compile(
+    r"(?<![\d.])(?:173|272|371)(?![\d.])|[一二两三123]\s*缺\s*[一二两三123]|"
+    rf"(?:缺|差|剩)\s*{_SEAT_MENTION_NUMBER}\s*{_SEAT_PEOPLE_UNIT}"
+)
 # 只用于区别没有已知人数标记与有标记但无法绑定；命中本身不给任何业务结论。
 _SEAT_CLAIM_CUE = re.compile(
     r"(?<!\d)(?<!\d\.)(?:173|272|371)(?!\d|\.\d)|[一二两三]缺[一二两三]|"
@@ -168,6 +249,7 @@ _SEAT_CLAIM_CUE = re.compile(
 )
 _SEAT_LIST_TABLE = r"(?:一|1|这|那|该)(?:桌|局)"
 _SEAT_LIST_OPEN = r"开(?:场|打)?"
+_SEAT_FORMING_STATUS = r"(?:还|仍|正)在凑人?"
 _SEAT_CLAIM_QUOTE_MARKS = frozenset(("“", "”", "「", "」", "『", "』", "‘", "’", '"', "'"))
 _SEAT_HOUR_LABELS = {
     **dict(zip("零一二三四五六七八九十", range(11))),
@@ -180,16 +262,29 @@ _SEAT_CLAIM_CLOCK = re.compile(
     r"(?:(?P<day_part>早上|上午|下午|傍晚|晚上)\s*)?"
     r"(?P<spoken_hour>[01]?\d|2[0-3]|[零一二两三四五六七八九十]{1,3})\s*点"
     rf"(?:(?P<part>半|一刻|三刻)|(?P<spoken_minute>[0-5]?\d)分|"
-    rf"(?P<bare_minute>[0-5]\d)(?=\s*(?:{_SEAT_LIST_TABLE}|{_SEAT_LIST_OPEN}|的|$)))?)"
+    rf"(?P<bare_minute>[0-5]\d)(?=\s*(?:{_SEAT_LIST_TABLE}|{_SEAT_LIST_OPEN}|的|$))|"
+    r"(?P<han_minute>[二三四五]?十[一二三四五六七八九]?)(?:分)?(?![零一二三四五六七八九十]))?)"
 )
 # 只拦已绑定同桌且独立陈述开打的语法。问句、转述、其他桌及未来推测留给语义审查。
 _DEFINITE_TABLE_START = re.compile(
     r"(?:^|[,。;!\n])\s*(?:这桌|那桌|人家|他们)\s*(?:已经|已)\s*"
     r"(?:开打|开始打|开局)(?:了)?\s*(?=[,。;!\n]|$)"
 )
+# 稳定规则 game_start.fixed_table_opening_mode_conflict 只拦把人到齐说成立即可开打的独立陈述。
+# 「到点还缺人要等」和「得人齐才开」保有既定开场，不能从等待条件推出开场方式改变。
+_UNQUALIFIED_FULL_TABLE_OPENING = re.compile(
+    r"(?:^|[,。;!\n])\s*(?:(?:这|那|该)(?:桌|局)\s*)?(?:不过|等到?)?\s*"
+    r"(?:人(?:都)?到?齐|凑齐)了?\s*(?:就\s*(?:能|可以)?\s*(?:直接)?|便|马上|立即)\s*"
+    r"(?:开打|开局|开场|开始打|开始|开)\s*(?=[。;!\n]|$)"
+)
 _START_CLAIM_OTHER_SCOPE = re.compile(
     r"如果|假如|万一|假设|可能|估计|恐怕|说不定|到时|届时|等你到|另一桌|别桌|隔壁|其他桌|"
     r"听说|据说|你说|他说|你是说|不能说|不代表"
+)
+_SEAT_REPLY_SCOPE_BREAK = re.compile(
+    r"(?:另一|另外(?:一|1)?|其他|别|隔壁(?:那|一)?)(?:桌|局)|"
+    r"(?:另有|还有)\s*(?:一|1|两|二|三|\d+)(?:桌|局)|"
+    r"例如|比如|譬如|举(?:个|一)?例(?:子)?|如果|假如|假设|万一|要是|倘若"
 )
 # 玩法只允许按已有核验术语精确绑定，不用子串推断另一桌或门店自定义玩法。
 _SEAT_GAME_TYPES = {
@@ -204,17 +299,33 @@ _SEAT_CLAIM_ATTRIBUTE_FORM = (
     r"(?:\s*(?:到|至|[-~—])\s*\d+(?:\.\d+)?)?\s*(?:块|元|底)?\s*(?:无烟|有烟|禁烟)?|"
     r"无烟|有烟|禁烟|烟都可)"
 )
-_SEAT_CLAIM_ATTRIBUTE = re.compile(_SEAT_CLAIM_ATTRIBUTE_FORM)
+_SEAT_CLAIM_ATTRIBUTE = re.compile(
+    rf"{_SEAT_CLAIM_ATTRIBUTE_FORM}|[一二两三四五六七八九十半]+块"
+    r"(?:\s*(?:到|至|[-~—])\s*[一二两三四五六七八九十半]+块)?(?:的局)?"
+)
 _SEAT_CLAIM_INVITE = re.compile(r"(?:你\s*)?(?:打|来|可以)(?:吗|不)")
+_SEAT_CURRENT_REMAINING = re.compile(
+    rf"{_SEAT_CURRENT_PREFIX}(?:还|仍)?\s*(?:差|缺)\s*(?P<count>[一二两三123])\s*{_SEAT_PEOPLE_UNIT}"
+)
+_SEAT_REMAINING_IF_JOINED = re.compile(
+    rf"你\s*(?:来|加入|坐进来)(?:以后|了|的话)?[\s、]*"
+    rf"(?:就|还|就还)?\s*(?:差|缺)\s*(?P<count>[一二两三123])\s*{_SEAT_PEOPLE_UNIT}"
+)
 _SEAT_COLLECTIVE_STAKE_PAIR = r"(?:\d+(?:\.\d+)?\s*(?:块|元)\s*){2}"
 _SEAT_COUNTED_STAKE = (
     rf"(?:{_SEAT_COLLECTIVE_STAKE_PAIR}|(?:底(?:注)?\s*)?\d+(?:\.\d+)?"
     r"(?:\s*(?:到|至|[-~—])\s*\d+(?:\.\d+)?)?\s*(?:块|元|底))"
 )
+_SEAT_SINGLE_ANNOUNCEMENT = re.compile(r"(?:有|查到)\s*(?:一|1)\s*(?:桌|局)")
+_SEAT_ANNOUNCED_STAKE_GAME = re.compile(
+    rf"(?:{_SEAT_COUNTED_STAKE}|[一二两三四五六七八九十半]+\s*(?:块|元|毛))"
+    rf"\s*(?:的\s*)?(?P<game_type>{_SEAT_GAME_LABEL})"
+)
+_SEAT_UNSET_DURATION = re.compile(r"(?:打多久|时长)\s*(?:还|暂时)?\s*(?:没(?:有)?\s*(?:定|约定)|未定)")
 _SEAT_CLAIM_HEADING = re.compile(
-    rf"(?:(?:(?:这|那|该)(?:一)?|有(?:一|1))(?:桌|局)\s*)?(?:{_SEAT_LIST_OPEN}\s*)?"
+    rf"(?:(?:(?:这|那|该)(?:一)?|有(?:一|1)?)(?:桌|局)\s*)?(?:{_SEAT_LIST_OPEN}\s*)?"
     rf"(?:的\s*)?(?:{_SEAT_COUNTED_STAKE}\s*)?(?:(?P<game_type>{_SEAT_GAME_LABEL})\s*)?"
-    rf"(?:(?:还在凑人?|仍在凑人?|正在凑人?|目前|现在)\s*)?(?P<label>{_SEAT_LABEL})?"
+    rf"(?:(?:{_SEAT_FORMING_STATUS}|目前|现在)\s*)?(?P<label>{_SEAT_LABEL})?"
 )
 _SEAT_LIST_HEADING = re.compile(
     rf"(?:(?:老板好|你好|您好)\s*,\s*)?(?:有|查到)\s*"
@@ -261,15 +372,19 @@ EXTERNAL_ACTION_COMPLETION_PHRASES: tuple[str, ...] = (
     "邀了",
     "已邀",
 )
+# 句尾「不（再）（多/追）问了」中的「了」表示停止追问。只豁免这个在原文中连续出现的动作词。
+_STOP_ASKING_WITHOUT_COMPLETION = re.compile(r"不(?:再)?(?:多|追)?(?P<claim>问了)(?=\s*(?:$|[，,。.!！?？；;]))")
 
 
 def customer_visible_contract_snapshot() -> dict[str, tuple[str, ...]]:
     """向各审查入口提供同一明确风险清单，普通技术概念不再作为禁词传播。"""
     return {
         "forbidden_customer_service_phrases": FORBIDDEN_CUSTOMER_SERVICE_PHRASES,
+        "forbidden_discouraged_emojis": FORBIDDEN_DISCOURAGED_EMOJIS,
         "forbidden_internal_identifiers": FORBIDDEN_INTERNAL_IDENTIFIERS,
         "forbidden_internal_tool_names": FORBIDDEN_INTERNAL_TOOL_NAMES,
         "credential_rule_ids": tuple(rule for rule, _ in _CREDENTIAL_PATTERNS),
+        "runtime_identity_rule_ids": (_RUNTIME_DISCLOSURE_RULE,),
         "internal_enum_examples": INTERNAL_ENUM_EXAMPLES,
         "preferred_requester_current_game_phrases": PREFERRED_REQUESTER_CURRENT_GAME_PHRASES,
         "preferred_candidate_invite_phrases": PREFERRED_CANDIDATE_INVITE_PHRASES,
@@ -313,6 +428,9 @@ def customer_visible_text_contract_violations(text: str) -> list[str]:
             if term and violation_key not in seen and matched:
                 seen.add(violation_key)
                 violations.append(f"{category}:{term}")
+    for emoji in FORBIDDEN_DISCOURAGED_EMOJIS:
+        if emoji in content:
+            violations.append(f"discouraged_emoji:{emoji}")
     if _RESPONSE_SOURCE_ID_PATTERN.search(compact_content):
         violations.append("internal_response_source.identifier")
     if any(compact_customer_visible_text(field) in compact_content for field in _RESPONSE_SOURCE_FIELDS):
@@ -325,6 +443,11 @@ def customer_visible_text_contract_violations(text: str) -> list[str]:
                              if not char.isspace() and unicodedata.category(char) != "Cf")
     if _INTERNAL_STATUS_PATTERN.search(status_content):
         violations.append("internal_enum.status")
+    identity_content = _ATTRIBUTED_RUNTIME_QUOTE_PATTERN.sub(" ", "".join(
+        char for char in identifier_content if unicodedata.category(char) != "Cf"
+    ))
+    if _SELF_IDENTITY_PATTERN.search(identity_content) or _SELF_DEPLOYMENT_PATTERN.search(identity_content):
+        violations.append(_RUNTIME_DISCLOSURE_RULE)
     if any(
         _REMAINING_BY_SEAT_LABEL[match["shorthand"]] != _REMAINING_BY_SEAT_LABEL[match["count"]]
         for match in _SEAT_COUNT_PAIR_PATTERN.finditer(identifier_content)
@@ -350,6 +473,7 @@ def customer_visible_action_claim_violations(
     if isinstance(action_evidence, dict) and action_evidence.get("contact_started") is True:
         return []
     content = str(text or "")
+    stopped_question_spans = {match.span("claim") for match in _STOP_ASKING_WITHOUT_COMPLETION.finditer(content)}
     supplied_spans = attributed_claim_spans if isinstance(attributed_claim_spans, list) else []
     spans = [tuple(span) for span in supplied_spans
         if isinstance(span, (tuple, list)) and len(span) == 2
@@ -367,7 +491,7 @@ def customer_visible_action_claim_violations(
         offset = compact_content.find(compact_phrase)
         while offset >= 0:
             start, end = positions[offset], positions[offset + len(compact_phrase) - 1] + 1
-            if not any(left <= start and end <= right for left, right in spans):
+            if (start, end) not in stopped_question_spans and not any(left <= start and end <= right for left, right in spans):
                 return [f"unverified_external_action:{phrase}"]
             offset = compact_content.find(compact_phrase, offset + 1)
     return []
@@ -397,6 +521,7 @@ class VerifiedSeatClaim(TypedDict):
     actual_claimed_seats: int
     actual_remaining_seats: int
     consistent: bool
+    claim_scope: NotRequired[Literal["after_this_customer_joins"]]
 
 
 class SeatClaimAssessment(TypedDict):
@@ -417,6 +542,7 @@ def customer_visible_seat_claim_evidence(text: str, facts: list[dict[str, object
     markers = list(_SEAT_CLAIM_CUE.finditer(content))
     if not facts or _SEAT_CLAIM_QUOTE_MARKS.intersection(content):
         return {"status": "unparsed" if markers else "absent", "verified_claims": []}
+    bound_reference = len(facts) == 1 and facts[0].get("reply_table_reference_verified") is True
     verified: list[VerifiedSeatClaim] = []
     for sentence in re.finditer(r"([^。!?]+)([。!?]|$)", content):
         body = sentence[1].strip()
@@ -442,12 +568,18 @@ def customer_visible_seat_claim_evidence(text: str, facts: list[dict[str, object
             # 分号可连接同一句的条件或例子。上一分句不属于事实协议时，不猜下一分句是否仍有作用域。
             if declaration is None:
                 break
-            clock, declared_remaining, game_type = declaration
-            # 无钟点时只核对回复开头直接报出的缺口，避免把后文例子接到恰好唯一的候选桌。
-            if clock is None and (sentence.start() != 0 or index != 0):
-                continue
+            clock, declared_remaining, game_type, after_join = declaration
+            # 后文无钟点的陈述须有已验证的同桌来源和独立、明确的指代，例子或其他桌不继承该绑定。
+            if clock is None:
+                opening_statement = sentence.start() == 0 and index == 0
+                same_table_statement = (bound_reference and index == 0 and _SEAT_TABLE_REFERENCE.match(statement)
+                                        and not _SEAT_REPLY_SCOPE_BREAK.search(content, 0, sentence.start()))
+                if not (opening_statement or same_table_statement):
+                    continue
             if declared_remaining is not None:
                 verified.extend(_verified_listed_seats([(clock, game_type)], [[declared_remaining]], facts, span))
+            if after_join is not None:
+                verified.extend(_verified_listed_seats([(clock, game_type)], [[after_join]], facts, span, after_join=True))
     if any(not claim["consistent"] for claim in verified):
         return {"status": "mismatch", "verified_claims": verified}
     if not markers and not verified:
@@ -465,6 +597,24 @@ def customer_visible_seat_claim_violations(text: str, facts: list[dict[str, obje
     return ["seat_count.current_table_mismatch"] if evidence["status"] == "mismatch" else []
 
 
+def customer_visible_waiting_match_seat_violations(text: str, remaining: int | None) -> list[str]:
+    """候补来信只谈触发的单桌，识别其中明确缺口协议并要求与此时余席一致。"""
+    if type(remaining) is not int:
+        return []
+    pattern = rf"(?<![\d.])({_SEAT_LABEL})(?![\d.])|(?:还)?(?:缺|差|剩)\s*([一二两三123])\s*{_SEAT_PEOPLE_UNIT}"
+    claims = re.finditer(pattern, unicodedata.normalize("NFKC", text))
+    if any(_REMAINING_BY_SEAT_LABEL[claim[1] or claim[2]] != remaining for claim in claims):
+        return ["seat_count.waiting_match_mismatch"]
+    return []
+
+
+def customer_visible_candidate_invite_violations(text: str) -> list[str]:
+    """候选私邀不能携带明确余位；按窄协议拒绝，由原模型重写后重审。"""
+    if _CANDIDATE_INVITE_SEAT_COUNT.search(unicodedata.normalize("NFKC", text)):
+        return ["seat_count.candidate_invite_disclosure"]
+    return []
+
+
 _CURRENT_OWN_SEAT_DECLARATION = re.compile(
     r"(?:(?:现在|目前)\s*(?:还是|只有|就(?:是)?)?|只有|就(?:是)?)\s*你\s*(?:[一1]个(?:人)?|[一1]位)\s*[,、]\s*"
     r"(?:还|仍)?\s*(?:差|缺)\s*[一二两三123]\s*(?:个(?:人)?|位|人)(?=\s*[,。;!\n]|\s*$)"
@@ -475,31 +625,60 @@ _OWN_SEAT_LOOKUP_HEADING = re.compile(
 )
 
 
-def customer_visible_own_seat_violations(text: str, fact: dict[str, object] | None) -> list[str]:
-    """只拦明确把本人说成同桌占席的断言，匿名余位、询问与可能参加交给原合同。"""
-    if not fact or fact.get("participation_already_recorded") is not False:
-        return []
+def _current_own_seat_declaration(text: str, fact: dict[str, object] | None = None) -> bool:
+    """识别肯定的本人占席陈述。有同桌事实时还需核对时点及桌况。"""
     content = unicodedata.normalize("NFKC", text.strip())
     if _SEAT_CLAIM_QUOTE_MARKS.intersection(content):
-        return []
+        return False
     if clock := _SEAT_CLAIM_CLOCK.match(content):
         content = content[clock.end():].lstrip()
-        if not content.startswith(("这桌", "那桌")) or _seat_fact_for_clock(clock, [fact]) is None:
-            return []
+        if (not content.startswith(("这桌", "那桌"))
+                or (fact is not None and _seat_fact_for_clock(clock, [fact]) is None)):
+            return False
     if content.startswith(("这桌", "那桌")):
         content = content[2:].lstrip()
         if clock is not None and (heading := _OWN_SEAT_LOOKUP_HEADING.match(content)):
             game_type, smoke, stake = heading.group("game_type", "smoke", "stake")
             # 带明确桌况的陈述只沿用同一时间、玩法及已核实附文，不把另一张类似桌接进来。
-            if (_SEAT_GAME_TYPES.get(game_type) != _SEAT_GAME_TYPES.get(str(fact.get("game_type")))
+            if fact is not None and (
+                    _SEAT_GAME_TYPES.get(game_type) != _SEAT_GAME_TYPES.get(str(fact.get("game_type")))
                     or (smoke and {"无烟": "no_smoking", "有烟": "smoking"}[smoke] != fact.get("smoke_preference"))
                     or (stake and unicodedata.normalize("NFKC", str(fact.get("stake_label"))).strip() != stake.strip())):
-                return []
+                return False
             content = content[heading.end():]
     claim = _CURRENT_OWN_SEAT_DECLARATION.match(content)
-    if not claim or re.match(r"\s*[,]\s*(?:对吗|是不是|还是|是吗|对不对)", content[claim.end():]):
+    return bool(claim and not re.match(r"\s*[,]\s*(?:对吗|是不是|还是|是吗|对不对)", content[claim.end():]))
+
+
+def customer_visible_own_seat_violations(text: str, fact: dict[str, object] | None) -> list[str]:
+    """只拦明确把本人说成同桌占席的断言，匿名余位、询问与可能参加交给原合同。"""
+    if not fact or fact.get("participation_already_recorded") is not False:
         return []
-    return ["seat_claim.customer_membership_unverified"]
+    return ["seat_claim.customer_membership_unverified"] if _current_own_seat_declaration(text, fact) else []
+
+
+_TABLE_SMOKE_DECLARATION = re.compile(
+    r"^(?:(?:好|行|嗯|可以)[,、]\s*)?(?:(?:这桌|那桌|本桌)\s*)?(?:烟况|烟)\s*"
+    r"(?:就|按|是)?\s*(?P<policy>不限|都行|都可以|无烟|有烟|可以抽烟|不许抽烟)(?:了|来|处理)?"
+    r"(?=\s*[,。!;\n]|\s*$)"
+)
+_TABLE_SMOKE_VALUES = {"不限": "any", "都行": "any", "都可以": "any", "无烟": "no_smoking",
+                       "不许抽烟": "no_smoking", "有烟": "smoking", "可以抽烟": "smoking"}
+
+
+def customer_visible_table_smoke_violations(text: str, fact: dict[str, object] | None) -> list[str]:
+    """只核对已占席且唯一绑定原桌的明确烟况陈述，疑问、条件及引用仍交由语义审查。"""
+    if not fact or fact.get("participation_already_recorded") is not True:
+        return []
+    content = unicodedata.normalize("NFKC", text.strip())
+    if _SEAT_CLAIM_QUOTE_MARKS.intersection(content):
+        return []
+    claim = _TABLE_SMOKE_DECLARATION.match(content)
+    if not claim or re.match(r"\s*[,;]\s*(?:还是|是吗|对吗|是不是|你看)", content[claim.end():]):
+        return []
+    if _TABLE_SMOKE_VALUES[claim["policy"]] != fact.get("smoke_preference"):
+        return ["table_smoke.current_table_mismatch"]
+    return []
 
 
 _TABLE_DURATION_FIT_DECLARATION = re.compile(
@@ -553,6 +732,79 @@ def customer_visible_table_start_violations(text: str, facts: list[dict[str, obj
     return ["game_start.current_table_not_started"] if bound_by_clock or bound_by_reference else []
 
 
+def customer_visible_fixed_opening_mode_violations(text: str, fact: dict[str, object] | None) -> list[str]:
+    """对唯一绑定的原定开场拦无钟点的人齐即开断言，保留原约定下的等待和协商。"""
+    if not fact or fact.get("start_time_kind") != "scheduled" or not fact.get("planned_start_at"):
+        return []
+    content = unicodedata.normalize("NFKC", text).strip()
+    if _SEAT_CLAIM_QUOTE_MARKS.intersection(content):
+        return []
+    if any(not _START_CLAIM_OTHER_SCOPE.search(content, 0, claim.start())
+           for claim in _UNQUALIFIED_FULL_TABLE_OPENING.finditer(content)):
+        return ["game_start.fixed_table_opening_mode_conflict"]
+    return []
+
+
+# 只识别回复开头明确陈述正在凑人的桌况。未登记、独立追问和人齐开条件是不同事实。
+_CURRENT_RECRUITING_DECLARATION = re.compile(
+    rf"^(?:(?:这|本)(?:桌|局)\s*)?(?:还没(?:有)?凑齐|{_SEAT_FORMING_STATUS})\s*(?=[,.。;!\n]|$)"
+)
+
+
+_CURRENT_TABLE_OCCUPANCY_DECLARATION = re.compile(
+    rf"^(?:这|本)(?:桌|局)\s*(?:目前|现在)\s*(?:有|只有)?\s*[一二两三四1-4]\s*{_SEAT_PEOPLE_UNIT}"
+    r"\s*(?=[,.。;!\n]|$)"
+)
+
+
+def customer_visible_current_recruiting_declaration(text: str) -> bool:
+    """识别已注册桌的明确招募或已占席声明，是否有对应桌由调用方核验。"""
+    content = unicodedata.normalize("NFKC", text).strip()
+    if _SEAT_CLAIM_QUOTE_MARKS.intersection(content) or _SEAT_REPLY_SCOPE_BREAK.search(content):
+        return False
+    # 完全没有可信桌来源时，声称本人已经占席同样是在声称本桌存在并有正式席位。
+    if _current_own_seat_declaration(content):
+        return True
+    claim = _CURRENT_RECRUITING_DECLARATION.match(content)
+    if claim is None and not re.match(r"[^.。;!\n?]*\?", content):
+        # 数字只适用于开头这桌的独立肯定陈述。后跟问号的复合句不据此拦截。
+        claim = _CURRENT_TABLE_OCCUPANCY_DECLARATION.match(content)
+    return claim is not None and not re.match(
+        r"[,;]\s*(?:对吗|是吗|对不对|是不是|还是|吧|就|再|才)", content[claim.end():],
+    )
+
+
+# 稳定规则 table_readiness.unverified_arrival_play 仅核对已绑定本人席位、仍缺人的桌。
+# 无条件的到店即开是当前可打承诺。是否已坐下、疑问、条件、转载及另桌留给语义审查。
+_ARRIVAL_PLAY_DECLARATION = re.compile(
+    r"(?:^|[,。;!\n])\s*(?:(?:这|那|该)(?:桌|局)\s*[,、]?\s*)?"
+    r"(?:(?:你们?|您)\s*)?(?:一?到(?:了|店|场|这边)?|过来(?:了)?|来店)\s*[,、]?\s*"
+    r"(?:就\s*(?:能|可以)?\s*(?:直接)?|(?:能|可以)?\s*直接)\s*"
+    r"(?:上桌|开打|开局|开场|开始打|打牌|打)(?:了)?\s*(?=[,。;!\n]|$)"
+)
+_ARRIVAL_PLAY_CONDITION = re.compile(
+    r"(?:等|待|须等|得等)\s*(?:桌上)?(?:人(?:都)?到?齐|(?:四人|四位)(?:都)?到齐|凑齐)"
+    r"|(?:人(?:都)?到?齐|(?:四人|四位)(?:都)?到齐|凑齐)了?\s*[,、]?\s*(?:再|才能|之后)"
+)
+
+
+def customer_visible_arrival_play_violations(text: str, fact: dict[str, object] | None) -> list[str]:
+    """同桌已占席但仍缺人时，拦面向本人无条件保证到店就能开打的陈述。"""
+    if (not fact or fact.get("participation_already_recorded") is not True
+            or fact.get("status") not in {"forming", "inviting"}
+            or type(fact.get("remaining_seats")) is not int or fact["remaining_seats"] <= 0
+            or "actual_started_at" not in fact or fact["actual_started_at"] is not None):
+        return []
+    content = unicodedata.normalize("NFKC", text.strip())
+    if (_SEAT_CLAIM_QUOTE_MARKS.intersection(content) or _SEAT_REPLY_SCOPE_BREAK.search(content)
+            or _ARRIVAL_PLAY_CONDITION.search(content)):
+        return []
+    claim = _ARRIVAL_PLAY_DECLARATION.search(content)
+    if claim is None or re.match(r"[,;]\s*(?:对吗|是吗|是不是|还是)", content[claim.end():]):
+        return []
+    return ["table_readiness.unverified_arrival_play"]
+
+
 def _current_listed_seat_declarations(
     statements: list[str], *, question: bool,
 ) -> tuple[list[tuple[re.Match[str], str | None]], list[list[int]]] | None:
@@ -594,7 +846,7 @@ def _current_listed_seat_declarations(
         declaration = _current_seat_declaration(row, question=False, listed=True)
         if declaration is None:
             return None
-        clock, remaining, row_type = declaration
+        clock, remaining, row_type, _ = declaration
         row_counts = shared_counts if remaining is None else [*shared_counts, remaining]
         if clock is None or not row_counts or (game_type is not None and row_type is not None and game_type != row_type):
             return None
@@ -671,7 +923,7 @@ def _current_collective_seat_declaration(
 
 def _verified_listed_seats(
     tables: list[tuple[re.Match[str] | None, str | None]], declared_counts: list[list[int]],
-    facts: list[dict[str, object]], span: tuple[int, int],
+    facts: list[dict[str, object]], span: tuple[int, int], *, after_join: bool = False,
 ) -> list[VerifiedSeatClaim]:
     """各行绑定到可核验的同桌席位；并列声明有歧义、缺余位或重复指代时整组不采信。"""
     verified: list[VerifiedSeatClaim] = []
@@ -688,8 +940,13 @@ def _verified_listed_seats(
         game_ids.add(game_id)
         start_at = fact.get("planned_start_at")
         claimed, remaining, seats_total = seat_counts
+        if after_join:
+            projected = fact.get("remaining_seats_after_join")
+            if type(projected) is not int or projected < 0 or projected != remaining - 1:
+                return []
+            claimed, remaining = claimed + 1, projected
         for declared in dict.fromkeys(counts):
-            verified.append({
+            verified_claim: VerifiedSeatClaim = {
                 "game_id": game_id,
                 "planned_start_at": start_at if isinstance(start_at, str) else None,
                 "source_span": span,
@@ -699,7 +956,10 @@ def _verified_listed_seats(
                 "actual_claimed_seats": claimed,
                 "actual_remaining_seats": remaining,
                 "consistent": declared == remaining,
-            })
+            }
+            if after_join:
+                verified_claim["claim_scope"] = "after_this_customer_joins"
+            verified.append(verified_claim)
     return verified
 
 
@@ -720,13 +980,22 @@ def _verified_seat_counts(fact: dict[str, object], game_type: str | None) -> tup
 
 def _current_seat_declaration(
     text: str, *, question: bool, listed: bool = False,
-) -> tuple[re.Match[str] | None, int | None, str | None] | None:
+) -> tuple[re.Match[str] | None, int | None, str | None, int | None] | None:
     """提取明确当前桌况；逐行列举也可只报钟点与已知附文，再与共用余位合并。"""
     lead, *fields = (field.strip() for field in re.split(r"[,、]", text.strip().rstrip(".")))
+    if not listed and _SEAT_SINGLE_ANNOUNCEMENT.fullmatch(lead):
+        return _single_announced_seat_declaration(fields, question=question)
     clock = _SEAT_CLAIM_CLOCK.match(lead)
     game_type = None
     if clock is None:
-        label = lead if _SEAT_LABEL_PATTERN.fullmatch(lead) else None
+        if reference := _SEAT_TABLE_REFERENCE.match(lead):
+            lead = lead[reference.end():]
+            # 明确指向同桌的凑人状态可以紧接当前余席。条件式和别桌仍需独立理解。
+            if fields and (not lead or re.fullmatch(_SEAT_FORMING_STATUS, lead)):
+                lead, *fields = fields
+        declared = _SEAT_CURRENT_LABEL.fullmatch(lead)
+        missing = _SEAT_CURRENT_REMAINING.fullmatch(lead)
+        label = declared["label"] if declared else missing["count"] if missing else None
     else:
         heading = _SEAT_CLAIM_HEADING.fullmatch(lead[clock.end():].strip())
         if heading is None:
@@ -737,6 +1006,9 @@ def _current_seat_declaration(
             for index, field in enumerate(fields):
                 if declared := _SEAT_CURRENT_LABEL.fullmatch(field):
                     label, fields = declared["label"], fields[index + 1:]
+                    break
+                if not listed and (missing := _SEAT_CURRENT_REMAINING.fullmatch(field)):
+                    label, fields = missing["count"], fields[index + 1:]
                     break
                 field_type = _SEAT_GAME_TYPES.get(field)
                 if field_type is not None:
@@ -749,9 +1021,28 @@ def _current_seat_declaration(
         fields = []
     if label is None and not (listed and clock is not None):
         return None
+    after_join = None
+    if not listed and fields and (conditional := _SEAT_REMAINING_IF_JOINED.fullmatch(fields[0])):
+        after_join = _REMAINING_BY_SEAT_LABEL[conditional["count"]]
+        fields = fields[1:]
     if (fields or question) and not (len(fields) == 1 and _SEAT_CLAIM_INVITE.fullmatch(fields[0])):
         return None
-    return clock, _REMAINING_BY_SEAT_LABEL.get(label), game_type
+    return clock, _REMAINING_BY_SEAT_LABEL.get(label), game_type, after_join
+
+
+def _single_announced_seat_declaration(
+    fields: list[str], *, question: bool,
+) -> tuple[re.Match[str], int, str, None] | None:
+    """只认单桌公告的紧邻开场、档位玩法与人数，尾部仅容许时长尚未约定。"""
+    if question or len(fields) not in (3, 4) or (len(fields) == 4 and not _SEAT_UNSET_DURATION.fullmatch(fields[3])):
+        return None
+    opening, stake_game, occupancy = fields[:3]
+    clock = _SEAT_CLAIM_CLOCK.match(opening)
+    game = _SEAT_ANNOUNCED_STAKE_GAME.fullmatch(stake_game)
+    seat = _SEAT_CURRENT_LABEL.fullmatch(occupancy)
+    if clock is None or not re.fullmatch(_SEAT_LIST_OPEN, opening[clock.end():].strip()) or game is None or seat is None:
+        return None
+    return clock, _REMAINING_BY_SEAT_LABEL[seat["label"]], _SEAT_GAME_TYPES[game["game_type"]], None
 
 
 def _seat_fact_for_clock(
@@ -771,6 +1062,9 @@ def _seat_fact_for_clock(
         minute = {"半": 30, "一刻": 15, "三刻": 45}.get(
             clock["part"], int(clock["spoken_minute"] or clock["bare_minute"] or 0),
         )
+        if raw_minute := clock["han_minute"]:
+            tens, ones = raw_minute.split("十")
+            minute = 10 * _SEAT_HOUR_LABELS.get(tens, 1) + _SEAT_HOUR_LABELS.get(ones, 0)
         # 没有上下午限定时，七点及十二点都可能对应相隔半天的两个钟点。
         hours = {hour, (hour + 12) % 24} if day_part is None and 1 <= hour <= 12 else {hour}
         if day_part == "晚上" and hour == 12:

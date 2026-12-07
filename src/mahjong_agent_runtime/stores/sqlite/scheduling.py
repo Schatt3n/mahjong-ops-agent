@@ -7,7 +7,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
-from ...late_arrival import plan_late_arrival_decision, plan_late_arrival_request
+from ...late_arrival import plan_late_arrival_decision, plan_late_arrival_request, plan_table_eta_reminder
 from ...models import (
     DEFAULT_TZ,
     Game,
@@ -249,6 +249,20 @@ class SQLiteSchedulingStoreMixin:
                     self._append_transition(transition)
             return questions, changes
 
+    def ensure_table_eta_reminder(
+        self, *, game_id: str, arrival_at: datetime, condition: str, sender_id: str, conversation_id: str,
+        trace_id: str, at: datetime,
+    ) -> tuple[ScheduledAgentTask, list[StateTransition]]:
+        """在同一写事务内验证原桌、本人和替换链，再写入独立提醒。"""
+        with self._write_transaction():
+            task, changes = plan_table_eta_reminder(self, game_id=game_id, arrival_at=arrival_at, condition=condition,
+                sender_id=sender_id, conversation_id=conversation_id, trace_id=trace_id, at=at)
+            if changes:
+                self._save_scheduled_agent_task(task)
+                for transition in changes:
+                    self._append_transition(transition)
+            return task, changes
+
     def resolve_late_arrival_question(
         self, task_id: str, *, sender_id: str, conversation_id: str, decision: str,
         evidence_message_id: str, trace_id: str, at: datetime,
@@ -265,6 +279,95 @@ class SQLiteSchedulingStoreMixin:
                 for transition in changes:
                     self._append_transition(transition)
             return saved, changes, status
+
+    def ensure_smoke_request(self, **kwargs) -> tuple[dict, list[StateTransition]]:
+        """锁内核对烟况征询，从同一次事务保存问题及回告责任。"""
+        from ...group_chat.smoke_confirmation import plan_smoke_request
+
+        with self._write_transaction():
+            tasks, changes, result = plan_smoke_request(self, **kwargs)
+            for task in tasks:
+                self._save_scheduled_agent_task(task)
+            for transition in changes:
+                self._append_transition(transition)
+            return result, changes
+
+    def ensure_table_condition_questions(self, **kwargs) -> tuple[list[ScheduledAgentTask], list[StateTransition]]:
+        """原子记录本次问话或落实同版已获全部同意的本人确认。"""
+        from ...domains.table_condition_negotiation import plan_table_condition_request
+
+        with self._write_transaction():
+            tasks, changes, update, patch = plan_table_condition_request(self, **kwargs)
+            additional = []
+            if update is not None:
+                additional = self._commit_table_condition_join_in_transaction(
+                    update, patch, trace_id=kwargs["trace_id"], at=kwargs["at"],
+                )
+                self._save_scheduled_agent_task(update)
+            if changes:
+                if update is None:
+                    for task in tasks:
+                        self._save_scheduled_agent_task(task)
+                for transition in changes:
+                    self._append_transition(transition)
+            return tasks, [*additional, *changes]
+
+    def resolve_table_condition_question(
+        self, task_id: str, **kwargs,
+    ) -> tuple[ScheduledAgentTask, list[StateTransition], str]:
+        """在同一事务确认最后一票、改变同桌条件、占一席和保存回告。"""
+        from ...domains.table_condition_negotiation import plan_table_condition_decision
+
+        with self._write_transaction():
+            saved, update, changes, status, patch = plan_table_condition_decision(self, task_id, **kwargs)
+            additional = self._commit_table_condition_join_in_transaction(
+                update, patch, trace_id=kwargs["trace_id"], at=kwargs["at"],
+            ) if patch is not None else []
+            if changes:
+                self._save_scheduled_agent_task(saved)
+                if update is not None:
+                    self._save_scheduled_agent_task(update)
+                for transition in changes:
+                    self._append_transition(transition)
+            return saved, [*additional, *changes], status
+
+    def _commit_table_condition_join_in_transaction(self, update, patch, *, trace_id, at):
+        """共用当前事务的规则更新、占席和看板安排，避免另一条业务路径略过不变量。"""
+        from ...domains.table_condition_negotiation import applied_table_condition_terms
+
+        _, requirement = self._update_game_requirement_in_transaction(game_id=update.aggregate_id,
+            requirement_patch=patch, reason="table_condition_unanimous", trace_id=trace_id)
+        # 申请人由同事务保存的协商结果回告覆盖，其他同桌者照常收到成局通知。
+        game, joined = self._record_candidate_reply_in_transaction(game_id=update.aggregate_id,
+            customer_id=update.subject_id, display_name=update.subject_name, status="confirmed", seat_count=1,
+            trace_id=trace_id, schedule_full_table_notice=True, full_table_notice_for_joiner=False)
+        self._ensure_game_board_arrangement_in_transaction(game.game_id, trace_id=trace_id, at=at, urgent=True)
+        update.payload["accepted_conditions"] = applied_table_condition_terms(game)
+        return [requirement, *joined]
+
+    def cancel_table_condition_proposal(self, proposal_id, **kwargs):
+        """在同一事务中撤销本人申请及其未完成的交付义务。"""
+        from ...domains.table_condition_negotiation import plan_table_condition_cancellation
+
+        with self._write_transaction():
+            proposal, tasks, changes = plan_table_condition_cancellation(self, proposal_id, **kwargs)
+            for task in tasks:
+                self._save_scheduled_agent_task(task)
+            for transition in changes:
+                self._append_transition(transition)
+            return proposal, changes
+
+    def resolve_smoke_question(self, **kwargs) -> tuple[dict, list[StateTransition]]:
+        """原子登记本人已送达问题的回答，必要时按同次征询唤醒回告。"""
+        from ...group_chat.smoke_confirmation import plan_smoke_answer
+
+        with self._write_transaction():
+            tasks, changes, result = plan_smoke_answer(self, **kwargs)
+            for task in tasks:
+                self._save_scheduled_agent_task(task)
+            for transition in changes:
+                self._append_transition(transition)
+            return result, changes
 
     def ensure_game_recruitment_task(
         self,
@@ -637,6 +740,30 @@ class SQLiteSchedulingStoreMixin:
                 task.status.value, "scheduled_agent_task_deferred", trace_id)
             self._append_transition(transition)
             return task, transition
+
+    def handoff_scheduled_task_to_owner(self, task_id: str, **kwargs) -> bool:
+        """在数据库中原子停止当前领取与创建店家待办，保留原业务键。"""
+        return self._apply_scheduled_owner_task_change(task_id, "apply_owner_handoff", kwargs)
+
+    def acknowledge_scheduled_owner_task(self, task_id: str, *, trace_id: str) -> bool:
+        """确认店家已接手，不创建或修改客户消息的送达记录。"""
+        return self._apply_scheduled_owner_task_change(task_id, "apply_owner_acknowledgement", {"trace_id": trace_id})
+
+    def _apply_scheduled_owner_task_change(self, task_id: str, method: str, kwargs: dict) -> bool:
+        """锁内按最新任务状态判断，避免旧调度任务完成覆盖店家接手。"""
+        with self._write_transaction():
+            row = self._connection.execute(
+                "SELECT payload FROM runtime_scheduled_agent_tasks WHERE task_id = ?", (task_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            task = _scheduled_agent_task_from_payload(_loads(row["payload"]))
+            transition = getattr(task, method)(**kwargs)
+            if transition is None:
+                return False
+            self._save_scheduled_agent_task(task)
+            self._append_transition(transition)
+            return True
 
     def save_follow_up_task(self, task: ScheduledAgentTask, *, trace_id: str) -> list[StateTransition]:
         """事务内替换同一目标的复查；取消与新建一并提交，防止重复或丢失唤醒。"""

@@ -114,7 +114,7 @@ def test_finished_morning_task_is_excluded_from_afternoon_context(tmp_path: Path
             notes="已审核的长期关系约束",
         )
     )
-    morning_context, morning_memory, _ = seed_finished_morning_task(
+    morning_context, morning_memory, old_game = seed_finished_morning_task(
         store,
         conversation_id=conversation_id,
         customer_id=customer_id,
@@ -142,6 +142,10 @@ def test_finished_morning_task_is_excluded_from_afternoon_context(tmp_path: Path
     assert [item["content"] for item in built.payload["recent_conversation"]] == ["下午再帮我组一场"]
     assert built.payload["conversation_checkpoint"] is None
     assert built.payload["task_memories"] == []
+    assert built.payload["recent_own_closed_games"][0]["game_id"] == old_game.game_id
+    assert "旧结果不沿用" in built.payload["historical_game_status_contract"]
+    assert built.payload["active_game_visible_summaries"] == []
+    assert built.payload["sender_active_game_memberships"] == []
     assert built.payload["active_games"] == []
     assert built.payload["task_context_window"]["task_context_id"] == prepared.context.task_context_id
     assert built.payload["sender_profile"]["preferred_stakes"] == ["0.5"]
@@ -185,6 +189,91 @@ def test_expiration_at_new_task_boundary_does_not_reset_followup(tmp_path: Path,
     assert not continued.reset_applied
     assert continued.context.task_context_id == day_two.context.task_context_id
     assert [turn["content"] for turn in built.payload["recent_conversation"]] == [opening.text, followup.text]
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_historical_game_status_supports_original_private_progress_without_active_inventory(tmp_path: Path, backend: str) -> None:
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "historical-progress.sqlite3")
+    manager = TaskContextManager(store)
+    earlier = now().replace(hour=19, minute=0, second=0, microsecond=0)
+    conversation_id = "private:organizer"
+    with using_clock(lambda: earlier):
+        source = UserMessage(conversation_id, "organizer", "顾客", "晚上帮我组一桌", message_id="start", sent_at=earlier)
+        manager.prepare(source, trace_id="create")
+        store.append_user_turn(source, "create")
+        game, _ = store.create_game(
+            conversation_id=conversation_id, organizer_id="organizer", organizer_name="不公开的备注",
+            requirement={"game_type": "sichuan_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+                         "start_time_kind": "asap_when_full", "internal_note": "私下备注"},
+            known_players=[{"customer_id": "other", "display_name": "不应披露的人名"}],
+            trace_id="create",
+        )
+    next_day = earlier + timedelta(hours=16)
+    messages = [
+        UserMessage(conversation_id, "organizer", "顾客", "昨天那桌凑起来了吗", message_id="first", sent_at=next_day),
+        UserMessage(conversation_id, "organizer", "顾客", "就是我自己找你组的", message_id="followup",
+                    sent_at=next_day + timedelta(minutes=2)),
+    ]
+    for message in messages:
+        with using_clock(lambda: message.sent_at):
+            manager.prepare(message, trace_id=message.message_id)
+            store.append_user_turn(message, message.message_id)
+            built = AgentContextBuilder(store, ToolGateway(store)).build(message, trace_id=message.message_id)
+            assert store.search_current_games({"game_type": "sichuan_mahjong"}) == []
+        closed, = built.payload["recent_own_closed_games"]
+        assert (closed["game_id"], closed["status"], closed["closed_reason"]) == (
+            game.game_id, "cancelled", "expired_without_full_table",
+        )
+        assert closed["public_requirement"]["game_type"] == "sichuan_mahjong"
+        assert closed["public_requirement"]["smoke_preference"] == "no_smoking"
+        assert not {"needed_seats", "seat_format", "known_player_count", "internal_note"} & closed["public_requirement"].keys()
+        assert "不应披露的人名" not in json.dumps(closed, ensure_ascii=False)
+        assert built.payload["active_games"] == []
+        review = build_reply_self_review_payload(
+            message=message, action=AgentAction(goal="回答昨日牌局", objective_status="completed",
+                                                reasoning_summary="", reply_to_user="昨天那桌没凑齐，已经结束了。"),
+            review_items=[{"recipient_id": "organizer", "text": "昨天那桌没凑齐，已经结束了。"}],
+            context_payload=built.payload, review_scope="reply_to_user",
+        )
+        assert review["recent_own_closed_games"] == [closed]
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_historical_game_status_is_private_and_bound_to_same_organizer_and_conversation(tmp_path: Path, backend: str) -> None:
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "historical-scope.sqlite3")
+    earlier = now() - timedelta(hours=13)
+    with using_clock(lambda: earlier):
+        game, _ = store.create_game(
+            conversation_id="private:first", organizer_id="first", organizer_name="顾客",
+            requirement={"game_type": "sichuan_mahjong", "start_time_kind": "asap_when_full"},
+            known_players=[{"customer_id": "second", "display_name": "同桌"}], trace_id="create",
+        )
+    at = earlier + timedelta(hours=14)
+    builder = AgentContextBuilder(store, ToolGateway(store))
+    scenarios = [
+        ("private:first", "second", {}),
+        ("private:other", "first", {}),
+        ("private:first", "first", {"source": "group"}),
+        ("private:first", "first", {"source": "group", "room_id": "room"}),
+        ("private:first", "first", {"internal_event": True}),
+    ]
+    for conversation_id, sender, metadata in scenarios:
+        message = UserMessage(conversation_id, sender, "顾客", "昨天那桌呢", sent_at=at, metadata=metadata)
+        with using_clock(lambda: at):
+            built = builder.build(message, trace_id="check-scope")
+        assert "recent_own_closed_games" not in built.payload
+        assert "historical_game_status_contract" not in built.payload
+    assert store.require_game(game.game_id).closed_reason == "expired_without_full_table"
+    private = UserMessage("private:first", "first", "顾客", "昨天那桌呢", sent_at=at)
+    with using_clock(lambda: at):
+        built = builder.build(private, trace_id="check-review-scope")
+    review = build_reply_self_review_payload(
+        message=private, action=AgentAction(goal="回答当前来话", objective_status="completed",
+                                            reasoning_summary="", reply_to_user="你好"),
+        review_items=[{"recipient_id": "second", "text": "你好"}],
+        context_payload=built.payload, review_scope="reply_to_user",
+    )
+    assert "recent_own_closed_games" not in review
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])

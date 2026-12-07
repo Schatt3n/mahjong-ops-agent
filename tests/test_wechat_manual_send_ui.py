@@ -94,7 +94,7 @@ function fireTimers(){
   queued.forEach(callback=>callback());
 }
 function fetch(url, options){
-  assert.match(url, /^\/api\/wechat\//, '测试不允许访问真实网络');
+  assert.match(url, /^\/api\/(?:wechat\/|table-group\/(?:bind|confirm-departure)$)/, '测试不允许访问真实网络');
   return new Promise((resolve,reject) => requests.push({url,options,resolve,reject}));
 }
 function respond(request, body, status=200){
@@ -193,6 +193,53 @@ sessionStorage.setItem(key,'另一条试运行草稿');
 restoreTrialDraft();
 assert.equal(wechatText.value,'老板已有草稿');
 assert.equal(sessionStorage.getItem(key),null);
+""")
+
+
+def test_owner_group_departure_confirmation_keeps_same_request_on_transport_failure():
+    """老板明确选择已登记顾客，网络失败重试仍沿用同一凭证，回执区分已退席和待私聊。"""
+    _run_console_case(r"""
+globalThis.Option = class{
+  constructor(label,value){Object.assign(this,{label,value});}
+};
+const controls = Object.fromEntries([
+  'tableGroupDialog','tableGroupForm','tableGroupTitle','tableGroupHelp',
+  'tableGroupChoiceLabel','tableGroupStatus','tableGroupOutput',
+].map(id=>[id,new Element()]));
+document.getElementById = id=>controls[id];
+const form = controls.tableGroupForm, dialog = controls.tableGroupDialog;
+const selection = new Element(), submit = new Element();
+selection.replaceChildren = (...options)=>{selection.children = options;};
+form.elements={namedItem: name=>{assert.equal(name,'choice');return selection;}};
+form.querySelector = ()=>submit;
+form.closest = ()=>dialog;
+loadState = async()=>true;
+const binding = {game_id:'game-exact',room_id:'table-room@chatroom',label:'今晚一桌',
+                 customers:[{customer_id:'first-exact',label:'小李'},{customer_id:'second-exact',label:'小胡'}]};
+const row = renderTableGroup(binding);
+assert.equal(row.children[1].textContent,'确认顾客主动退群');
+row.children[1].dispatchEvent(new Event('click'));
+assert.equal(dialog.open,true);
+assert.match(controls.tableGroupHelp.textContent,/且还没有重新加入/);
+assert.deepEqual(selection.children.map(option=>option.value),['','first-exact','second-exact']);
+selection.value = 'second-exact';
+const event = {preventDefault(){},currentTarget:form};
+const firstAttempt = submitTableGroupAction(event);
+assert.equal(submit.disabled,true);
+assert.equal(requests[0].url,'/api/table-group/confirm-departure');
+const firstRequest = JSON.parse(requests[0].options.body);
+assert.deepEqual(firstRequest,{game_id:'game-exact',room_id:'table-room@chatroom',
+                               customer_id:'second-exact',request_id:form.dataset.requestId});
+requests[0].reject(new Error('offline'));
+await firstAttempt;
+assert.equal(dialog.open,true);
+assert.match(controls.tableGroupStatus.textContent,/重试同一次操作/);
+const retry = submitTableGroupAction(event);
+assert.deepEqual(JSON.parse(requests[1].options.body),firstRequest);
+respond(requests[1],{ok:true,outcome:'seat_released',follow_up:'scheduled'});
+await retry;
+assert.equal(dialog.open,false);
+assert.equal(controls.tableGroupOutput.textContent,'已释放该顾客本人席位。已安排私聊询问。');
 """)
 
 

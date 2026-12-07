@@ -27,13 +27,21 @@ AT = datetime.fromisoformat("2026-11-25T19:37:00+08:00")
     ("other_game_offer", False), ("other_guest_offer", False), ("quoted_sent_invite", True),
     ("quoted_pending_invite", False), ("quoted_other_conversation", False), ("quoted_changed_invite", False),
     ("newer_other_game_offer", False), ("gate_to_store_join", False), ("gate_to_store_reply", False),
+    ("floating_direct", True), ("floating_hard_deadline", False), ("floating_conditional_ask", False),
+    ("floating_first_inquiry", False),
 ])
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 def test_unknown_table_duration_preflight_protects_real_seat_write(tmp_path, monkeypatch, mode, expected, backend):
     """未知条件、错误来源和桌况变化无副作用，合法本人占席仍经原网关和 Store。"""
     store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "seats.sqlite3")
     with using_clock(lambda: AT):
-        requirement = {"game_type": "hangzhou_mahjong", "stake": "1", "planned_start_at": "2026-11-25T20:45:00+08:00"}
+        floating = mode.startswith("floating_")
+        requirement = {"game_type": "hangzhou_mahjong"}
+        if floating:
+            requirement.update(start_time_kind="asap_when_full", stake_range={"min": 0.5, "max": 1.5},
+                               smoke_preference="no_smoking")
+        else:
+            requirement.update(stake="1", planned_start_at="2026-11-25T20:45:00+08:00")
         if mode == "known_duration":
             requirement["duration_hours"] = 2
         game, _ = store.create_game(conversation_id="guest-thread", organizer_id="host", organizer_name="发起人",
@@ -76,6 +84,11 @@ def test_unknown_table_duration_preflight_protects_real_seat_write(tmp_path, mon
                 store.update_game_requirement(game_id=game.game_id,
                     requirement_patch={"planned_start_at": "2026-11-25T21:00:00+08:00"},
                     reason="邀约发出后改期", trace_id="invite-changed")
+        elif mode == "floating_first_inquiry":
+            pass
+        elif floating:
+            store.append_assistant_turn("guest-thread", "杭麻无烟，0.5到1.5，人齐开，几点开和打多久还没定。你要按这条件打我帮你加。",
+                                        "offer", metadata={"delivery_status": "delivered"})
         else:
             store.append_assistant_turn("guest-thread", "20:45这桌几点结束还没定。你能打到几点？", "offer",
                                        metadata={"delivery_status": "delivered"})
@@ -91,13 +104,22 @@ def test_unknown_table_duration_preflight_protects_real_seat_write(tmp_path, mon
                 self.calls.append((payload, timeout_seconds))
                 assert payload["agreed_duration_hours"] is None
                 assert "00:45" not in messages[-1]["content"]
+                if floating:
+                    assert payload["table"]["planned_start_at"] is None
+                    assert payload["table"]["terms"]["start_time_kind"] == "asap_when_full"
+                    if mode == "floating_first_inquiry":
+                        assert all(row["speaker"] == "customer" for row in payload["conversation"])
+                    else:
+                        assert payload["conversation"][-2]["verified_same_table_offer"] is False
+                    assert "报名登记不代表已定开场" in messages[0]["content"]
+                    assert "没有实际接受整桌现行条件" in messages[0]["content"]
                 if mode == "transport_failure":
                     raise TimeoutError("simulated reviewer deadline")
                 if mode == "changed_while_reviewing":
                     store.update_game_requirement(game_id=game.game_id,
                         requirement_patch={"planned_start_at": "2026-11-25T21:00:00+08:00"},
                         reason="测试中改期开场", trace_id="change-during-review")
-                if mode == "conditional":
+                if mode in ("conditional", "floating_conditional_ask", "floating_first_inquiry"):
                     return '{"scope":"unconfirmed","customer_ref":null,"shop_offer_ref":null}'
                 customer_ref = next(row["ref"] for row in payload["conversation"] if row.get("current"))
                 if accepting:
@@ -106,7 +128,12 @@ def test_unknown_table_duration_preflight_protects_real_seat_write(tmp_path, mon
                     return json.dumps({"scope": "accept_delivered_offer", "customer_ref": customer_ref, "shop_offer_ref": 1})
                 return json.dumps({"scope": "direct_now", "customer_ref": customer_ref, "shop_offer_ref": None})
 
-        body = ("行。" if accepting else
+        body = ("老板，那我加吧，0.5到1.5的也行，七点半到，打到十点来钟" if mode == "floating_direct" else
+                "老板，给我留位吧，但我最晚只能打到十点，能先走才留。" if mode == "floating_hard_deadline" else
+                "那这桌人齐大概几点能开 我打到十点半 行的话留我一个" if mode == "floating_conditional_ask" else
+                "老板，今晚还差人凑的那桌杭麻，0.5到1块的无烟，现在能加我一个吗？我最早七点半到，打到十点来钟"
+                if mode == "floating_first_inquiry" else
+                "行。" if accepting else
                 "我只能待到十一点，时间合适才给我留一位。" if mode in ("conditional", "known_duration") else
                 "先给我留一位吧，顺便问一下几点散？")
         name = "record_candidate_reply" if mode in ("conditional", "gate_to_store_reply") else "join_game"
@@ -143,21 +170,72 @@ def test_unknown_table_duration_preflight_protects_real_seat_write(tmp_path, mon
             assert reviewer.calls[0][1] <= 20
         if not expected:
             assert "未占席" in tool.error
+            assert not tool.state_transitions
+            if mode in ("conditional", "floating_hard_deadline"):
+                assert tool.result["validation_error"]["code"] == "participation_departure_requires_confirmation"
+            else:
+                assert tool.result["validation_error"] == {
+                    "code": "participation_terms_changed", "scope": "participate", "game_id": game.game_id,
+                    "message": tool.error,
+                }
         if mode.startswith("gate_to_store_"):
-            assert tool.result["validation_error"]["code"] == "participation_terms_changed"
             assert store.require_game(game.game_id).planned_start_at.isoformat() == "2026-11-25T21:00:00+08:00"
 
 
 @pytest.mark.parametrize("reply_review_enabled", [False, True])
 def test_http_runtime_keeps_separate_write_preflight_independent_of_reply_review(reply_review_enabled):
-    """切换对客话术审查不会撤掉真正模型链路的写授权检查。"""
-    main = OpenAICompatibleAgentClient(AgentLLMConfig(api_key="local-test", model="test", base_url="http://localhost"))
+    """话术审查开关不影响各独立核验，只有开场核验使用更高的输出额度。"""
+    main = OpenAICompatibleAgentClient(AgentLLMConfig(
+        api_key="local-test", model="test", base_url="http://localhost",
+        max_tokens=16384, thinking_mode="enabled", reasoning_effort="low",
+    ))
     runtime = AgentRuntime(llm_client=main, reply_self_review_enabled=reply_review_enabled)
-    actual = runtime.tool_execution_service.participation_authorization_client
+    service = runtime.tool_execution_service
+    actual = service.participation_authorization_client
     assert isinstance(actual, OpenAICompatibleAgentClient)
     assert actual is not main and actual is not runtime.creation_authorization_client
     assert actual.config.temperature == 0
-    assert actual.config.max_tokens == 1200
+    # 主模型开启 thinking_mode 时，建局/退席核验同样需要 4096 输出空间，防止推理耗尽截断 JSON。
+    assert actual.config.max_tokens == 4096
+    assert service.creation_authorization_client.config.max_tokens == 4096
+    non_thinking = OpenAICompatibleAgentClient(AgentLLMConfig(
+        api_key="local-test", model="test", base_url="http://localhost",
+        max_tokens=16384, thinking_mode="disabled",
+    ))
+    non_thinking_service = AgentRuntime(llm_client=non_thinking, reply_self_review_enabled=False).tool_execution_service
+    assert non_thinking_service.participation_authorization_client.config.max_tokens == 1200
+    assert non_thinking_service.creation_authorization_client.config.max_tokens == 1200
+
+    availability = service.table_availability_client
+    assert isinstance(availability, OpenAICompatibleAgentClient)
+    assert availability.config.max_tokens == 4096
+    assert availability.config.thinking_mode == main.config.thinking_mode
+    assert availability.config.reasoning_effort == main.config.reasoning_effort
+    assert availability.config.response_format == "json_object"
+    assert service.table_availability_timeout_seconds == 20.0
+    assert main.config.max_tokens == 16384
+
+    class _ObservedWrapper:
+        """模拟并发评测中的共享客户端指标包装器，仅暴露 delegate。"""
+
+        def __init__(self, delegate: OpenAICompatibleAgentClient) -> None:
+            self.delegate = delegate
+
+        def complete(self, messages, *, trace_id: str, timeout_seconds: float) -> str:
+            return self.delegate.complete(messages, trace_id=trace_id, timeout_seconds=timeout_seconds)
+
+    wrapped_runtime = AgentRuntime(
+        llm_client=_ObservedWrapper(main),
+        reply_self_review_enabled=False,
+        llm_timeout_seconds=240.0,
+    )
+    wrapped_service = wrapped_runtime.tool_execution_service
+    assert isinstance(wrapped_service.creation_authorization_client, OpenAICompatibleAgentClient)
+    assert isinstance(wrapped_service.table_availability_client, OpenAICompatibleAgentClient)
+    assert isinstance(wrapped_service.participation_authorization_client, OpenAICompatibleAgentClient)
+    assert wrapped_service.creation_authorization_timeout_seconds == 180.0
+    assert wrapped_service.table_availability_timeout_seconds == 180.0
+    assert wrapped_service.participation_authorization_timeout_seconds == 180.0
 
 
 @pytest.mark.parametrize("scope", ["direct_now", "accept_delivered_offer"])
@@ -325,6 +403,10 @@ def test_real_0103_hard_play_cutoff_requires_matching_agreed_table_end(
     ("我今晚最多打到凌晨一点", "2026-11-26T01:00:00+08:00"),
     ("我最多待到明天凌晨一点", "2026-11-26T01:00:00+08:00"),
     ("22点必须走", "2026-11-25T22:00:00+08:00"),
+    ("帮我留个位，但我最晚只能打到22点", "2026-11-25T22:00:00+08:00"),
+    ("可以，不过我22点必须走", "2026-11-25T22:00:00+08:00"),
+    ("我加吧，但我大概打到22点", None),
+    ("但他最多打到22点", None),
     ("我想打到22点", None),
     ("我最晚22点能到", None),
     ("这桌22点结束吗？", None),
@@ -364,3 +446,133 @@ def test_legacy_customer_deadline_uses_original_trace_without_inventing_a_messag
             "must_end_by": "2026-11-25T22:00:00+08:00", "clock_text": "22点",
             "source_message_id": None, "source_trace_id": "legacy-trace",
         }
+
+
+def test_independent_authorization_clients_disable_retry_time_splitting():
+    """短预算独立核验使用 HTTP 客户端时应关闭重试平分，避免 20s 被切半为 10s 必然超时。"""
+    from mahjong_agent_runtime.domains.creation_authorization import check_creation_authorization
+    from mahjong_agent_runtime.domains.participation_authorization import check_unknown_duration_participation
+    from mahjong_agent_runtime.domains.table_availability_authorization import check_table_availability
+    from mahjong_agent_runtime.models import ToolCall
+    from mahjong_agent_runtime.runtime import message_idempotency_key
+    from mahjong_agent_runtime.tracing import InMemoryTraceRecorder
+
+    recorded: list[tuple[float | None, bool]] = []
+
+    class CapturingHttpClient(OpenAICompatibleAgentClient):
+        """记录底层 HTTP 调用参数，避免发真实网络请求。"""
+
+        def complete(self, messages, *, trace_id="", timeout_seconds=None, reserve_retry_time=True):
+            recorded.append((timeout_seconds, reserve_retry_time))
+            if "lookup_scope" in messages[0]["content"]:
+                return LLMCompletionText(json.dumps({
+                    "lookup_scope": "personal",
+                    "has_fixed_opening_authority": False,
+                    "clock_role": "opening",
+                    "opening_window": None,
+                    "opening_dayparts": [],
+                    "accepted_stake_range": None,
+                    "known_cap_score": None,
+                    "max_play_duration_hours": None,
+                    "requested_smoke_preference": None,
+                    "current_ref": 1,
+                    "supporting_customer_refs": [1],
+                }), {"attempts": [{"http_status": 200, "body_complete": True}]})
+            if '"scope":"create|inquire|unconfirmed"' in messages[0]["content"]:
+                return LLMCompletionText(json.dumps({
+                    "scope": "create", "customer_ref": 1, "shop_offer_ref": None,
+                }), {"attempts": [{"http_status": 200, "body_complete": True}]})
+            return LLMCompletionText(json.dumps({
+                "scope": "direct_now", "customer_ref": 1, "shop_offer_ref": None,
+            }), {"attempts": [{"http_status": 200, "body_complete": True}]})
+
+    client = CapturingHttpClient(AgentLLMConfig(
+        api_key="local-test", model="test", base_url="http://localhost", retry_attempts=2,
+    ))
+    store = InMemoryAgentStore()
+    trace = InMemoryTraceRecorder()
+    message = UserMessage("thread-auth", "guest", "顾客", "帮我组一桌今晚7点杭麻，1块无烟", message_id="m-auth", sent_at=AT)
+    with using_clock(lambda: AT):
+        store.activate_task_context(
+            conversation_id="thread-auth", customer_id="guest", trace_id="task-auth",
+            activity_at=AT, started_at=AT, reason="test", force_new=False, archive_previous=False,
+        )
+        store.accept_user_input(message, trace_id=message.message_id, message_key=message_idempotency_key(message))
+        game, _ = store.create_game(
+            conversation_id="host-thread", organizer_id="host", organizer_name="发起人",
+            requirement={"game_type": "hangzhou_mahjong", "stake": "1元", "smoke_preference": "no_smoking"},
+            known_players=[{"customer_id": "host", "display_name": "发起人"}], trace_id="seed",
+        )
+        check_table_availability(
+            store, client, message, trace_id="t1", step_index=0, timeout_seconds=20.0,
+            trace_recorder=trace,
+        )
+        call = ToolCall(name="create_game", arguments={
+            "organizer_id": "guest", "organizer_name": "顾客",
+            "requirement": {"game_type": "hangzhou_mahjong", "stake": "1元", "smoke_preference": "no_smoking"},
+            "known_players": [{"customer_id": "guest", "display_name": "顾客"}],
+        }, reason="登记待组局")
+        check_creation_authorization(
+            store, client, call, message, trace_id="t2", step_index=0, timeout_seconds=45.0, trace_recorder=trace,
+        )
+        check_unknown_duration_participation(
+            store, client, message, game, trace_id="t3", step_index=0, timeout_seconds=20.0, trace_recorder=trace,
+        )
+    assert len(recorded) == 3
+    assert all(reserve is False for _, reserve in recorded)
+    assert recorded[0][0] == 20.0
+    assert recorded[1][0] is not None and recorded[1][0] > 40.0
+    assert recorded[2][0] == 20.0
+
+
+def test_creation_party_seat_prompt_covers_shorthand_codes_and_validates_quote():
+    """建局人数核验提示应覆盖 272/371 门店短码并排除询问他桌，且严格校对逐字原话与席位数。"""
+    from mahjong_agent_runtime.domains.creation_authorization import _PARTY_SEAT_PROOF_PROMPT, _party_seat_source
+
+    assert "272" in _PARTY_SEAT_PROOF_PROMPT and "371" in _PARTY_SEAT_PROOF_PROMPT
+    assert "仅打听他桌" in _PARTY_SEAT_PROOF_PROMPT
+    evidence = [{"ref": 1, "speaker": "customer", "text": "帮我约明天下午一点的财敲，1块无烟，272", "current": True}]
+    assert _party_seat_source(
+        {"party_seat_evidence": {"seat_count": 2, "customer_ref": 1, "quote": "272"}},
+        evidence,
+        expected=2,
+    ) == 1
+    assert _party_seat_source(
+        {"party_seat_evidence": {"seat_count": 3, "customer_ref": 1, "quote": "272"}},
+        evidence,
+        expected=2,
+    ) is None
+
+
+def test_customer_authorization_evidence_includes_recovered_untagged_turns_within_task_window():
+    """恢复既有对话任务时，起点之后的未打标轮次应与主上下文保持同一可见边界，不跨越旧任务。"""
+    from datetime import timedelta
+    from mahjong_agent_runtime.domains.creation_authorization import customer_authorization_evidence
+    from mahjong_agent_runtime.runtime import message_idempotency_key
+
+    store = InMemoryAgentStore()
+    old_at = AT - timedelta(hours=3)
+    recovered_at = AT - timedelta(minutes=2)
+    current_at = AT
+    with using_clock(lambda: old_at):
+        store.append_turn("dm-recover", ConversationTurn(
+            ConversationRole.USER, "昨天那桌先算了", "t-old", sender_id="guest",
+            metadata={"source_message_id": "m-old"},
+        ))
+    with using_clock(lambda: recovered_at):
+        store.append_turn("dm-recover", ConversationTurn(
+            ConversationRole.USER, "三缺一，帮我约个无烟局", "t-rec", sender_id="guest",
+            metadata={"source_message_id": "m-rec"},
+        ))
+    with using_clock(lambda: current_at):
+        store.activate_task_context(
+            conversation_id="dm-recover", customer_id="guest", trace_id="t-cur",
+            activity_at=current_at, started_at=recovered_at, reason="recover_recent_task",
+            force_new=False, archive_previous=False,
+        )
+        msg = UserMessage("dm-recover", "guest", "常客", "杭麻1块无烟马上开", message_id="m-cur", sent_at=current_at)
+        store.accept_user_input(msg, trace_id="t-cur", message_key=message_idempotency_key(msg))
+        evidence = customer_authorization_evidence(store, msg)
+    texts = [row["text"] for row in evidence]
+    assert texts == ["三缺一，帮我约个无烟局", "杭麻1块无烟马上开"]
+    assert evidence[-1]["current"] is True

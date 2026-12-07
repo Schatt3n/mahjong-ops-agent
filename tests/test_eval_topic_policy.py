@@ -11,7 +11,7 @@ import run_real_owner_chat_live_eval as owner
 
 def test_latest_policy_preserves_every_business_hard_assertion_and_original_asset():
     declaration=policy.topic_policy(); old=owner.live_eval_scenarios(apply_current_topic_policy=False)
-    new=owner.live_eval_scenarios(); assert len(old)==len(new)
+    new=policy.apply_topic_policy_to_scenarios(old); assert len(old)==len(new)
     for previous,current in zip(old,new):
         before,after=asdict(previous),asdict(current)
         before['message'].pop('sent_at');after['message'].pop('sent_at')

@@ -77,27 +77,50 @@ def run_lock(run_dir: Path):
 
 
 def resume_report(run_dir: Path, plan: list[dict], fingerprint: str) -> dict:
-    """只重新打开已明确受阻且证据完整的同一轮，继续原计划而不拼接历史。"""
+    """重新打开同一未完成且候选无变更的全量跑次，保留既有通过与失败结论而不拼接历史。"""
     report = json.loads((run_dir / 'gate_report.json').read_text(encoding='utf-8'))
-    if (report.get('status') != 'blocked' or report.get('full') is not True or report.get('failed_scopes')
-            or report.get('run_id') != run_dir.name):
+    status = report.get('status')
+    resumable_interrupted = status in {'running', 'running_with_failures'}
+    if (report.get('full') is not True or report.get('run_id') != run_dir.name
+            or (status != 'blocked' and not resumable_interrupted)):
+        raise ValueError('only incomplete or transport-blocked full runs can resume')
+    if status == 'blocked' and report.get('failed_scopes'):
         raise ValueError('only complete-mode runs blocked by verified transport faults can resume')
     if report.get('candidate_fingerprint') != fingerprint:
         raise ValueError('candidate code, evaluation assets or model configuration changed')
     planned = {phase['scope']: phase['command'] for phase in plan}
     if {phase['scope']: phase['command'] for phase in report['scopes']} != planned:
         raise ValueError('evaluation plan changed')
-    if report.get('evidence_fingerprint') != evidence_fingerprint(run_dir, report['scopes']):
-        raise ValueError('saved evaluation evidence changed')
-    if len([phase for phase in report['scopes'] if phase['status'] == 'blocked']) != 1:
-        raise ValueError('invalid blocked scope checkpoint')
+    if status == 'blocked':
+        if report.get('evidence_fingerprint') != evidence_fingerprint(run_dir, report['scopes']):
+            raise ValueError('saved evaluation evidence changed')
+        if len([phase for phase in report['scopes'] if phase['status'] == 'blocked']) != 1:
+            raise ValueError('invalid blocked scope checkpoint')
+    else:
+        # 意外中断的全量跑次（如服务重启/断管）须核对未完成阶段和已完成日志完整性；
+        # collect_all 中已记录的失败范围必须原样保留，不得借续跑抹去既有失败。
+        running_scopes = [phase for phase in report['scopes'] if phase['status'] == 'running']
+        incomplete_scopes = [phase for phase in report['scopes'] if phase['status'] in {'running', 'pending', 'not_run'}]
+        if len(running_scopes) > 1 or not incomplete_scopes:
+            raise ValueError('invalid interrupted scope checkpoint')
+        failed_in_scopes = [phase['scope'] for phase in report['scopes'] if phase['status'] == 'failed']
+        if status == 'running_with_failures':
+            if report.get('failure_policy') != 'collect_all' or report.get('failed_scopes') != failed_in_scopes:
+                raise ValueError('interrupted failure ledger does not match recorded scopes')
+        elif report.get('failed_scopes') or failed_in_scopes:
+            raise ValueError('interrupted failure ledger does not match recorded scopes')
+        for phase in report['scopes']:
+            if phase['status'] in {'passed', 'failed'}:
+                log_path = phase.get('log_path')
+                if not log_path or not Path(log_path).is_file():
+                    raise ValueError('saved evaluation evidence changed')
     # 封存原状态和预算，后续的同轮报告从新窗口继续更新。
     write_json(run_dir / f"gate_report.window_{report['retry_window']:03d}.json", report)
     report['retry_window'] += 1
-    report['status'] = 'running'
+    report['status'] = 'running_with_failures' if status == 'running_with_failures' else 'running'
     report.pop('finished_at_utc', None)
     report.pop('evidence_fingerprint', None)
     for phase in report['scopes']:
-        if phase['status'] in {'blocked', 'not_run'}:
+        if phase['status'] in {'blocked', 'running', 'not_run'}:
             phase['status'] = 'pending'
     return report

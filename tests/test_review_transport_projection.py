@@ -42,6 +42,22 @@ def test_review_transport_roundtrip_preserves_order_failure_history_and_source()
     assert project_review_transport_payload(source) == projected
 
 
+@pytest.mark.parametrize(("delivery_status", "source", "applies"), [
+    ("delivered", "private", True), ("pending_operator_send", "private", False), ("delivered", "group", False),
+])
+def test_departure_follow_up_review_rules_require_delivered_private_history(delivery_status, source, applies):
+    text = "行，不勉强你。以后想打牌再招呼我。"
+    payload = build_reply_self_review_payload(
+        message=UserMessage("own", "customer", "本人", "我不想说了", metadata={"source": source}),
+        action=AgentAction(goal="回应拒谈", objective_status="completed", reasoning_summary="", reply_to_user=text),
+        review_items=[{"item_id": "reply", "recipient_id": "customer", "text": text}], review_scope="reply_to_user",
+        context_payload={"recent_conversation": [{"role": "assistant", "content": "这桌怎么退群了？",
+            "metadata": {"message_type": "table_departure_follow_up", "delivery_status": delivery_status}}]},
+    )
+    review_fidelity = json.dumps(payload["semantic_fidelity_contract"], ensure_ascii=False)
+    assert ("以后想打牌再招呼" in review_fidelity) is applies
+
+
 def test_review_builder_projects_after_privacy_filtering_without_mutating_context():
     source = source_payload()
     context = {"previous_tool_results": source["previous_tool_results"],
@@ -57,6 +73,41 @@ def test_review_builder_projects_after_privacy_filtering_without_mutating_contex
     expanded = expand_review_transport_references(payload)
     assert expanded["previous_tool_results"] == context["previous_tool_results"]
     assert expanded["turn_tool_evidence"] == context["turn_tool_evidence"]
+
+
+@pytest.mark.parametrize("serialize_history", [False, True])
+def test_revision_review_reads_the_current_draft_and_business_evidence_without_previous_wording_results(serialize_history):
+    """删掉旧评审草稿不等于删掉用户实收的上文、真实招募进度或业务拒绝。"""
+    previous_review = {"name": "customer_visible_content_review", "called": True, "allowed": True, "result": {
+        "approved": False, "review_scope": "reply_to_user", "violations": ["unsupported_follow_up_commitment"],
+        "items": [{"text": "这桌给你记上了，还差三位，正帮你凑。"}],
+        "item_reviews": [{"suggested_safe_text": "我接着帮你找合适的人。"}],
+    }}
+    previous_generation = {"name": "customer_visible_text_generation", "called": True, "allowed": True,
+        "result": {"item_rewrites": [{"final_text": "未发出的邀约文案"}]}}
+    failed_lookup, actual_lookup = source_payload()["turn_tool_evidence"]
+    drafts = {"name": "create_invite_drafts", "called": True, "allowed": True, "result": {
+        "drafts": [{"status": "pending_approval", "game_id": "game"}],
+    }}
+    delivered = {"role": "assistant", "content": "刚才确认的是七点半。", "metadata": {"delivery_status": "delivered"}}
+
+    def history(content):
+        return {"role": "tool", "content": json.dumps(content, ensure_ascii=False) if serialize_history else content}
+
+    context = {"previous_tool_results": [previous_review],
+        "turn_tool_evidence": [failed_lookup, actual_lookup, previous_generation, drafts, previous_review],
+        "recent_conversation": [delivered, history(previous_review), history([previous_generation, actual_lookup])]}
+    untouched = deepcopy(context)
+    message = UserMessage(conversation_id="own", sender_id="customer", sender_name="本人", text="七点半开可以，凑一桌吧")
+    text = "七点半这桌给你记上了，还差三位。"
+    action = AgentAction(goal="回告真实登记", objective_status="completed", reasoning_summary="如实告知", reply_to_user=text)
+    payload = expand_review_transport_references(build_reply_self_review_payload(message=message, action=action,
+        context_payload=context, review_scope="reply_to_user", review_items=[{"recipient_id": "customer", "text": text}]))
+    assert context == untouched
+    assert payload["review_items"][0]["text"] == text
+    assert payload["previous_tool_results"] == []
+    assert payload["turn_tool_evidence"] == [failed_lookup, actual_lookup, drafts]
+    assert payload["recent_conversation_tail"] == [delivered, history([actual_lookup])]
 
 
 def test_distinct_history_contracts_and_boolean_number_facts_are_not_collapsed():

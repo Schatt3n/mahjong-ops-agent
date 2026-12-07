@@ -4,7 +4,28 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import test from 'node:test'
-import { outboundState, listenerStatus, verifyRuntime } from './src/bridge-operations.mjs'
+import { outboundState, listenerStatus, verifyRuntime, roomMemberDeparturePayload } from './src/bridge-operations.mjs'
+
+test('只转发具名主动退群事件，同一原始信封可稳定重放', () => {
+  const one = { room: { id: '@@table', topic: '不携带群名' }, leavers: [{ id: 'wxid_member', alias: '不携带私有备注' }],
+    actor: { id: 'wxid_member' }, occurredAt: new Date('2026-12-02T10:18:20.123Z'), listenerId: 'wxid_owner' }
+  const result = roomMemberDeparturePayload(one)
+  assert.equal(result.event_type, 'room_member_departed')
+  assert.equal(result.departure_kind, 'voluntary')
+  assert.equal(result.sender_id, result.actor_id)
+  assert.equal(result.conversation_id, 'wechaty:room:@@table')
+  assert.equal(result.message_id, result.source_message_id)
+  assert.deepEqual(roomMemberDeparturePayload({ ...one, actor: { ...one.actor } }), result)
+  assert.notEqual(roomMemberDeparturePayload({ ...one, occurredAt: new Date('2026-12-02T10:18:21.123Z') }).message_id,
+    result.message_id)
+  assert.deepEqual(result.room, { id: '@@table' })
+  assert.equal(result.text, undefined)
+  for (const invalid of [{ actor: { id: one.listenerId } }, { actor: null }, { listenerId: 'wxid_member' },
+    { leavers: [...one.leavers, { id: 'wxid_second' }] }, { occurredAt: null }, { occurredAt: new Date('bad') },
+    { room: { id: '@@table\n' } }, { listenerId: '' }]) {
+    assert.equal(roomMemberDeparturePayload({ ...one, ...invalid }), null)
+  }
+})
 
 test('普通重启保留操作者开关，换账号或接入版本不能继承发送授权', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-state-'))

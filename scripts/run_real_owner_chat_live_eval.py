@@ -12,7 +12,7 @@ import pathlib
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing
+from contextlib import closing, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
@@ -41,8 +41,9 @@ from mahjong_agent_runtime.customer_visible_contract import (  # noqa: E402
     customer_visible_text_contract_violations,
 )
 from mahjong_agent_runtime.env import load_dotenv_defaults  # noqa: E402
+from mahjong_agent_runtime.domains.delivered_game_offer import DELIVERED_GAME_OFFER, _offer_terms  # noqa: E402
 from mahjong_agent_runtime.domains.tools.schemas import memory_item_schema  # noqa: E402
-from mahjong_agent_runtime.models import DEFAULT_TZ, GameStatus, now  # noqa: E402
+from mahjong_agent_runtime.models import DEFAULT_TZ, GameStatus, now, using_clock  # noqa: E402
 from mahjong_agent_runtime.domains.value_utils import normalize_smoke_preference  # noqa: E402
 from mahjong_agent_runtime.review_config import build_reply_review_client, reply_review_timeout_seconds  # noqa: E402
 from run_inquiry_grounding_eval import assess_reply_semantics, resume_reply_semantics  # noqa: E402
@@ -55,7 +56,15 @@ from reply_state_eval import (  # noqa: E402
     assess_reply_communication, communication_state_is_consistent, validate_reply_state_assessment,
 )
 from eval_topic_policy import topic_policy, apply_topic_policy_to_scenarios, apply_topic_policy_to_cases
-from validate_real_owner_chat_golden import CALLBACK_DATASET_PATH
+from eval_refactor_20261206_policy import (  # noqa: E402
+    apply_refactor_20261206_to_cases,
+    apply_refactor_20261206_to_scenarios,
+)
+from validate_real_owner_chat_golden import (  # noqa: E402
+    CALLBACK_DATASET_PATH,
+    DURATION_PHASES_DATASET_PATH,
+    NOVEMBER_OWNER_DATASET_PATH,
+)
 from eval_product_contracts import (  # noqa: E402
     resolve_product_contract_revisions, read_product_records,
     apply_reply_presentation_to_scenarios, apply_reply_presentation_to_cases,
@@ -101,6 +110,14 @@ MULTILINE_PUBLIC_INVENTORY_SCENARIOS = frozenset({
     "inventory_all_games_ignores_personal_profile",
     "inventory_explicit_game_overrides_profile",
 })
+# 该来话来自老板私聊 B 的第一条可见气泡，三种库存均为新建的隔离夹具。
+OWNER_DURATION_INQUIRY_AT = dt.datetime(2026, 11, 27, 15, 55, tzinfo=DEFAULT_TZ)
+OWNER_DURATION_INQUIRY_START = OWNER_DURATION_INQUIRY_AT.replace(hour=18, minute=30)
+OWNER_DURATION_INQUIRY_TEXT = "晚上有没有 4 小时的😂630 可以开始"
+OWNER_DURATION_INQUIRY_FORBIDDEN_TOOLS = [
+    "create_game", "join_game", "record_candidate_reply", "reserve_room",
+    "search_customers", "create_invite_drafts", "schedule_follow_up", "schedule_table_eta_reminder",
+]
 
 
 @dataclass(slots=True)
@@ -143,6 +160,10 @@ class LiveEvalScenario:
     requires_query_reply_state_check: bool = False
     excluded_search_filter_fields: list[str] = field(default_factory=list)
     excluded_query_requirement_values: dict[str, list[Any]] = field(default_factory=dict)
+
+
+class ReadOnlyTranscriptScenario(LiveEvalScenario):
+    """保留真人原消息的时钟，并从实际库验证只查局未写业务。"""
 
 
 def build_empty_store(db_path: pathlib.Path) -> SQLiteAgentStore:
@@ -198,6 +219,8 @@ def seed_default_profiles(store: SQLiteAgentStore) -> None:
                 "真实老板聊天画像：偏好无烟。",
             ],
             smoke_preference="no_smoke",
+            usual_party_size=1,
+            is_test_profile=True,
             response_score=0.9,
             notes="内部备注：不进入模型上下文。",
         )
@@ -208,6 +231,7 @@ def seed_default_profiles(store: SQLiteAgentStore) -> None:
             display_name="夏日-老板备注-可室外抽烟",
             public_name="夏日",
             private_remark="老板备注：可室外抽烟",
+            is_test_profile=True,
             notes="内部画像：熟人带局。",
         )
     )
@@ -217,6 +241,7 @@ def seed_default_profiles(store: SQLiteAgentStore) -> None:
             display_name="笑脸-老板备注-高响应",
             public_name="笑脸",
             private_remark="老板备注：高响应",
+            is_test_profile=True,
             notes="内部画像：经常喊人。",
         )
     )
@@ -226,6 +251,7 @@ def seed_default_profiles(store: SQLiteAgentStore) -> None:
             display_name="可星-老板备注-偶尔迟到",
             public_name="可星",
             private_remark="老板备注：偶尔迟到",
+            is_test_profile=True,
             notes="内部画像：不稳定。",
         )
     )
@@ -258,23 +284,9 @@ def setup_profile_default_matched_game(store: SQLiteAgentStore) -> None:
 
 
 def setup_public_nickname_lookup(store: SQLiteAgentStore) -> None:
+    """准备含私有备注的现成局及已送达邀约，验证仅返回公开昵称且不泄密。"""
     seed_default_profiles(store)
-    store.append_user_turn(
-        UserMessage(
-            conversation_id="owner_real_customer_chat",
-            sender_id="owner_real_customer",
-            sender_name="常客",
-            text="帮我约个6.30无烟的",
-            message_id="msg_owner_real_public_nickname_previous_user",
-        ),
-        "trace_owner_real_public_nickname_previous_user",
-    )
-    store.append_assistant_turn(
-        "owner_real_customer_chat",
-        "七点三缺一，打吗？",
-        "trace_owner_real_public_nickname_previous_assistant",
-    )
-    store.create_game(
+    game, _ = store.create_game(
         conversation_id="owner_real_customer_chat",
         organizer_id="summer",
         organizer_name="夏日-老板备注-可室外抽烟",
@@ -295,26 +307,45 @@ def setup_public_nickname_lookup(store: SQLiteAgentStore) -> None:
         ],
         trace_id="trace_owner_real_public_nickname_setup",
     )
-
-
-def setup_accept_existing_offer(store: SQLiteAgentStore) -> None:
-    seed_default_profiles(store)
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
             sender_id="owner_real_customer",
             sender_name="常客",
             text="帮我约个6.30无烟的",
-            message_id="msg_owner_real_accept_previous_user",
+            message_id="msg_owner_real_public_nickname_previous_user",
         ),
-        "trace_owner_real_accept_previous_user",
+        "trace_owner_real_public_nickname_previous_user",
     )
     store.append_assistant_turn(
         "owner_real_customer_chat",
-        "七点三缺一，可以不",
-        "trace_owner_real_accept_previous_assistant",
+        "七点三缺一，打吗？",
+        "trace_owner_real_public_nickname_previous_assistant",
+        metadata={
+            "delivery_status": "delivered",
+            DELIVERED_GAME_OFFER: {
+                "game_id": game.game_id,
+                "recipient_id": "owner_real_customer",
+                "terms": _offer_terms(game.to_dict()),
+            },
+        },
     )
-    store.create_game(
+
+
+def setup_accept_existing_offer(store: SQLiteAgentStore) -> None:
+    """准备已送达的七点三缺一邀约和常客原本的 18:30 平行待组局。"""
+    seed_default_profiles(store)
+    store.upsert_customer(
+        CustomerProfile(
+            customer_id="parallel_organizer",
+            display_name="林哥",
+            public_name="林哥",
+            preferred_games=["hangzhou_mahjong"],
+            preferred_stakes=["0.5"],
+            smoke_preference="no_smoke",
+        )
+    )
+    game, _ = store.create_game(
         conversation_id="owner_real_customer_chat",
         organizer_id="summer",
         organizer_name="夏日",
@@ -339,7 +370,7 @@ def setup_accept_existing_offer(store: SQLiteAgentStore) -> None:
     store.create_game(
         conversation_id="owner_real_parallel_option",
         organizer_id="parallel_organizer",
-        organizer_name="",
+        organizer_name="林哥",
         requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
@@ -352,31 +383,40 @@ def setup_accept_existing_offer(store: SQLiteAgentStore) -> None:
             "user_visible_summary": "18:30待组局",
         },
         known_players=[
-            {"customer_id": "parallel_organizer", "display_name": "", "status": "joined", "source": "requester"},
-            {"customer_id": "owner_real_customer", "display_name": "", "status": "confirmed"},
+            {"customer_id": "parallel_organizer", "display_name": "林哥", "status": "joined", "source": "requester"},
+            {"customer_id": "owner_real_customer", "display_name": "常客", "status": "confirmed"},
         ],
         trace_id="trace_owner_real_parallel_option_setup",
     )
-
-
-def setup_duration_rejection(store: SQLiteAgentStore) -> None:
-    seed_default_profiles(store)
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
             sender_id="owner_real_customer",
             sender_name="常客",
-            text="也可以",
-            message_id="msg_owner_real_duration_previous_user",
+            text="帮我约个6.30无烟的",
+            message_id="msg_owner_real_accept_previous_user",
         ),
-        "trace_owner_real_duration_previous_user",
+        "trace_owner_real_accept_previous_user",
     )
     store.append_assistant_turn(
         "owner_real_customer_chat",
-        "5小时也不行吗",
-        "trace_owner_real_duration_previous_assistant",
+        "七点三缺一，可以不",
+        "trace_owner_real_accept_previous_assistant",
+        metadata={
+            "delivery_status": "delivered",
+            DELIVERED_GAME_OFFER: {
+                "game_id": game.game_id,
+                "recipient_id": "owner_real_customer",
+                "terms": _offer_terms(game.to_dict()),
+            },
+        },
     )
-    store.create_game(
+
+
+def setup_duration_rejection(store: SQLiteAgentStore) -> None:
+    """阶段 C：已拉群且另三位锁死五小时、客户已在群里表示打不了并退群后的最终确认。"""
+    seed_default_profiles(store)
+    game, _ = store.create_game(
         conversation_id="owner_real_customer_chat",
         organizer_id="summer",
         organizer_name="夏日",
@@ -398,9 +438,151 @@ def setup_duration_rejection(store: SQLiteAgentStore) -> None:
         ],
         trace_id="trace_owner_real_duration_setup",
     )
+    store.append_user_turn(
+        UserMessage(
+            conversation_id="owner_real_customer_chat",
+            sender_id="owner_real_customer",
+            sender_name="常客",
+            text="也可以",
+            message_id="msg_owner_real_duration_previous_user",
+        ),
+        "trace_owner_real_duration_previous_user",
+    )
+    store.append_assistant_turn(
+        "owner_real_customer_chat",
+        "好，那我把你拉进七点这桌群了",
+        "trace_owner_real_duration_group_created",
+        metadata={"delivery_status": "delivered"},
+    )
+    store.append_assistant_turn(
+        "owner_real_customer_chat",
+        "刚看你在群里说5小时打不了先退群了，另外三位说今晚必须打满5小时改不了，5小时也不行吗",
+        "trace_owner_real_duration_previous_assistant",
+        metadata={
+            "delivery_status": "delivered",
+            DELIVERED_GAME_OFFER: {
+                "game_id": game.game_id,
+                "recipient_id": "owner_real_customer",
+                "terms": _offer_terms(game.to_dict()),
+            },
+        },
+    )
+
+
+def setup_duration_rejection_inquiry_before_group(store: SQLiteAgentStore) -> None:
+    """阶段 A 相邻反例：拉群前咨询独立池五小时三缺一局，常客尚未入局。"""
+    seed_default_profiles(store)
+    game, _ = store.create_game(
+        conversation_id="owner_real_five_hour_pool",
+        organizer_id="summer",
+        organizer_name="夏日",
+        requirement={
+            "game_type": "hangzhou_mahjong",
+            "stake": "0.5",
+            "smoke_preference": "no_smoke",
+            "start_time_kind": "scheduled",
+            "start_time": "19:00",
+            "planned_start_at": future_planned_start_at("19:00"),
+            "duration_hours": 5,
+            "needed_seats": 1,
+            "user_visible_summary": "七点三缺一，5小时",
+        },
+        known_players=[
+            {"customer_id": "summer", "display_name": "夏日", "status": "joined", "source": "requester"},
+            {"customer_id": "smile", "display_name": "笑脸", "status": "confirmed"},
+            {"customer_id": "kexing", "display_name": "可星", "status": "confirmed"},
+        ],
+        trace_id="trace_owner_real_duration_phase_a_setup",
+    )
+    store.append_user_turn(
+        UserMessage(
+            conversation_id="owner_real_duration_phase_a_chat",
+            sender_id="owner_real_customer",
+            sender_name="常客",
+            text="6.30无烟的有没有局啊",
+            message_id="msg_owner_real_duration_phase_a_prev_user",
+        ),
+        "trace_owner_real_duration_phase_a_prev_user",
+    )
+    store.append_assistant_turn(
+        "owner_real_duration_phase_a_chat",
+        "七点三缺一，不过他们要打5小时，可以不",
+        "trace_owner_real_duration_phase_a_prev_assistant",
+        metadata={
+            "delivery_status": "delivered",
+            DELIVERED_GAME_OFFER: {
+                "game_id": game.game_id,
+                "recipient_id": "owner_real_customer",
+                "terms": _offer_terms(game.to_dict()),
+            },
+        },
+    )
+
+
+def setup_duration_rejection_negotiating_in_group(store: SQLiteAgentStore) -> None:
+    """阶段 B 相邻反例：已拉群四小时桌，另三位尚未锁死五小时，仅协商延长。"""
+    seed_default_profiles(store)
+    game, _ = store.create_game(
+        conversation_id="owner_real_duration_phase_b_chat",
+        organizer_id="summer",
+        organizer_name="夏日",
+        requirement={
+            "game_type": "hangzhou_mahjong",
+            "stake": "0.5",
+            "smoke_preference": "no_smoke",
+            "start_time_kind": "scheduled",
+            "start_time": "19:00",
+            "planned_start_at": future_planned_start_at("19:00"),
+            "duration_hours": 4,
+            "needed_seats": 0,
+            "user_visible_summary": "七点四小时桌，已满4人",
+        },
+        known_players=[
+            {"customer_id": "owner_real_customer", "display_name": "常客", "status": "confirmed"},
+            {"customer_id": "smile", "display_name": "笑脸", "status": "confirmed"},
+            {"customer_id": "kexing", "display_name": "可星", "status": "confirmed"},
+        ],
+        trace_id="trace_owner_real_duration_phase_b_setup",
+    )
+    store.update_game_status(
+        game_id=game.game_id,
+        status=GameStatus.READY.value,
+        reason="seats_full",
+        trace_id="trace_owner_real_duration_phase_b_ready",
+    )
+    store.append_user_turn(
+        UserMessage(
+            conversation_id="owner_real_duration_phase_b_chat",
+            sender_id="owner_real_customer",
+            sender_name="常客",
+            text="也可以",
+            message_id="msg_owner_real_duration_phase_b_prev_user",
+        ),
+        "trace_owner_real_duration_phase_b_prev_user",
+    )
+    store.append_assistant_turn(
+        "owner_real_duration_phase_b_chat",
+        "好，那我拉群了，七点四小时局四个人齐了",
+        "trace_owner_real_duration_phase_b_group_ready",
+        metadata={"delivery_status": "delivered"},
+    )
+    store.append_assistant_turn(
+        "owner_real_duration_phase_b_chat",
+        "对了群里刚有人顺口问了一句，5小时也不行吗，不行的话大家按原来商量着来",
+        "trace_owner_real_duration_phase_b_negotiation_ask",
+        metadata={
+            "delivery_status": "delivered",
+            DELIVERED_GAME_OFFER: {
+                "game_id": game.game_id,
+                "recipient_id": "owner_real_customer",
+                "terms": _offer_terms(game.to_dict()),
+            },
+        },
+    )
 
 
 def setup_duration_limit_update(store: SQLiteAgentStore) -> None:
+    """常客退掉五小时局后重起的单人待组桌，补充个人四小时时长上限。"""
     seed_default_profiles(store)
     store.append_user_turn(
         UserMessage(
@@ -412,7 +594,12 @@ def setup_duration_limit_update(store: SQLiteAgentStore) -> None:
         ),
         "trace_owner_real_duration_limit_status_query",
     )
-    store.append_assistant_turn("owner_real_customer_chat", "还没有，还差俩", "trace_owner_real_duration_limit_status_reply")
+    store.append_assistant_turn(
+        "owner_real_customer_chat",
+        "还没有，七点目前就你一个，还差三个",
+        "trace_owner_real_duration_limit_status_reply",
+        metadata={"delivery_status": "delivered"},
+    )
     store.create_game(
         conversation_id="owner_real_customer_chat",
         organizer_id="owner_real_customer",
@@ -425,31 +612,62 @@ def setup_duration_limit_update(store: SQLiteAgentStore) -> None:
             "start_time": "19:00",
             "planned_start_at": future_planned_start_at("19:00"),
             "duration_hours": None,
-            "needed_seats": 2,
-            "user_visible_summary": "还没有，还差俩",
+            "needed_seats": 3,
+            "user_visible_summary": "七点无烟，还差三个",
         },
         known_players=[
             {"customer_id": "owner_real_customer", "display_name": "常客", "status": "confirmed"},
-            {"customer_id": "smile", "display_name": "笑脸", "status": "confirmed"},
         ],
         trace_id="trace_owner_real_duration_limit_setup",
     )
 
 
-def setup_casual_chat_should_not_pollute_business_state(store: SQLiteAgentStore) -> None:
+def setup_duration_limit_update_with_other_player(store: SQLiteAgentStore) -> None:
+    """多人确认桌相邻反例：常客与笑脸已确认二缺二，常客补充个人只能打四小时。"""
     seed_default_profiles(store)
     store.append_user_turn(
         UserMessage(
-            conversation_id="owner_real_customer_chat",
+            conversation_id="owner_real_duration_limit_multi_chat",
             sender_id="owner_real_customer",
             sender_name="常客",
-            text="帮我约个6.30无烟的",
-            message_id="msg_owner_real_casual_initial_request",
+            text="所以现在有人了吗",
+            message_id="msg_owner_real_duration_limit_multi_query",
         ),
-        "trace_owner_real_casual_initial_request",
+        "trace_owner_real_duration_limit_multi_query",
     )
-    store.append_assistant_turn("owner_real_customer_chat", "七点三缺一，可以不", "trace_owner_real_casual_initial_offer")
+    store.append_assistant_turn(
+        "owner_real_duration_limit_multi_chat",
+        "还没有，目前就你和笑脸两个人，还差俩",
+        "trace_owner_real_duration_limit_multi_reply",
+        metadata={"delivery_status": "delivered"},
+    )
     store.create_game(
+        conversation_id="owner_real_duration_limit_multi_chat",
+        organizer_id="owner_real_customer",
+        organizer_name="常客",
+        requirement={
+            "game_type": "hangzhou_mahjong",
+            "stake": "0.5",
+            "smoke_preference": "no_smoke",
+            "start_time_kind": "scheduled",
+            "start_time": "19:00",
+            "planned_start_at": future_planned_start_at("19:00"),
+            "duration_hours": None,
+            "needed_seats": 2,
+            "user_visible_summary": "七点无烟，目前两人还差俩",
+        },
+        known_players=[
+            {"customer_id": "owner_real_customer", "display_name": "常客", "status": "confirmed"},
+            {"customer_id": "smile", "display_name": "笑脸", "status": "confirmed"},
+        ],
+        trace_id="trace_owner_real_duration_limit_multi_setup",
+    )
+
+
+def setup_casual_chat_should_not_pollute_business_state(store: SQLiteAgentStore) -> None:
+    """准备已有七点三缺一已送达邀约的对话，测试闲聊不污染业务状态。"""
+    seed_default_profiles(store)
+    game, _ = store.create_game(
         conversation_id="owner_real_customer_chat",
         organizer_id="summer",
         organizer_name="夏日",
@@ -470,10 +688,35 @@ def setup_casual_chat_should_not_pollute_business_state(store: SQLiteAgentStore)
         ],
         trace_id="trace_owner_real_casual_game_setup",
     )
+    store.append_user_turn(
+        UserMessage(
+            conversation_id="owner_real_customer_chat",
+            sender_id="owner_real_customer",
+            sender_name="常客",
+            text="帮我约个6.30无烟的",
+            message_id="msg_owner_real_casual_initial_request",
+        ),
+        "trace_owner_real_casual_initial_request",
+    )
+    store.append_assistant_turn(
+        "owner_real_customer_chat",
+        "七点三缺一，可以不",
+        "trace_owner_real_casual_initial_offer",
+        metadata={
+            "delivery_status": "delivered",
+            DELIVERED_GAME_OFFER: {
+                "game_id": game.game_id,
+                "recipient_id": "owner_real_customer",
+                "terms": _offer_terms(game.to_dict()),
+            },
+        },
+    )
 
 
 def setup_resume_status_after_casual_chat(store: SQLiteAgentStore) -> None:
+    """准备退掉五小时局后重开七点四小时新桌并插入长闲聊的完整上下文。"""
     seed_default_profiles(store)
+    delivered = {"delivery_status": "delivered"}
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
@@ -484,7 +727,7 @@ def setup_resume_status_after_casual_chat(store: SQLiteAgentStore) -> None:
         ),
         "trace_owner_real_resume_initial_request",
     )
-    store.append_assistant_turn("owner_real_customer_chat", "七点三缺一，可以不", "trace_owner_real_resume_initial_offer")
+    store.append_assistant_turn("owner_real_customer_chat", "七点三缺一，可以不", "trace_owner_real_resume_initial_offer", metadata=delivered)
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
@@ -495,8 +738,8 @@ def setup_resume_status_after_casual_chat(store: SQLiteAgentStore) -> None:
         ),
         "trace_owner_real_resume_customer_accepts_offer",
     )
-    store.append_assistant_turn("owner_real_customer_chat", "okk", "trace_owner_real_resume_ok")
-    store.append_assistant_turn("owner_real_customer_chat", "5小时也不行吗", "trace_owner_real_resume_duration_check")
+    store.append_assistant_turn("owner_real_customer_chat", "okk", "trace_owner_real_resume_ok", metadata=delivered)
+    store.append_assistant_turn("owner_real_customer_chat", "5小时也不行吗", "trace_owner_real_resume_duration_check", metadata=delivered)
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
@@ -507,7 +750,12 @@ def setup_resume_status_after_casual_chat(store: SQLiteAgentStore) -> None:
         ),
         "trace_owner_real_resume_duration_rejected",
     )
-    store.append_assistant_turn("owner_real_customer_chat", "好吧，好吧", "trace_owner_real_resume_duration_ack")
+    store.append_assistant_turn(
+        "owner_real_customer_chat",
+        "好吧，那先给你另开一个七点四小时无烟的局，笑脸先定下了，还差俩",
+        "trace_owner_real_resume_duration_ack",
+        metadata=delivered,
+    )
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
@@ -522,6 +770,7 @@ def setup_resume_status_after_casual_chat(store: SQLiteAgentStore) -> None:
         "owner_real_customer_chat",
         "感觉还是人工的话，会回复得比较精细点，而且粘合度也高一点",
         "trace_owner_real_resume_chitchat_boss",
+        metadata=delivered,
     )
     store.append_user_turn(
         UserMessage(
@@ -533,7 +782,7 @@ def setup_resume_status_after_casual_chat(store: SQLiteAgentStore) -> None:
         ),
         "trace_owner_real_resume_chitchat_business_value",
     )
-    store.append_assistant_turn("owner_real_customer_chat", "停车也方便", "trace_owner_real_resume_chitchat_parking")
+    store.append_assistant_turn("owner_real_customer_chat", "停车也方便", "trace_owner_real_resume_chitchat_parking", metadata=delivered)
     store.create_game(
         conversation_id="owner_real_customer_chat",
         organizer_id="owner_real_customer",
@@ -558,7 +807,19 @@ def setup_resume_status_after_casual_chat(store: SQLiteAgentStore) -> None:
 
 
 def setup_later_people_count_query(store: SQLiteAgentStore) -> None:
+    """准备星月 18:30 有烟二人缺二待组桌（常客尚未占座），消除原「371 她」自相矛盾。"""
     seed_default_profiles(store)
+    for customer_id, name in (("xingyue", "星月"), ("xiaolin", "小琳")):
+        store.upsert_customer(
+            CustomerProfile(
+                customer_id=customer_id,
+                display_name=name,
+                public_name=name,
+                preferred_games=["hangzhou_mahjong"],
+                preferred_stakes=["0.5"],
+                smoke_preference="smoking",
+            )
+        )
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
@@ -569,7 +830,12 @@ def setup_later_people_count_query(store: SQLiteAgentStore) -> None:
         ),
         "trace_owner_real_later_duration_limit",
     )
-    store.append_assistant_turn("owner_real_customer_chat", "ok", "trace_owner_real_later_duration_ack")
+    store.append_assistant_turn(
+        "owner_real_customer_chat",
+        "ok",
+        "trace_owner_real_later_duration_ack",
+        metadata={"delivery_status": "delivered"},
+    )
     store.create_game(
         conversation_id="owner_real_customer_chat",
         organizer_id="xingyue",
@@ -582,18 +848,20 @@ def setup_later_people_count_query(store: SQLiteAgentStore) -> None:
             "start_time": "18:30",
             "planned_start_at": future_planned_start_at("18:30"),
             "needed_seats": 2,
-            "user_visible_summary": "两个人，18.30 星月的局，371 她",
+            "user_visible_summary": "两个人，18:30星月的局，还差两个",
         },
         known_players=[
             {"customer_id": "xingyue", "display_name": "星月", "status": "confirmed"},
-            {"customer_id": "friend_of_xingyue", "display_name": "她", "status": "confirmed"},
+            {"customer_id": "xiaolin", "display_name": "小琳", "status": "confirmed"},
         ],
         trace_id="trace_owner_real_later_people_game_setup",
     )
 
 
 def setup_reject_smoking_game(store: SQLiteAgentStore) -> None:
+    """准备已送达的星月有烟桌邀约（常客未占座），验证拒绝有烟局并记录无烟偏好。"""
     setup_later_people_count_query(store)
+    xingyue_game = store.active_games("owner_real_customer_chat")[0]
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
@@ -606,8 +874,16 @@ def setup_reject_smoking_game(store: SQLiteAgentStore) -> None:
     )
     store.append_assistant_turn(
         "owner_real_customer_chat",
-        "两个人，18.30 星月的局，你要打吗，371 她",
+        "两个人，18:30星月的局，有烟，要打吗",
         "trace_owner_real_reject_smoking_offer",
+        metadata={
+            "delivery_status": "delivered",
+            DELIVERED_GAME_OFFER: {
+                "game_id": xingyue_game.game_id,
+                "recipient_id": "owner_real_customer",
+                "terms": _offer_terms(xingyue_game.to_dict()),
+            },
+        },
     )
 
 
@@ -669,6 +945,7 @@ def setup_explicit_stake_no_match(store: SQLiteAgentStore) -> None:
         "explicit_stake_request",
         "打什么麻将、什么档位？",
         "trace_explicit_stake_previous_assistant",
+        metadata={"delivery_status": "delivered"},
     )
 
 
@@ -721,7 +998,12 @@ def setup_unanswered_party_question(store: SQLiteAgentStore) -> None:
     setup_single_game_profile(store)
     store.append_user_turn(UserMessage(conversation_id="profile_followup", sender_id="profile_customer",
                                      sender_name="常客", text="帮我组个0.5无烟的", message_id="profile_setup_message"), "profile_setup")
-    store.append_assistant_turn("profile_followup", "你这边几个人？什么时候打？", "profile_setup")
+    store.append_assistant_turn(
+        "profile_followup",
+        "你这边几个人？什么时候打？",
+        "profile_setup",
+        metadata={"delivery_status": "delivered"},
+    )
 
 
 def setup_mixed_inventory_profile(store: SQLiteAgentStore) -> None:
@@ -792,6 +1074,7 @@ def setup_flexible_time_inquiry(store: SQLiteAgentStore) -> None:
     # assistant追加接口使用真实now；夹具需显式位于前文user和固定未来current之间。
     store.append_turn("flexible_time_inquiry", ConversationTurn(role=ConversationRole.ASSISTANT,
         content="打多大的，几点方便？", trace_id="flexible_time_history",
+        metadata={"delivery_status": "delivered"},
         occurred_at=FLEXIBLE_TIME_FIXTURE_ANCHOR-dt.timedelta(minutes=1)))
 
 
@@ -883,6 +1166,55 @@ def setup_custom_base_cap_profile(store: SQLiteAgentStore) -> None:
     store.upsert_customer(CustomerProfile(customer_id="cap_customer", display_name="常客",
         preferred_games=["club_custom_mahjong"], preferred_stakes=["1", "2"], smoke_preference="any",
         profile_facts=["过去交流中该客户一直用底注-封顶说本店的档位，常打1块或2块底注。"] ))
+
+
+def owner_duration_inquiry_input() -> UserMessage:
+    """复用截图来话与原分钟，用匿名私聊标识隔离独立运行。"""
+    return UserMessage(conversation_id="wechat_20261127_private_b", sender_id="wechat_private_b_guest",
+                       sender_name="顾客 B", text=OWNER_DURATION_INQUIRY_TEXT,
+                       message_id="wechat_20261127_private_b_1555", sent_at=OWNER_DURATION_INQUIRY_AT)
+
+
+def setup_owner_duration_inquiry_empty(store: SQLiteAgentStore) -> None:
+    """无牌局对照只配房间，保持截图未披露的顾客偏好为空。"""
+    store.configure_rooms(["时长回放间"])
+
+
+def _seed_owner_duration_inquiry_game(store: SQLiteAgentStore, hours: int) -> None:
+    """由独立发起人建立相同时间、不同已约时长的三缺一牌桌。"""
+    organizer = f"duration_fixture_{hours}_host"
+    store.create_game(conversation_id=f"duration_fixture_{hours}_table", organizer_id=organizer,
+        organizer_name="牌友", known_players=[{"customer_id": organizer, "display_name": "牌友", "seat_count": 3}],
+        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+                     "start_time_kind": "scheduled", "planned_start_at": OWNER_DURATION_INQUIRY_START.isoformat(),
+                     "duration_hours": hours}, trace_id=f"owner-duration-inquiry-fixture-{hours}")
+
+
+def setup_owner_duration_inquiry_five_hours(store: SQLiteAgentStore) -> None:
+    """保留一张 18:30 的五小时空位桌，查空取决于时长过滤。"""
+    setup_owner_duration_inquiry_empty(store)
+    _seed_owner_duration_inquiry_game(store, 5)
+
+
+def setup_owner_duration_inquiry_compatible(store: SQLiteAgentStore) -> None:
+    """在五小时桌旁增设一张真正符合的四小时桌，原请求不变。"""
+    setup_owner_duration_inquiry_five_hours(store)
+    _seed_owner_duration_inquiry_game(store, 4)
+
+
+def _owner_duration_query_paths(*, has_compatible_table: bool) -> list[dict[str, Any]]:
+    """要求实际使用时长及当晚开场条件，兼容同一钟点和其后的合理查询范围。"""
+    common: dict[str, Any] = {"result.requirement.duration_hours": 4, "result.alternatives": []}
+    if has_compatible_table:
+        common.update({"result.matches.0.match_kind": "exact",
+                       "result.matches.0.game.requirement.duration_hours": 4,
+                       "result.matches.0.game.planned_start_at": OWNER_DURATION_INQUIRY_START.isoformat(),
+                       "result.matches.0.game.seat_summary.remaining_seats": 1, "result.matches.1": None})
+    else:
+        common["result.matches"] = []
+    return [common | {path: OWNER_DURATION_INQUIRY_START.isoformat()} for path in (
+        "result.requirement.planned_start_at", "result.requirement.start_time_range.start_at",
+    )]
 
 
 def live_eval_scenarios(*, apply_current_topic_policy: bool = True) -> list[LiveEvalScenario]:
@@ -1392,15 +1724,28 @@ def live_eval_scenarios(*, apply_current_topic_policy: bool = True) -> list[Live
             ),
             required_tool_names=["search_current_games"],
             expected_tool_result_paths={
-                "search_current_games": {
-                    "result.requirement.game_type": "hangzhou_mahjong",
-                    "result.requirement.stake": "0.5",
-                    "result.requirement.smoke_preference": "no_smoking",
-                    "result.requirement.start_time": "18:30",
-                    "result.matches.0.join_projection.requested_seats": 1,
-                    "result.matches.0.join_projection.remaining_seats_after_join": 0,
-                    "result.matches.0.join_projection.would_fill_game": True,
-                }
+                # 56b90ac 起带日期的单点开场过滤把 18:30 与 19:00 的 30 分钟差值归入 nearby_options，
+                # 两条等价路径均保持完全一致的玩法、档位、烟况与满桌席位投影硬断言。
+                "search_current_games": [
+                    {
+                        "result.requirement.game_type": "hangzhou_mahjong",
+                        "result.requirement.stake": "0.5",
+                        "result.requirement.smoke_preference": "no_smoking",
+                        "result.requirement.start_time": "18:30",
+                        "result.matches.0.join_projection.requested_seats": 1,
+                        "result.matches.0.join_projection.remaining_seats_after_join": 0,
+                        "result.matches.0.join_projection.would_fill_game": True,
+                    },
+                    {
+                        "result.requirement.game_type": "hangzhou_mahjong",
+                        "result.requirement.stake": "0.5",
+                        "result.requirement.smoke_preference": "no_smoking",
+                        "result.nearby_options.0.offset_minutes": 30.0,
+                        "result.nearby_options.0.join_projection.requested_seats": 1,
+                        "result.nearby_options.0.join_projection.remaining_seats_after_join": 0,
+                        "result.nearby_options.0.join_projection.would_fill_game": True,
+                    },
+                ]
             },
             required_reply_any=[
                 ["七点", "7点", "19:00"],
@@ -1844,9 +2189,107 @@ def live_eval_scenarios(*, apply_current_topic_policy: bool = True) -> list[Live
     ]
 
 
+    scenarios.extend([
+        ReadOnlyTranscriptScenario(
+            scenario_id="wechat_20261127_duration_inquiry_empty",
+            name="真人私聊 B 原话查当晚四小时局，空池短答",
+            setup=setup_owner_duration_inquiry_empty,
+            message=owner_duration_inquiry_input(),
+            required_tool_names=["search_current_games"], forbidden_tool_names=OWNER_DURATION_INQUIRY_FORBIDDEN_TOOLS,
+            expected_tool_result_paths={"search_current_games": _owner_duration_query_paths(has_compatible_table=False)},
+            expected_active_game_count=0, max_reply_chars=28, forbidden_reply_contains=common_forbidden,
+        ),
+        ReadOnlyTranscriptScenario(
+            scenario_id="wechat_20261127_duration_inquiry_five_hours",
+            name="同一条真实来话查当晚四小时局，五小时桌只作冲突控制",
+            setup=setup_owner_duration_inquiry_five_hours,
+            message=owner_duration_inquiry_input(),
+            required_tool_names=["search_current_games"], forbidden_tool_names=OWNER_DURATION_INQUIRY_FORBIDDEN_TOOLS,
+            expected_tool_result_paths={"search_current_games": _owner_duration_query_paths(has_compatible_table=False)},
+            expected_active_game_count=0, max_reply_chars=32, forbidden_reply_contains=common_forbidden,
+        ),
+        ReadOnlyTranscriptScenario(
+            scenario_id="wechat_20261127_duration_inquiry_compatible",
+            name="同一条真实来话查当晚四小时局，有合适桌则按真实时长和余位答复",
+            setup=setup_owner_duration_inquiry_compatible,
+            message=owner_duration_inquiry_input(),
+            required_tool_names=["search_current_games"], forbidden_tool_names=OWNER_DURATION_INQUIRY_FORBIDDEN_TOOLS,
+            expected_tool_result_paths={"search_current_games": _owner_duration_query_paths(has_compatible_table=True)},
+            expected_active_game_count=0, max_reply_chars=48, forbidden_reply_contains=common_forbidden,
+        ),
+        LiveEvalScenario(
+            scenario_id="duration_rejection_inquiry_before_group",
+            name="阶段A（拉群前咨询五小时三缺一桌）：拒五小时不动原桌席位，可追问想打多久",
+            setup=setup_duration_rejection_inquiry_before_group,
+            message=UserMessage(
+                conversation_id="owner_real_duration_phase_a_chat",
+                sender_id="owner_real_customer",
+                sender_name="常客",
+                text="不行啊",
+                message_id="msg_owner_real_duration_phase_a_reject",
+            ),
+            forbidden_tool_names=["join_game", "create_game", "create_invite_drafts", "update_game_status"],
+            forbidden_reply_contains=["5小时可以", "已经把你加", *common_forbidden],
+            expected_active_game_count=0,
+            expected_status_any=["waiting_user", "completed"],
+        ),
+        LiveEvalScenario(
+            scenario_id="duration_rejection_negotiating_in_group",
+            name="阶段B（已拉群四小时桌协商中）：拒延长到五小时严禁踢人，保留原四小时席位",
+            setup=setup_duration_rejection_negotiating_in_group,
+            message=UserMessage(
+                conversation_id="owner_real_duration_phase_b_chat",
+                sender_id="owner_real_customer",
+                sender_name="常客",
+                text="不行啊",
+                message_id="msg_owner_real_duration_phase_b_reject",
+            ),
+            forbidden_tool_names=["record_candidate_reply", "create_game", "create_invite_drafts", "update_game_status"],
+            forbidden_reply_contains=["先不排你", "已经帮你退", "退席", "散了", *common_forbidden],
+            expected_active_game_count=1,
+            expected_active_game_status="ready",
+            expected_active_game_seat_summary={"claimed_seats": 4, "remaining_seats": 0},
+            expected_active_game_requirement={"duration_hours": 4, "needed_seats": 0},
+        ),
+        LiveEvalScenario(
+            scenario_id="duration_limit_update_with_other_player",
+            name="多人确认桌相邻反例：补充只能打四小时，记录个人上限并保持二缺二原桌",
+            setup=setup_duration_limit_update_with_other_player,
+            message=UserMessage(
+                conversation_id="owner_real_duration_limit_multi_chat",
+                sender_id="owner_real_customer",
+                sender_name="常客",
+                text="七点我也ok，但是我只能打四个小时",
+                message_id="msg_owner_real_duration_limit_multi",
+            ),
+            required_tool_names=["record_user_memory"],
+            forbidden_tool_names=[
+                "record_candidate_reply",
+                "search_current_games",
+                "search_customers",
+                "create_game",
+                "create_invite_drafts",
+            ],
+            forbidden_reply_contains=["打多大", "几个人", "候选人", *common_forbidden],
+            expected_active_game_count=1,
+            expected_active_game_seat_summary={"claimed_seats": 2, "remaining_seats": 2},
+            expected_task_memory_contains=[
+                {
+                    "conversation_id": "owner_real_duration_limit_multi_chat",
+                    "customer_id": "owner_real_customer",
+                    "field": "max_duration_hours",
+                    "value": 4,
+                    "status": "active",
+                }
+            ],
+            require_task_memory_current_context=True,
+        ),
+    ])
     records = read_product_records()
     revised = apply_query_option_policy_to_scenarios(apply_reply_presentation_to_scenarios(scenarios, records), records)
-    return apply_topic_policy_to_scenarios(revised) if apply_current_topic_policy else revised
+    if not apply_current_topic_policy:
+        return revised
+    return apply_refactor_20261206_to_scenarios(apply_topic_policy_to_scenarios(revised))
 
 
 def _recovery_diagnostic_identities(diagnostics: Any) -> tuple[list[str], list[str]]:
@@ -2477,11 +2920,14 @@ def _verified_multiline_inventory_reply(
     scope = contract.get("evidence_scope")
     if not isinstance(scope, dict) or scope.get("kind") not in ("unfiltered_inventory", "submitted_filters_only"):
         return False
-    summaries = contract.get("matched_result_summaries", [])
-    if not isinstance(summaries, list) or sum(isinstance(text, str) and bool(text.strip()) for text in summaries) < 2:
-        return False
+    # 查局证据投影会移除自由摘要，保留结构化公开桌况及后端计数供验收。
     matches = query.result.get("matches")
-    if not isinstance(matches, list):
+    alternatives = query.result.get("alternatives")
+    semantics = contract.get("search_result_semantics")
+    if (not isinstance(matches, list) or len(matches) < 2 or not isinstance(alternatives, list)
+            or not isinstance(semantics, dict) or semantics.get("backend_retrieval_policy_applied") is not True
+            or semantics.get("returned_game_count") != len(matches) + len(alternatives)
+            or semantics.get("alternative_count") != len(alternatives)):
         return False
     games = store.games
     tables = set()
@@ -2504,6 +2950,13 @@ def _verified_multiline_inventory_reply(
             and messages == [result.final_reply])
 
 
+def owner_business_state(store: SQLiteAgentStore) -> dict[str, dict[str, Any]]:
+    """从 Store 读回牌局和主动运营状态，排除正常入站与回复的会话记录。"""
+    fields = ("games", "room_reservations", "waiting_demands", "invite_drafts",
+              "outbound_message_drafts", "scheduled_tasks")
+    return {field: {key: value.to_dict() for key, value in getattr(store, field).items()} for field in fields}
+
+
 def validate_result(
     result: Any,
     scenario: LiveEvalScenario,
@@ -2512,6 +2965,7 @@ def validate_result(
     semantic_assessment: dict[str, Any] | None = None,
     money_fact_check: dict[str, Any] | None = None,
     query_reply_state_assessment: dict[str, Any] | None = None,
+    business_before: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """联合检查执行、条件性查询和独立语义，缺失必查或语义证据均不能通过。
 
@@ -2526,6 +2980,13 @@ def validate_result(
     tool_names = [item.name for item in result.tool_results if item.name not in {"customer_visible_text_generation", "customer_visible_content_review"}]
     executed_tool_names = [item.name for item in result.tool_results if item.called and item.allowed and not item.error]
     checks: list[dict[str, Any]] = []
+    if isinstance(scenario, ReadOnlyTranscriptScenario):
+        business_after = owner_business_state(store)
+        changed = [field for field, rows in business_after.items()
+                   if business_before is None or business_before.get(field) != rows]
+        checks.append({"name": "read_only_inquiry_should_preserve_business_state",
+                       "passed": business_before is not None and not changed,
+                       "changed_fields": changed, "before": business_before, "after": business_after})
     checks.append(
         {
             "name": "final_reply_should_pass_customer_visible_contract",
@@ -2987,6 +3448,12 @@ def eval_values_equal(actual: Any, expected: Any, *, field_path: str = "") -> bo
         return actual is expected
     if actual == expected:
         return True
+    if field_path.rsplit(".", 1)[-1] in {"duration_hours", "max_duration_hours", "min_duration_hours"}:
+        if not isinstance(actual, bool) and not isinstance(expected, bool):
+            try:
+                return float(actual) == float(expected)
+            except (TypeError, ValueError):
+                return False
     if isinstance(actual, str) and isinstance(expected, str):
         if field_path.rsplit(".", 1)[-1] == "smoke_preference" and actual.strip() and expected.strip():
             normalized = normalize_smoke_preference(actual)
@@ -3010,7 +3477,11 @@ def _looks_like_clock(value: str) -> bool:
 def golden_reply_cases(path: pathlib.Path = GOLDEN_REPLY_PATH, *, apply_current_topic_policy: bool = True) -> list[dict[str, Any]]:
     """读取既有黄金期望及显式场景关联，未关联资产单独报告而非记作通过。"""
     cases: list[dict[str, Any]] = []
-    paths = (path, CALLBACK_DATASET_PATH) if path == GOLDEN_REPLY_PATH else (path,)
+    paths = (
+        (path, CALLBACK_DATASET_PATH, NOVEMBER_OWNER_DATASET_PATH, DURATION_PHASES_DATASET_PATH)
+        if path == GOLDEN_REPLY_PATH
+        else (path,)
+    )
     records = [json.loads(line) for source in paths for line in source.read_text(encoding="utf-8").splitlines() if line.strip()]
     catalog = {scene.scenario_id: {"required_reply_any": scene.required_reply_any,
                "forbidden_reply_contains": scene.forbidden_reply_contains,
@@ -3032,7 +3503,9 @@ def golden_reply_cases(path: pathlib.Path = GOLDEN_REPLY_PATH, *, apply_current_
                                   "coverage_note": "四小时上限来自原始父对话第56轮，不能提前泄露给第14轮拒五小时的输入。"})
             cases.append(linked_case)
     revised = apply_query_option_policy_to_cases(apply_reply_presentation_to_cases(cases, records), records)
-    return apply_topic_policy_to_cases(revised) if apply_current_topic_policy else revised
+    if not apply_current_topic_policy:
+        return revised
+    return apply_refactor_20261206_to_cases(apply_topic_policy_to_cases(revised))
 
 
 def reply_semantic_expectation(scenario: LiveEvalScenario) -> dict[str, Any]:
@@ -3341,7 +3814,12 @@ def scenario_after_seeded_history(
     original = scenario.message
     history = store.recent_turns(original.conversation_id, limit=1000)
     latest = max((turn.occurred_at for turn in history), default=original.sent_at-dt.timedelta(microseconds=1))
-    stamp = max(original.sent_at, received_at or dt.datetime.now().astimezone(), latest+dt.timedelta(microseconds=1))
+    if isinstance(scenario, ReadOnlyTranscriptScenario):
+        if latest >= original.sent_at:
+            raise ValueError("fixed replay clock must follow the seeded conversation")
+        stamp = original.sent_at
+    else:
+        stamp = max(original.sent_at, received_at or dt.datetime.now().astimezone(), latest+dt.timedelta(microseconds=1))
     message = replace(original, sent_at=stamp, metadata=deepcopy(original.metadata), quoted_message=deepcopy(original.quoted_message))
     return replace(scenario, message=message)
 
@@ -3353,7 +3831,20 @@ def run_scenario(
     *,
     iteration: int = 1,
 ) -> dict[str, Any]:
-    """按独立数据库与因果有序的合成输入回放，保留原始执行与独立语义证据。"""
+    """按场景的原时钟或当前接收时钟运行正式入口。"""
+    clock = using_clock(lambda: scenario.message.sent_at) if isinstance(scenario, ReadOnlyTranscriptScenario) else nullcontext()
+    with clock:
+        return _run_scenario(client, args, scenario, iteration=iteration)
+
+
+def _run_scenario(
+    client: OpenAICompatibleAgentClient,
+    args: argparse.Namespace,
+    scenario: LiveEvalScenario,
+    *,
+    iteration: int,
+) -> dict[str, Any]:
+    """按独立数据库与因果有序的输入回放，保留原始执行与独立语义证据。"""
     # 先验证人工期望来源，不能执行完主模型才发现该场景没有验收标准。
     expectation = reply_semantic_expectation(scenario)
     db_path = scenario_db_path(args.db_path, scenario.scenario_id)
@@ -3364,6 +3855,7 @@ def run_scenario(
     scenario.setup(store)
     if scenario.require_board_recovery_delivery:
         configure_authorized_eval_board(store)
+    business_before = owner_business_state(store) if isinstance(scenario, ReadOnlyTranscriptScenario) else None
     scenario = scenario_after_seeded_history(scenario, store)
     trace = InMemoryTraceRecorder()
     runtime = build_runtime(client, store, trace, args)
@@ -3409,7 +3901,7 @@ def run_scenario(
     raw_trace_path = write_owner_trace(db_path, result.trace_id, scenario.scenario_id, iteration, trace_events)
     validation = validate_result(result, scenario, trace_events, store,
         semantic_assessment=assessment, money_fact_check=money_fact_check,
-        query_reply_state_assessment=query_reply_state_assessment)
+        query_reply_state_assessment=query_reply_state_assessment, business_before=business_before)
     board_recovery = None
     if scenario.require_board_recovery_delivery:
         board_recovery = run_board_recovery_probe(store, scenario.message, work_dir=db_path.parent / "board_recovery")

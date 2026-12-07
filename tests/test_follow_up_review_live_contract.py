@@ -116,6 +116,13 @@ def test_extended_review_scope_uses_real_tools_and_never_sends_expected_labels(t
             and event["content"]["name"] != "customer_visible_content_review"]
         assert actual["prerequisite_results"] == actual_tools
         assert all(result["called"] and result["allowed"] and not result["error"] for result in actual_tools)
+        if case.get("fixture") == "casual_chat":
+            assert actual["fixture"] == "casual_chat"
+            assert actual["asset_path"] == module.REVIEW_ATTRIBUTION_PATH
+            assert actual_tools == []
+            assert actual["tool_result"] is None
+            assert all(value == 0 for value in actual["persisted_state"].values())
+            continue
         if "fixture" not in case:
             assert actual["fixture"] == "empty_inventory"
             assert actual["asset_path"] == case["asset_path"]

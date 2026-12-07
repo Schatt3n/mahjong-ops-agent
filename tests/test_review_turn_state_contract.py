@@ -1,7 +1,6 @@
 """本轮状态合同只解释枚举，话语是否真正待答仍由审查模型结合上下文判断。"""
 
 from copy import deepcopy
-from pathlib import Path
 
 import pytest
 
@@ -50,13 +49,20 @@ def test_current_reply_turn_semantics_do_not_reclassify_other_stages_or_recipien
     payload = build_reply_self_review_payload(message=message, action=action,
         review_items=[{'item_id': 'reply_to_user', 'recipient_id': recipient, 'text': '好。'}],
         context_payload={}, review_scope=scope)
-    assert payload['action_boundary'].get('turn_state_semantics') is None
+    if scope == 'tool_calls':
+        assert 'action_boundary' not in payload
+    else:
+        assert payload['action_boundary'].get('turn_state_semantics') is None
 
 
-def test_review_prompt_requires_both_directions_and_separates_turn_from_business_lifecycle():
+def test_review_contract_requires_both_directions_and_separates_turn_from_business_lifecycle():
     """固定状态错配不是文风选项，普通话题的真正问题也可形成待答。"""
-    prompt = (Path(__file__).resolve().parents[1] / 'src/mahjong_agent_runtime/prompts/agent_runtime_reply_self_review.md').read_text()
-    assert 'action_boundary.turn_state_semantics' in prompt
-    assert '没有真实待答问题的纯告知必须 completed' in prompt
-    assert '生活、工作等非业务交流' in prompt
-    assert '反问、礼貌收尾、可能继续聊天或原局未成' in prompt
+    message = UserMessage(conversation_id="casual", sender_id="guest", sender_name="客户", text="今晚好冷")
+    action = AgentAction(goal="接话", objective_status="waiting_user", reasoning_summary="", reply_to_user="你到家了吗")
+    payload = build_reply_self_review_payload(message=message, action=action, context_payload={},
+        review_scope="reply_to_user", review_items=[{"item_id": "reply_to_user", "recipient_id": message.sender_id,
+                                                    "text": action.reply_to_user}])
+    assert payload["action_boundary"]["turn_state_semantics"]["current_user_answer_requirement"] == "required"
+    assert any("真实待答问题或选择须 waiting_user" in rule and "无待答的纯告知须 completed" in rule
+               and "本轮结束不等于原业务完成" in rule and "不凭问号" in rule
+               for rule in payload["semantic_fidelity_contract"]["rules"])

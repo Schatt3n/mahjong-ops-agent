@@ -2,7 +2,6 @@
 
 from datetime import datetime
 import json
-from pathlib import Path
 
 import pytest
 
@@ -10,20 +9,22 @@ from mahjong_agent_runtime import (
     AgentAction, AgentContextBuilder, AgentRuntime, CustomerProfile, InMemoryAgentStore, InMemoryTraceRecorder,
     QuotedMessageRef, SQLiteAgentStore, StaticAgentClient, ToolCall, ToolGateway, UserMessage,
 )
+from mahjong_agent_runtime.copywriting import build_customer_visible_text_generation_payload
 from mahjong_agent_runtime.customer_visible_contract import (
-    PREFERRED_OPERATION_ACK_PHRASES, customer_visible_own_seat_violations, customer_visible_table_start_violations,
+    PREFERRED_OPERATION_ACK_PHRASES, customer_visible_arrival_play_violations,
+    customer_visible_current_recruiting_declaration, customer_visible_own_seat_violations, customer_visible_table_start_violations,
 )
-from mahjong_agent_runtime.customer_visible_review import build_reply_self_review_payload
+from mahjong_agent_runtime.customer_visible_review import build_reply_self_review_payload, normalize_item_reviews
+from mahjong_agent_runtime.domains.context_builders.builder import read_main_agent_system_contract
 from mahjong_agent_runtime.domains.context_builders.tool_results import compact_tool_result_dict
 from mahjong_agent_runtime.domains.delivered_game_offer import own_seat_fact_for_private_reply
+from mahjong_agent_runtime.domains.invitation_policy import INVITE_DECLINE_NOT_WITHDRAWAL
 from mahjong_agent_runtime.domains.query_contract import game_query_strategy_contract
+from mahjong_agent_runtime.domains.tools.shared import CANDIDATE_REPLY_NEXT_STEP_POLICIES
 from mahjong_agent_runtime.models import using_clock
 from mahjong_agent_runtime.services import ToolExecutionService
 from tests.simulation.venue_channel import AGENT_ID, OWNER_ID, MessageEnvelope, SandboxChannel
 from tests.simulation.venue_fixture import _call, _reply
-
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def main_context():
@@ -103,17 +104,21 @@ def test_on_site_arrival_guidance_separates_reported_arrival_seat_and_staffed_ha
     review = build_reply_self_review_payload(message=message, action=action, context_payload=context,
         review_scope="reply_to_user", review_items=[{"item_id": "reply_to_user", "recipient_id": "customer", "text": text}])
 
+    assert review["current_message"]["text"] == message.text
     assert review["review_items"][0]["text"] == text
     assert review["sender_active_game_memberships"] == context["sender_active_game_memberships"]
     assert review["turn_tool_evidence"][0]["result"]["available_room_ids"] == ["东一包间"]
-    prompts = ROOT / "src/mahjong_agent_runtime/prompts"
-    main = (prompts / "agent_runtime_system.md").read_text(encoding="utf-8")
-    reviewer = (prompts / "agent_runtime_reply_self_review.md").read_text(encoding="utf-8")
-    main_rule = next(line for line in main.splitlines() if "顾客到了问坐哪桌" in line)
-    review_rule = next(line for line in reviewer.splitlines() if "审查到店交接和问桌号" in line)
-    assert all(phrase in main for phrase in ("实际签到须由可信门店事件证明", "不要为此重报座"))
-    assert all(phrase in main_rule for phrase in ("实际分配且允许披露", "不能证明分配", "不虚构前台", "有责任人的现场交接"))
-    assert all(phrase in review_rule for phrase in ("同一局已分配", "有责任人的真实交接", "semantic_contradiction", "确认已留席"))
+    assert not any(game.get("assigned_room") for game in review["active_game_visible_summaries"])
+    assert review["follow_up_commitment_evidence"] == []
+    assert review["game_query_strategy_contract"]["time_commitment_evidence"] == (
+        context["planning_contract"]["game_query_strategy_contract"]["time_commitment_evidence"]
+    )
+    assert "空房、系统时钟和客户画像不能证明人员已齐、到店时刻或开局保证" in (
+        review["game_query_strategy_contract"]["time_commitment_evidence"]
+    )
+    lookup = context["planning_contract"]["tool_selection_hints"]["game_lookup_vs_room_availability"]
+    assert "search_current_games 查询可拼局；check_room_availability 查询物理房态" in lookup
+    assert "二者不能互替" in lookup
 
 
 def test_review_uses_same_tables_structured_seats_over_stored_free_text():
@@ -145,6 +150,106 @@ def test_review_uses_same_tables_structured_seats_over_stored_free_text():
     assert "semantic_contradiction" in rule
 
 
+def test_private_review_prefers_live_seats_only_for_the_bound_table():
+    """私聊发前复查能更新当前同桌席位，历史查询事实仍独立留存。"""
+    message, context = main_context()
+    table = {"game_id": "current-table", "planned_start_at": "2026-11-26T19:30:00+08:00", "status": "forming",
+             "seat_summary": {"claimed_seats": 1, "remaining_seats": 3, "seats_total": 4}}
+    other = {**table, "game_id": "other-table"}
+    context["turn_tool_evidence"] = [{
+        "name": "search_current_games", "called": True, "allowed": True, "error": None,
+        "result": {"matches": [{"game": table}, {"game": other}]},
+    }]
+    action = AgentAction(goal="答复余位", objective_status="completed", reasoning_summary="", reply_to_user="还差两位。")
+    payload = build_reply_self_review_payload(message=message, action=action, context_payload=context,
+        review_scope="reply_to_user", review_items=[{
+            "item_id": "reply_to_user", "recipient_id": message.sender_id, "text": action.reply_to_user,
+            "seat_claim_evidence": [{**table, "remaining_seats": 2, "seats_total": 4, "remaining_seats_after_join": 1}],
+        }])
+    facts = {row["game_id"]: row for row in payload["semantic_fidelity_contract"]["seat_count_evidence"]}
+    assert facts["current-table"]["remaining_seats"] == 2
+    assert facts["current-table"]["remaining_seats_after_join"] == 1
+    assert facts["other-table"]["remaining_seats"] == 3
+    assert payload["turn_tool_evidence"][0]["result"]["matches"][0]["game"]["seat_summary"]["remaining_seats"] == 3
+
+
+@pytest.mark.parametrize(("scope", "recipient", "verified", "remaining", "expected"), [
+    ("reply_to_user", "customer", True, 2, 2),
+    ("reply_to_user", "customer", False, 2, 3),
+    ("reply_to_user", "customer", True, 5, 3),
+    ("reply_to_user", "someone-else", True, 2, 3),
+    ("tool_message", "customer", True, 2, 3),
+])
+def test_group_review_uses_verified_live_seats_over_old_same_table_data(scope, recipient, verified, remaining, expected):
+    """只有当前群回信对应的有效同桌复查能覆盖旧席位，审查投影仅带公开人数。"""
+    _, context = main_context()
+    message = UserMessage(conversation_id="group-customer", sender_id="customer", sender_name="客户",
+                          text="这桌还差几个", message_id="group-inquiry", metadata={"source": "group"})
+    game = {"game_id": "public-game", "planned_start_at": "2026-11-26T19:30:00+08:00", "status": "forming",
+            "seat_summary": {"claimed_seats": 1, "remaining_seats": 3, "seats_total": 4}}
+    context["previous_tool_results"] = [{
+        "name": "search_current_games", "called": True, "allowed": True, "result": {"matches": [{"game": game}]},
+    }]
+    context["recent_conversation"] = [{"role": "assistant", "content": "这桌一缺三。"}]
+    text = "还差两位。"
+    action = AgentAction(goal="回复同桌余位", objective_status="completed", reasoning_summary="", reply_to_user=text)
+    payload = build_reply_self_review_payload(message=message, action=action, context_payload=context,
+        review_scope=scope, review_items=[{
+            "item_id": scope, "recipient_id": recipient, "channel": "group", "text": text,
+            "seat_claim_evidence": [{**game, "reply_table_reference_verified": verified,
+                                     "remaining_seats": remaining, "seats_total": 4,
+                                     "participants": ["private-customer-id"]}],
+        }])
+    row, = payload["semantic_fidelity_contract"]["seat_count_evidence"]
+    assert row["remaining_seats"] == expected
+    assert row["claimed_seats"] == 4 - expected
+    assert "participants" not in row
+
+
+@pytest.mark.parametrize(("scope", "channel", "recorded", "text"), [
+    ("reply_to_user", "private", False, "那桌还没齐，几点开也没定。"),
+    ("reply_to_user", "private", False, "你想约几点开？"),
+    ("reply_to_user", "private", True, "还缺三位，几点开还没定。"),
+    ("reply_to_user", "group", False, "你想约几点开？"),
+    ("tool_message", "private", False, "晚上想打杭麻吗？"),
+])
+def test_review_projects_current_seats_for_private_table_progress_claims(scope, channel, recorded, text):
+    """未兑现的服务提议及审查文案均不产生桌况，真实登记仍可按席位说明进展。"""
+    _, context = main_context()
+    message = UserMessage(conversation_id="progress", sender_id="customer", sender_name="客户",
+                          text="刚才说帮我凑的，几点能打？", message_id="progress-question")
+    context["recent_conversation"] = [{"role": "assistant", "content": "要不要我帮你凑一桌？"}]
+    context["turn_tool_evidence"] = [{
+        "name": "customer_visible_content_review", "called": True, "allowed": True,
+        "result": {"approved": True, "suggested_text": "那桌还没齐，几点开也没定。"},
+    }]
+    seat_summary = {"claimed_seats": 1, "remaining_seats": 3, "seats_total": 4}
+    context["active_game_visible_summaries"] = [{
+        "game_id": "recorded-table", "planned_start_at": None, "seat_summary": seat_summary,
+    }] if recorded else []
+    action = AgentAction(goal="答复组局进展", objective_status="waiting_user", reasoning_summary="", reply_to_user=text,
+                         objective_state={"reply_scope": {"allowed_response_facts": ["还在凑人"]}})
+    recipient = message.sender_id if scope == "reply_to_user" else "invitee"
+    payload = build_reply_self_review_payload(message=message, action=action, context_payload=context,
+        review_scope=scope, review_items=[{"item_id": scope, "recipient_id": recipient, "channel": channel, "text": text}])
+    fidelity = payload["semantic_fidelity_contract"]
+    progress_rules = [rule for rule in fidelity["rules"] if "此次没有可用的结构化席位依据" in rule]
+    assert payload["review_items"][0]["text"] == text
+    if scope != "reply_to_user" or channel != "private":
+        assert "seat_count_evidence" not in fidelity
+        assert not progress_rules
+        return
+    if recorded:
+        assert not progress_rules
+    else:
+        rule, = progress_rules
+        assert all(term in rule for term in ("尚未登记", "unsupported_conclusion"))
+    assert fidelity["seat_count_evidence"] == ([{
+        "game_id": "recorded-table", "planned_start_at": None, **seat_summary,
+        "four_seat_shorthand": "173 / 一缺三", "remaining_seats_display": "还缺3人",
+    }] if recorded else [])
+
+
 def test_room_label_is_projected_only_to_a_current_private_participant(tmp_path):
     """同局房间来自店员已落库分配，顾客能看到桌名和可用时刻，其他会话或群内看不到。"""
     from datetime import timedelta
@@ -169,6 +274,15 @@ def test_room_label_is_projected_only_to_a_current_private_participant(tmp_path)
         visible, = built["active_game_visible_summaries"]
         assert visible["game_id"] == game.game_id and visible["assigned_room"] == expected
         assert "staff-east-internal-id" not in json.dumps(built, ensure_ascii=False)
+        reply = "东一桌七点能用。"
+        action = AgentAction(goal="告知实际已分配的房间", objective_status="completed",
+                             reasoning_summary="", reply_to_user=reply)
+        review = build_reply_self_review_payload(message=inbound, action=action, context_payload=built,
+            review_scope="reply_to_user", review_items=[{"item_id": "reply_to_user", "recipient_id": "customer", "text": reply}])
+        reviewed_game, = review["active_game_visible_summaries"]
+        assert reviewed_game["game_id"] == game.game_id and reviewed_game["assigned_room"] == expected
+        rules = review["semantic_fidelity_contract"]["rules"]
+        assert any("assigned_room.access_window_started" in rule and "不保证准时开打" in rule for rule in rules)
 
         for message in (UserMessage("host-chat", "outsider", "顾客", inbound.text, sent_at=assigned_at),
                         UserMessage("room-chat", "customer", "顾客", inbound.text,
@@ -178,6 +292,30 @@ def test_room_label_is_projected_only_to_a_current_private_participant(tmp_path)
 
     assert store.require_game(game.game_id).actual_started_at is None
     assert not store.require_game(game.game_id).actual_attendee_ids
+
+
+def test_review_distinguishes_actual_duration_options_and_projected_seats():
+    """真人同一开场的四小时和五小时两桌，审查须分别看到真实时长和假设余位。"""
+    message, context = main_context()
+    matches = []
+    for hours, remaining in ((4, 2), (5, 1)):
+        matches.append({
+            "game": {"game_id": f"table-{hours}h", "planned_start_at": "2026-11-26T18:30:00+08:00",
+                     "seat_summary": {"claimed_seats": 4 - remaining, "remaining_seats": remaining, "seats_total": 4},
+                     "requirement": {"duration_hours": hours}},
+            "join_projection": {"sender_already_joined": False, "would_overfill_game": False,
+                                "requested_seats": 1, "remaining_seats_before_join": remaining,
+                                "remaining_seats_after_join": remaining - 1},
+        })
+    context["turn_tool_evidence"] = [{"name": "search_current_games", "called": True, "allowed": True,
+                                      "result": {"matches": matches}}]
+    text = "4小时加你三缺一五小时加你齐了"
+    action = AgentAction(goal="比较两桌时长及空位", objective_status="completed", reasoning_summary="", reply_to_user=text)
+    payload = build_reply_self_review_payload(message=message, action=action, context_payload=context,
+        review_scope="reply_to_user", review_items=[{"item_id": "reply_to_user", "recipient_id": "customer", "text": text}])
+    evidence = payload["semantic_fidelity_contract"]["seat_count_evidence"]
+    assert [(fact["agreed_duration_hours"], fact["remaining_seats"], fact["remaining_seats_after_join"])
+            for fact in evidence] == [(4, 2, 1), (5, 1, 0)]
 
 
 def test_review_projects_distinct_tables_and_updates_only_the_same_game_id():
@@ -297,6 +435,43 @@ def test_live_seats_override_erroneous_review_approval_before_customer_delivery(
 
 
 @pytest.mark.parametrize("review_enabled", [True, False])
+def test_fixed_opening_reply_does_not_relabel_the_customers_own_table(tmp_path, review_enabled):
+    """认真核对已登记原桌的正式回执，独审放行与关闭都不能让错误开场方式送达。"""
+    at = datetime.fromisoformat("2026-11-25T19:00:00+08:00")
+    opening = at.replace(minute=30)
+    source = "我那桌七点半还缺几位？"
+    wrong = "还是按七点半开。现在还差三位，人齐就开。"
+    corrected = "原定七点半开，还差三位。到点没齐再商量。"
+    model = StaticAgentClient([_reply(wrong), _reply(corrected)])
+    reviewer = StaticAgentClient([json.dumps({
+        "approved": True, "needs_human": False, "violations": [], "reasoning_summary": "同意",
+        "item_reviews": [{"item_id": "reply_to_user", "approved": True, "violations": [], "reasoning_summary": "同意",
+                          "suggested_safe_text": text, "follow_up_commitments": []}],
+    }, ensure_ascii=False) for text in (wrong, corrected)])
+    store = SQLiteAgentStore(tmp_path / "fixed-opening.sqlite3")
+    traces = InMemoryTraceRecorder()
+    runtime = AgentRuntime(store=store, llm_client=model, trace_recorder=traces, reply_self_review_enabled=review_enabled,
+                           reply_self_review_client=reviewer)
+    channel = SandboxChannel(runtime, room_id="fixed-opening-test", identities={"host": "顾客"}, archive_path=tmp_path / "chat.sqlite3")
+    with using_clock(lambda: at):
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), organizer_id="host",
+            organizer_name="顾客", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled",
+                                             "planned_start_at": opening.isoformat()}, known_players=[], trace_id="seed")
+        result = channel.send(MessageEnvelope("fixed-opening-message", "host", source, at, "private", AGENT_ID))
+
+    assert [row["text"] for row in channel.events_for("host")] == [source, corrected]
+    assert store.require_game(game.game_id).to_dict() == game.to_dict()
+    events = traces.get_trace(result["trace_id"])
+    decisions = [event.content["approved"] for event in events if event.step == "customer_visible_content_review_result"]
+    assert decisions == ([True, True] if review_enabled else [])
+    rule = "customer_visible_contract:game_start.fixed_table_opening_mode_conflict"
+    feedback, = [event.content["result"] for event in events if event.step == "tool_result"
+                 and rule in event.content.get("result", {}).get("violations", [])]
+    assert feedback["same_table_membership_evidence"]["planned_start_at"] == opening.isoformat()
+    assert not feedback["seat_claim_evidence"]
+
+
+@pytest.mark.parametrize("review_enabled", [True, False])
 def test_expired_planned_opening_cannot_be_delivered_as_actual_start(tmp_path, review_enabled):
     """真实查询和私聊收件复现原局仍在凑人，错误的模型批准或关闭审查均不放行。"""
     at = datetime.fromisoformat("2026-11-25T19:35:00+08:00")
@@ -347,7 +522,7 @@ def test_expired_planned_opening_cannot_be_delivered_as_actual_start(tmp_path, r
                  if rule in item.get("result", {}).get("violations", [])]
     assert feedback["seat_claim_evidence"] == [{"game_id": game.game_id, "status": "forming",
         "actual_started_at": None, "planned_start_at": opening_at, "game_type": "hangzhou_mahjong",
-        "remaining_seats": 3, "seats_total": 4}]
+        "remaining_seats": 3, "remaining_seats_after_join": 2, "seats_total": 4}]
     receipt, = result["archive_outputs"]
     assert receipt["text"] == corrected and receipt["recipient_id"] == "guest"
     assert receipt["source_message_id"] == message.message_id and receipt["trace_id"] == result["trace_id"]
@@ -375,6 +550,163 @@ def test_start_state_guard_preserves_questions_uncertainty_and_other_table_scope
     assert not customer_visible_table_start_violations("那桌已经开打了。", [
         {key: value for key, value in fact.items() if key != "actual_started_at"}])
     assert not customer_visible_table_start_violations("那桌已经开打了。", [fact, {**fact, "game_id": "other"}])
+
+
+@pytest.mark.parametrize(("known_table", "review_enabled"), [
+    ("none", True), ("none", False), ("empty_lookup", True), ("own", True), ("lookup", True),
+])
+def test_current_recruiting_claim_requires_registered_table_before_reply_persistence(tmp_path, known_table, review_enabled):
+    """复演明知无桌仍报凑人以及真实桌况，核对独立审查、后端落库和实际收件。"""
+    at = datetime.fromisoformat("2026-11-25T19:00:00+08:00")
+    inbound = "老板 刚才说帮我凑的那桌 大概几点能开 我19点41能到 打三个小时左右"
+    asserted = "还没凑齐，开场也还没定。你想约几点开？"
+    clarification = "你想约几点开？"
+    if known_table == "lookup":
+        inbound = "七点后杭麻一块那桌，人齐了吗？"
+        asserted = "这桌还在凑人，还差三位。"
+    elif known_table == "empty_lookup":
+        asserted = "还在凑人，开场还没定。你想约几点开？"
+    terms = {"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "asap_when_full",
+             "opening_not_before_at": "2026-11-25T19:00:00+08:00"}
+    no_table = known_table in {"none", "empty_lookup"}
+    replies = [asserted, clarification] if no_table else [asserted]
+    action_outputs = [_reply(text, status="waiting_user") for text in replies]
+    if known_table in {"lookup", "empty_lookup"}:
+        action_outputs.insert(0, _call("search_current_games", {"requirement": terms, "lookup_scope": "specific_table"}))
+    model = StaticAgentClient(action_outputs)
+    reviewer = StaticAgentClient([
+        json.dumps({"approved": True, "needs_human": False, "violations": [], "reasoning_summary": "同意",
+                    "item_reviews": [{"item_id": "reply_to_user", "approved": True, "violations": [],
+                        "reasoning_summary": "同意", "suggested_safe_text": text, "follow_up_commitments": []}]},
+                   ensure_ascii=False)
+        for text in replies
+    ])
+    store = SQLiteAgentStore(tmp_path / "recruiting.sqlite3")
+    trace_recorder = InMemoryTraceRecorder()
+    runtime = AgentRuntime(llm_client=model, store=store, trace_recorder=trace_recorder,
+                           reply_self_review_enabled=review_enabled, reply_self_review_client=reviewer)
+    channel = SandboxChannel(runtime, room_id="recruiting-proof", identities={"guest": "顾客", "other": "牌友"},
+                             archive_path=tmp_path / "chat.sqlite3")
+    conversation_id = channel.private_conversation_id("guest")
+    with using_clock(lambda: at):
+        if not no_table:
+            host = "guest" if known_table == "own" else "other"
+            game, _ = store.create_game(conversation_id=channel.private_conversation_id(host), organizer_id=host,
+                organizer_name=host, requirement=terms, known_players=[], trace_id="seed")
+        result = channel.send(MessageEnvelope("current-recruiting", "guest", inbound, at, "private", AGENT_ID))
+        current_tables = store.active_games()
+    history = trace_recorder.get_trace(result["trace_id"])
+    reviews = [event.content for event in history if event.step == "customer_visible_content_review_result"]
+    assert [review["approved"] for review in reviews] == ([True] * len(replies) if review_enabled else [])
+    rule = "customer_visible_contract:table_recruitment.no_registered_table"
+    rejections = [event.content["result"] for event in history
+                  if event.step == "tool_result" and rule in event.content.get("result", {}).get("violations", [])]
+    if no_table:
+        rejection, = rejections
+        assert rejection["registered_table_in_private_scope"] is False
+        assert not current_tables
+        retry = json.loads(model.calls[-1]["messages"][-1]["content"])
+        assert any(rule in item.get("result", {}).get("violations", []) for item in retry["turn_tool_evidence"])
+        if known_table == "empty_lookup":
+            lookup, = [event.content for event in history
+                       if event.step == "tool_result" and event.content.get("name") == "search_current_games"]
+            assert lookup["called"] and not lookup["error"] and lookup["result"]["matches"] == []
+    else:
+        assert not rejections
+        assert [table.game_id for table in current_tables] == [game.game_id]
+        if known_table == "lookup":
+            lookup, = [event.content for event in history
+                       if event.step == "tool_result" and event.content.get("name") == "search_current_games"]
+            assert lookup["result"]["matches"][0]["game"]["game_id"] == game.game_id
+    final_text = replies[-1]
+    assistant_turn, = [turn for turn in store.recent_turns(conversation_id) if turn.role == "assistant"]
+    assert assistant_turn.content == final_text and assistant_turn.metadata["delivery_status"] == "delivered"
+    receipt, = result["archive_outputs"]
+    assert receipt["text"] == final_text and receipt["recipient_id"] == "guest"
+    assert receipt["source_message_id"] == "current-recruiting"
+    assert [row["text"] for row in channel.events_for("guest")] == [inbound, final_text]
+    store._connection.close()
+
+
+def test_current_recruiting_claim_leaves_questions_and_other_table_scope_to_review():
+    """仅识别开头独立陈述的现状，保留新局询问、未登记、引语、条件和别桌。"""
+    for declaration in ("还没凑齐，开场还没定。你几点能开？", "这桌正在凑人。", "本局还没有凑齐！"):
+        assert customer_visible_current_recruiting_declaration(declaration)
+    for text in ("这桌几点开合适？", "这桌还没登记。你想约几点？", "这桌还没凑齐吗？", "还没凑齐，是吗？",
+                 "这桌还没凑齐的话先别出发。", "还没凑齐，就再等等。", "如果人齐就开。", "你说「还没凑齐」？",
+                 "另外那桌还在凑人。", "七点那桌还在凑人。", "我可以帮你凑人。"):
+        assert not customer_visible_current_recruiting_declaration(text), text
+
+
+@pytest.mark.parametrize("review_enabled", [True, False])
+def test_reserved_seat_does_not_guarantee_play_on_arrival_without_table_lookup(tmp_path, review_enabled):
+    """已登记本人席位、同轮无查局，审查漏判也不可把还缺三人发成到店就能打。"""
+    created = datetime.fromisoformat("2026-11-26T11:37:00+08:00")
+    at = datetime.fromisoformat("2026-11-26T11:55:00+08:00")
+    inbound = "老板 我这边路上有点堵 原先说的钟点可能晚个十几分钟 凑的那桌人齐了先开 我到了就上"
+    wrong = "行，位置给你留着，到了直接上桌。"
+    corrected = "位子还在。这桌还差三位，得等人齐。"
+    model = StaticAgentClient([_reply(wrong), _reply(corrected)])
+    reviewer = StaticAgentClient([
+        json.dumps({"approved": True, "needs_human": False, "violations": [], "reasoning_summary": "同意",
+                    "item_reviews": [{"item_id": "reply_to_user", "approved": True, "violations": [],
+                        "reasoning_summary": "同意", "suggested_safe_text": text, "follow_up_commitments": []}]},
+                   ensure_ascii=False)
+        for text in (wrong, corrected)
+    ])
+    store = SQLiteAgentStore(tmp_path / "arrival-readiness.sqlite3")
+    traces = InMemoryTraceRecorder()
+    runtime = AgentRuntime(llm_client=model, store=store, trace_recorder=traces,
+                           reply_self_review_enabled=review_enabled, reply_self_review_client=reviewer)
+    channel = SandboxChannel(runtime, room_id="arrival-readiness", identities={"guest": "顾客"},
+                             archive_path=tmp_path / "chat.sqlite3")
+    terms = {"game_type": "sichuan_mahjong", "start_time_kind": "asap_when_full", "smoke_preference": "no_smoking",
+             "stake_range": {"min": 0.5, "max": 1}}
+    with using_clock(lambda: created):
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("guest"), organizer_id="guest",
+            organizer_name="顾客", requirement=terms, known_players=[], trace_id="previous-create")
+    with using_clock(lambda: at):
+        result = channel.send(MessageEnvelope("late-notice", "guest", inbound, at, "private", AGENT_ID))
+
+    if review_enabled:
+        payload = json.loads(reviewer.calls[0]["messages"][-1]["content"])
+        item, = payload["review_items"]
+        assert "seat_claim_evidence" not in item
+        assert item["same_table_membership_evidence"] == {
+            "game_id": game.game_id, "game_type": "sichuan_mahjong", "smoke_preference": "no_smoking",
+            "stake_label": "0.5～1元", "planned_start_at": None, "participation_already_recorded": True,
+            "status": "forming", "remaining_seats": 3, "actual_started_at": None,
+        }
+    assert len(reviewer.calls) == (2 if review_enabled else 0)
+    history = traces.get_trace(result["trace_id"])
+    tool_events = [event.content for event in history if event.step == "tool_result"]
+    assert {tool["name"] for tool in tool_events} == {"customer_visible_content_review"}
+    violation = "customer_visible_contract:table_readiness.unverified_arrival_play"
+    feedback, = [tool["result"] for tool in tool_events if violation in tool["result"].get("violations", ())]
+    assert feedback["same_table_membership_evidence"]["participation_already_recorded"] is True
+    assert feedback["same_table_membership_evidence"]["remaining_seats"] == 3
+    receipt, = result["archive_outputs"]
+    assert receipt["text"] == corrected and receipt["recipient_id"] == "guest"
+    assert receipt["source_message_id"] == "late-notice" and receipt["trace_id"] == result["trace_id"]
+    assert [row["text"] for row in channel.events_for("guest")] == [inbound, corrected]
+    assert store.require_game(game.game_id).to_dict() == game.to_dict()
+    store._connection.close()
+
+
+def test_reserved_seat_arrival_guard_preserves_uncertainty_conditions_and_scope():
+    """当前原桌缺人的无条件承诺触发规则，明确等待、疑问和别桌不继承此桌局况。"""
+    fact = {"game_id": "table", "status": "forming", "remaining_seats": 2,
+            "participation_already_recorded": True, "actual_started_at": None}
+    for text in ("行，位置给你留着，到了直接上桌。", "你到店就可以开打。", "你们一到就能打牌。", "过来就能开局。"):
+        assert customer_visible_arrival_play_violations(text, fact) == ["table_readiness.unverified_arrival_play"]
+    for text in ("等人齐了，你到了直接上桌。", "你到了先等人齐，再打。", "如果四个人都来了，你到了就能打。",
+                 "你到了就能开打吗？", "你到了就能开打，是吗？", "你到了不一定就能打。",
+                 "另一桌，你到店就能打。", "他说「到了直接上桌」，我再核实下。", "这桌还差三位，人齐再开。"):
+        assert not customer_visible_arrival_play_violations(text, fact), text
+    for inapplicable in (None, {**fact, "status": "ready", "remaining_seats": 0},
+                         {**fact, "actual_started_at": "2026-11-26T19:08:00+08:00"},
+                         {**fact, "participation_already_recorded": False}):
+        assert not customer_visible_arrival_play_violations("你一到就能开打。", inapplicable)
 
 
 def test_actual_start_survives_search_transport_without_private_attendee_data():
@@ -485,7 +817,7 @@ def test_live_0151_duration_fit_requires_same_table_agreement(tmp_path, agreed, 
 def test_v6_pending_invite_cannot_be_delivered_as_own_seat(
     tmp_path, case, at, previous, previous_reply, inbound, wrong, corrected, review_enabled,
 ):
-    """使用两次原始私聊来话和真实待发邀约，核对归属拒绝、重写与原来源送达。"""
+    """待发邀约不能证明客户占席。查到另桌后，只发送已查实的不带归属的局况。"""
     stamp = datetime.fromisoformat(at)
     opening = "2026-11-25T19:30:00+08:00"
     simulated_steps = [] if case == "0402" else [_call("record_user_memory", {"task_memories": [{
@@ -493,7 +825,10 @@ def test_v6_pending_invite_cannot_be_delivered_as_own_seat(
         "field": "max_duration_hours", "value": 2.5, "evidence": "我最多打到十一点",
         "confidence": 0.9, "risk_level": "low",
     }]})]
-    model = StaticAgentClient([*simulated_steps, _reply(wrong),
+    lookup = [] if case == "0402" else [_call("search_current_games", {"lookup_scope": "specific_table",
+        "requirement": {"start_time": "19:30", "planned_start_at": opening, "start_time_kind": "scheduled",
+                        "stake": "0.5"}})]
+    model = StaticAgentClient([*simulated_steps, _reply(wrong), *lookup,
                                _reply(corrected, status="waiting_user" if case == "0402" else "completed")])
     reviewer = StaticAgentClient([json.dumps({
         "approved": True, "needs_human": False, "violations": [], "reasoning_summary": "座位数量正确",
@@ -526,25 +861,33 @@ def test_v6_pending_invite_cannot_be_delivered_as_own_seat(
             organizer_id="host", organizer_name="牌友",
             requirement={"start_time_kind": "scheduled", "planned_start_at": opening, "stake": 0.5},
             known_players=[], trace_id="seed")
-        store.create_invite_drafts(game_id=game.game_id, trace_id="seed",
+        drafts, _ = store.create_invite_drafts(game_id=game.game_id, trace_id="seed",
             invitations=[{"customer_id": "guest", "display_name": "顾客", "message_text": "七点半那桌，你打吗？"}])
     with using_clock(lambda: stamp):
         result = channel.send(MessageEnvelope("current", "guest", inbound, stamp, "private", AGENT_ID))
     payload = json.loads(model.calls[0]["messages"][-1]["content"])
-    assert [row["game_id"] for row in payload["active_game_visible_summaries"]] == [game.game_id]
+    assert payload["active_game_visible_summaries"] == []
     assert payload.get("sender_active_game_memberships", []) == []
+    assert store.invite_drafts[drafts[0].draft_id].status.value == "pending_approval"
     assert store.require_game(game.game_id).remaining_seats() == 3
     assert [claim["contact_id"] for claim in store.require_game(game.game_id).seat_claims()] == ["host"]
-    successful_tools = [event.content["name"] for event in traces.get_trace(result["trace_id"])
+    history = traces.get_trace(result["trace_id"])
+    successful_tools = [event.content["name"] for event in history
                         if event.step == "tool_result" and event.content.get("name") != "customer_visible_content_review"
                         and event.content.get("called") and event.content.get("allowed") and not event.content.get("error")]
-    assert successful_tools == (["record_user_memory"] if case == "0146" else [])
-    rule = "customer_visible_contract:seat_claim.customer_membership_unverified"
-    feedback = json.loads(model.calls[-1]["messages"][-1]["content"])["turn_tool_evidence"]
-    rejection, = [item["result"] for item in feedback if rule in item.get("result", {}).get("violations", [])]
-    assert rejection["same_table_membership_evidence"] == {
-        "game_id": game.game_id, "planned_start_at": opening, "participation_already_recorded": False,
-    }
+    assert successful_tools == (["record_user_memory", "search_current_games"] if case == "0146" else [])
+    rule = "customer_visible_contract:table_recruitment.no_registered_table"
+    feedback = json.loads(model.calls[len(simulated_steps) + 1]["messages"][-1]["content"])["turn_tool_evidence"]
+    assert any(rule in item.get("result", {}).get("violations", []) for item in feedback)
+    rejection, = [event.content["result"] for event in history
+                  if event.step == "tool_result" and rule in event.content.get("result", {}).get("violations", [])]
+    assert rejection["registered_table_in_private_scope"] is False
+    assert not rejection["seat_claim_evidence"] and "same_table_membership_evidence" not in rejection
+    if lookup:
+        reply_payload = json.loads(model.calls[-1]["messages"][-1]["content"])
+        current_lookup, = [item["result"] for item in reply_payload["turn_tool_evidence"]
+                           if item["name"] == "search_current_games"]
+        assert [row["game"]["game_id"] for row in current_lookup["matches"]] == [game.game_id]
     receipt, = result["archive_outputs"]
     assert receipt["text"] == corrected and receipt["recipient_id"] == "guest"
     assert receipt["source_message_id"] == "current" and receipt["trace_id"] == result["trace_id"]
@@ -666,12 +1009,13 @@ def test_v8_known_table_heading_needs_actual_customer_seat_before_reply(tmp_path
             assert not customer_visible_own_seat_violations(unbound, evidence)
 
 
-@pytest.mark.parametrize("mode", ["history_only", "missing_target", "existing_seat", "successful_write"])
-def test_reply_review_does_not_treat_unbound_or_superseded_denials_as_missing_seat(mode):
+@pytest.mark.parametrize("code", ["venue_write_not_authorized", "participation_terms_changed"])
+@pytest.mark.parametrize("mode", ["denied", "history_only", "missing_target", "existing_seat", "successful_write"])
+def test_reply_review_uses_current_unresolved_seat_denial_for_same_table(mode, code):
     """只用本轮正式拒绝和目标桌，旧拒绝不能压过真实报名或现有席位。"""
     _, context = main_context()
     denied = {"name": "join_game", "called": False, "allowed": False, "error": "报名未执行", "result": {
-        "validation_error": {"code": "venue_write_not_authorized", "scope": "participate", "game_id": "current-table"},
+        "validation_error": {"code": code, "scope": "participate", "game_id": "current-table"},
     }}
     context["turn_tool_evidence"] = [denied]
     if mode == "history_only":
@@ -682,14 +1026,16 @@ def test_reply_review_does_not_treat_unbound_or_superseded_denials_as_missing_se
         context["sender_active_game_memberships"] = [
             {"game_id": "current-table", "participant_status": "confirmed", "participation_already_recorded": True},
         ]
-    else:
+    elif mode == "successful_write":
         context["turn_tool_evidence"].append({"name": "join_game", "called": True, "allowed": True})
     message = UserMessage("dm", "guest", "顾客", "就这桌，给我留一个。")
     text = "你那一位已经有了。"
     action = AgentAction(goal="回顾客现有席位", objective_status="completed", reasoning_summary="", reply_to_user=text)
     payload = build_reply_self_review_payload(message=message, action=action, context_payload=context,
         review_scope="reply_to_user", review_items=[{"item_id": "reply_to_user", "recipient_id": "guest", "text": text}])
-    assert "seat_registration_evidence" not in payload["semantic_fidelity_contract"]
+    evidence = payload["semantic_fidelity_contract"].get("seat_registration_evidence")
+    assert evidence == ({"game_id": "current-table", "write_status": "not_executed",
+                         "authorization_status": "not_verified"} if mode == "denied" else None)
 
 
 def test_review_treats_only_candidate_search_and_customer_cutoff_as_read_only():
@@ -710,14 +1056,107 @@ def test_review_treats_only_candidate_search_and_customer_cutoff_as_read_only():
     assert "截止不等于店家已安排" in rule
 
 
-def test_main_and_review_prompts_share_direct_reply_and_nonfixed_confirmation_rules():
-    main = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_system.md").read_text()
-    review = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_reply_self_review.md").read_text()
+def test_main_and_review_contracts_share_direct_reply_and_nonfixed_confirmation_rules():
+    message, context = main_context()
+    main = context["planning_contract"]["tool_selection_hints"]["final_customer_reply"]
+    text = "七点还差一位，要给你留吗？"
+    action = AgentAction(goal="介绍现成局并等客户决定", objective_status="waiting_user",
+                         reasoning_summary="", reply_to_user=text)
+    review = build_reply_self_review_payload(message=message, action=action, context_payload=context,
+        review_scope="reply_to_user", review_items=[{"item_id": "reply_to_user", "recipient_id": "customer", "text": text}])
+    fidelity = review["semantic_fidelity_contract"]
+    rules = "\n".join(fidelity["rules"])
     assert "不依赖后续润色" in main
-    assert "你打吗" in main and "你打吗" in review
-    assert "已明确且未变化" in main and "已明确且未变化" in review
-    assert "偶尔复述" in review
-    assert "无具体局选项的服务提议可省去" not in review
+    assert "不绑定唯一句式" in main and "不绑定唯一结尾" in rules
+    assert "已明确且未变化" in main and "已明确且未变化" in rules
+    assert fidelity["allow_known_user_echo_omission"] is True
+    assert fidelity["narrow_reply_must_not_add_unrequested_status_or_confirmation"] is True
+    assert "偶尔复述" in rules and "风格瑕疵" in rules
+    assert review["action_boundary"]["turn_state_semantics"]["current_user_answer_requirement"] == "required"
+
+
+@pytest.mark.parametrize("mode", ["clarify", "notice_pending", "unsupported_promise"])
+def test_rev11_0437_missing_gameplay_keeps_full_notice_pending_without_starting_work(tmp_path, mode):
+    """用真实私聊与查询复现缺玩法，核对两模型合同以及下游通知仍无回执。"""
+    at = datetime.fromisoformat("2026-11-25T19:02:00+08:00")
+    opening = "2026-11-25T19:30:00+08:00"
+    current = "七点半开可以 打到十点左右 组好了跟我说一声"
+    clarification = "这桌打什么玩法？"
+    pending = "这桌打什么玩法？凑齐的提醒现在还没安排。"
+    promise = "凑齐我一定告诉你。"
+    expected = pending if mode == "notice_pending" else clarification
+    replies = [(clarification + promise, [{"quote": promise, "kind": "match_notification", "arrangement_ref": None}])
+               ] if mode == "unsupported_promise" else []
+    replies.append((expected, []))
+    stakes = {"min": 1, "max": 3}
+    model = StaticAgentClient([
+        _call("search_current_games", {"lookup_scope": "personal", "requirement": {
+            "stake_range": stakes, "smoke_preference": "any", "planned_start_at": opening, "start_time_kind": "scheduled"}}),
+        *[_reply(text, status="waiting_user") for text, _ in replies],
+    ])
+    reviewer = StaticAgentClient([json.dumps({
+        "approved": True, "needs_human": False, "violations": [], "reasoning_summary": "检查缺项和通知",
+        "item_reviews": [{"item_id": "reply_to_user", "approved": True, "violations": [],
+                          "reasoning_summary": "检查缺项和通知", "suggested_safe_text": text,
+                          "follow_up_commitments": claims}],
+    }, ensure_ascii=False) for text, claims in replies])
+    availability = StaticAgentClient([json.dumps({
+        "clock_role": "other", "clock_roles": [{"clock_ref": 1, "role": "opening"}, {"clock_ref": 2, "role": "play_until"}],
+        "lookup_scope": "personal", "opening_window": {"start_at": opening, "end_at": opening},
+        "accepted_stake_range": stakes, "known_cap_score": None, "has_fixed_opening_authority": True,
+        "opening_customer_ref": 5, "current_ref": 5, "supporting_customer_refs": [1, 3, 5],
+    })])
+    store = SQLiteAgentStore(tmp_path / "delegation.sqlite3")
+    trace = InMemoryTraceRecorder()
+    runtime = AgentRuntime(llm_client=model, store=store, trace_recorder=trace, table_availability_client=availability,
+                           reply_self_review_enabled=True, reply_self_review_client=reviewer)
+    channel = SandboxChannel(runtime, room_id="blocked-table-notice", identities={"guest": "顾客", "other": "其他人"},
+                             archive_path=tmp_path / "chat.sqlite3")
+    previous = at.replace(minute=0)
+    history = [
+        ("guest", AGENT_ID, "老板晚上好 现在这个点还有位吗 底注1到3都行"),
+        (OWNER_ID, "guest", "现在这个点没有能搭的底注1-3的桌诶，要不我帮你组一桌？"),
+        ("guest", AGENT_ID, "老板 组局的事我这边能到 今晚七点十五到店 最晚只能打到十点 底注1到3都行 有烟无烟无所谓 组好了跟我说一声"),
+        (OWNER_ID, "guest", "七点十五以后现在没有能搭的现成桌。你这最晚十点走，得定个具体开场钟点我才好帮你组——七点半开、打到十点左右，可以吗？"),
+    ]
+    with using_clock(lambda: previous):
+        store.activate_task_context(conversation_id=channel.private_conversation_id("guest"), customer_id="guest",
+                                    trace_id="seed-original-task", activity_at=previous, started_at=previous, reason="fixture",
+                                    force_new=True, archive_previous=True)
+        for index, (sender, recipient, text) in enumerate(history, 1):
+            channel.deliver_private_history(MessageEnvelope(f"prior-{index}", sender, text, previous, "private", recipient))
+    with using_clock(lambda: at):
+        result = channel.send(MessageEnvelope("current", "guest", current, at, "private", AGENT_ID))
+        assert not any((store.games, store.invite_drafts, store.waiting_demands, store.outbound_message_drafts,
+                        store.scheduled_tasks, store.task_memories))
+    assert result["status"] == "waiting_user" and result["final_reply"] == expected
+    receipt, = result["archive_outputs"]
+    assert (receipt["recipient_id"], receipt["source_message_id"], receipt["text"]) == ("guest", "current", expected)
+    assert not channel.events_for("other")
+    events = trace.get_trace(result["trace_id"])
+    lookup, = [event.content for event in events if event.step == "tool_result"
+               and event.content.get("name") == "search_current_games"]
+    assert lookup["called"] and lookup["allowed"] and not lookup["result"]["matches"]
+    assert lookup["result"]["requirement"]["planned_start_at"] == opening
+    assert all(event.content.get("call", {}).get("name") == "search_current_games"
+               for event in events if event.step == "tool_called")
+    review_events = [event.content for event in events if event.step == "customer_visible_content_review_result"]
+    if mode == "unsupported_promise":
+        assert review_events[0]["raw_approved"] and not review_events[0]["approved"]
+        assert "unsupported_follow_up_commitment" in review_events[0]["item_reviews"][0]["violations"]
+    assert review_events[-1]["approved"]
+    main_messages = model.calls[0]["messages"]
+    review_messages = reviewer.calls[-1]["messages"]
+    main_contract = read_main_agent_system_contract(main_messages[0])["planning_contract"]["game_query_strategy_contract"]
+    payload = json.loads(review_messages[-1]["content"])
+    key = "notice_depends_on_game_creation"
+    rules = main_contract["delegation_acceptance"]["progress_review"]
+    assert payload["game_query_strategy_contract"]["delegation_acceptance"]["progress_review"][key] == rules[key]
+    assert any(key in rule for rule in payload["semantic_fidelity_contract"]["rules"])
+    assert payload["action_boundary"]["turn_state_semantics"]["current_user_answer_requirement"] == "required"
+    assert payload["follow_up_commitment_evidence"] == []
+    assert any(key in rule for rule in payload["semantic_fidelity_contract"]["rules"])
+    store._connection.close()
 
 
 def test_future_flexible_opening_handoff_preserves_delegation_and_does_not_place_early(tmp_path):
@@ -819,21 +1258,33 @@ def test_future_flexible_opening_handoff_preserves_delegation_and_does_not_place
     store._connection.close()
 
 
-def test_main_prompt_grounds_organizer_receipt_in_table_state_and_delivery():
-    """待组桌和待审批邀约只能支持实际进展，回执不得扩大成已联系或未来通知。"""
-    prompts = ROOT / "src/mahjong_agent_runtime/prompts"
-    prompt = (prompts / "agent_runtime_system.md").read_text(encoding="utf-8")
-    copywriting = (prompts / "customer_visible_text_generation.md").read_text(encoding="utf-8")
-    guidance = prompt.split("对画像高置信默认，这些槽位可以用于查局和决策", 1)[1].split(
-        "回复客户时，要把内部槽位翻译", 1
-    )[0]
-    assert "牌局仍待招募" in guidance and "确认已登记" in guidance
-    assert "最新席位结果" in guidance
-    assert "实际送达证据" in guidance
-    assert "主动通知发起人须有对应的后续安排" in guidance
-    assert all(example not in guidance for example in ("我帮你问问", "我帮你看看", "有消息跟你说"))
+def test_main_contract_grounds_organizer_receipt_in_table_state_and_delivery():
+    """待组桌和待审批邀约只支持实际进展，继续用真实通知责任与交付证据核对外发。"""
+    message, context = main_context()
+    strategy = context["planning_contract"]["game_query_strategy_contract"]
+    review = strategy["delegation_acceptance"]["progress_review"]
+    guidance = review["recorded_table_reply"]
+    assert "真实建局回执" in guidance
+    assert "实际还差几位" in guidance
+    assert "实际送达分别支持待发和已通知" in guidance
+    future = review["future_obligation_boundary"]
+    assert "同目标、有效且覆盖该动作的机制" in future
+    assert "待发责任也不得说已发" in future
+    tools = {tool["name"]: tool for tool in context["available_tools"]}
+    assert tools["create_invite_drafts"]["execution_mode"] == "draft_write"
+    assert "不代表已发送" in tools["create_invite_drafts"]["description"]
     assert all("问问" not in phrase and "消息" not in phrase for phrase in PREFERRED_OPERATION_ACK_PHRASES)
-    assert "保留实际进展" in copywriting
+    text = "六点半那桌已经开组了，还差两位。"
+    action = AgentAction(goal="告知本轮已登记的牌桌进展", objective_status="completed",
+                         reasoning_summary="", reply_to_user=text)
+    items = [{"item_id": "reply_to_user", "source": "reply_to_user", "text": text}]
+    generation = build_customer_visible_text_generation_payload(message=message, action=action, items=items,
+        context_payload=context, generation_scope="reply_to_user")
+    assert generation["items"] == items
+    assert generation["game_query_strategy_contract"] == strategy
+    assert "Only items[].text is allowed as factual source" in generation["semantic_source_of_truth"]
+    relevance = generation["reply_relevance_contract"]["coherent_option_summary_rule"]
+    assert "progress answer" in relevance and "preserve them together" in relevance
 
 
 @pytest.mark.parametrize("wrong", [
@@ -874,11 +1325,14 @@ def test_v8_waiting_for_full_table_notice_keeps_actual_seat_and_delivery_state(t
     assert result["final_reply"] == corrected
     assert store.require_game(game.game_id).remaining_seats() == 2
     assert not any(task.task_type == "group_game_full_notice" for task in store.scheduled_tasks.values())
-    assert "已排队也只说明待发，已送达才说已通知" in main.calls[-1]["messages"][0]["content"]
-    first_review = reviewer.calls[0]["messages"]
-    assert "满桌或已排队都不能保证一定送达" in first_review[0]["content"]
-    assert "不能据此肯定「没法主动喊你」" in first_review[0]["content"]
-    payload = json.loads(first_review[-1]["content"])
+    actual_contract = read_main_agent_system_contract(main.calls[-1]["messages"][0])
+    progress = actual_contract["planning_contract"]["game_query_strategy_contract"]["delegation_acceptance"]["progress_review"]
+    assert "真实任务和实际送达分别支持待发和已通知" in progress["recorded_table_reply"]
+    assert "不能说现在已排队、已发送或保证一定收得到" in progress["recorded_table_reply"]
+    payload = json.loads(reviewer.calls[0]["messages"][-1]["content"])
+    reviewer_progress = payload["game_query_strategy_contract"]["delegation_acceptance"]["progress_review"]
+    assert reviewer_progress["recorded_table_reply"] == progress["recorded_table_reply"]
+    assert "不能从当前状态推断永远不能通知" in reviewer_progress["recorded_table_reply"]
     assert payload["review_items"][0]["text"] == wrong
     assert payload["follow_up_commitment_evidence"] == []
     receipt, = result["archive_outputs"]
@@ -893,32 +1347,62 @@ def test_current_room_query_contract_uses_backend_default_instead_of_forcing_a_t
     assert "duration_minutes" in guidance and "explicit_duration" in guidance
 
 
-def test_main_prompt_distinguishes_room_inquiry_from_booking_authorization():
-    """只问房态时不能占房，拒绝公开组局机会也不凭空创建状态。"""
-    prompt = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_system.md").read_text(encoding="utf-8")
-    assert "只问某时段能不能约或有没有空房时" in prompt
-    assert "即使人数和时长都已说清楚，也先不占房" in prompt
-    assert "顾客明确委托预订或接受店家明确的订房提议" in prompt
-    assert "本人没有待答邀约或已占席位" in prompt
+def test_main_contract_distinguishes_room_inquiry_from_booking_authorization():
+    """房态读取和占房是不同动作，写入需要已确认时段和实证授权。"""
+    _, context = main_context()
+    tools = {tool["name"]: tool for tool in context["available_tools"]}
+    assert tools["check_room_availability"]["execution_mode"] == "read_only"
+    assert tools["reserve_room"]["execution_mode"] == "state_write"
+    assert tools["reserve_room"]["schema"]["required"] == ["start_at", "end_at"]
+    assert "必须先查询库存；成功才表示已暂占" in tools["reserve_room"]["description"]
+    hints = context["planning_contract"]["tool_selection_hints"]
+    assert "另核当事人约定或已确认局况才能报开场" in hints["game_lookup_vs_room_availability"]
+    assert "默认窗口不代表客户预约，不据此占房" in hints["game_lookup_vs_room_availability"]
+    assert "reserve_room 仍须完整参数和真实授权" in hints["game_lookup_vs_room_availability"]
 
 
 def test_planner_and_reviewer_distinguish_public_opt_out_from_actual_withdrawal():
     """公开牌桌的选择与取消本人席位分开，另找和提醒继续核对各自请求。"""
-    prompts = ROOT / "src/mahjong_agent_runtime/prompts"
-    main = (prompts / "agent_runtime_system.md").read_text(encoding="utf-8")
-    review = (prompts / "agent_runtime_reply_self_review.md").read_text(encoding="utf-8")
-    assert "不告诉顾客需要自行联系别人退席" in main
-    assert "不同桌的本人邀约或席位也不能作为依据" in main
-    assert "同条消息还要找别的局或请求后续通知时，分别按实际请求处理" in main
-    assert "核对本人已占的席位" in review
-    assert "要求顾客自己找人退席，或要求主模型补记退出，以 `semantic_contradiction` 拒绝" in review
-    assert "另找牌局或将来有某类局时通知" in review
-
-    assert "先查现成局或复用仍有效的查询" in main
-    assert "用户另外表达现在想找局时，应推进查局请求，即使没有用问句" in main
-    assert "同一桌即使仍出现在查询结果，也不能再次作为推荐或邀约" in review
-    assert "不能用「要不要帮你找」重问已经明确的请求" in review
-    assert "同时问能否将来通知也不替代当前查局" in review
+    _, context = main_context()
+    tools = {tool["name"]: tool for tool in context["available_tools"]}
+    reply = tools["record_candidate_reply"]
+    assert "明确拒绝已送达的同桌邀约时，先记录 declined" in reply["description"]
+    assert "本人明确拒绝按原桌现行条件参加或明确退出" in reply["description"]
+    assert "只拒绝条件变更或另一桌时，保留原席位" in reply["description"]
+    assert "以实际工具回执为准" in reply["description"]
+    assert {"game_id", "customer_id", "status"} <= set(reply["schema"]["required"])
+    declined = CANDIDATE_REPLY_NEXT_STEP_POLICIES["declined"]
+    assert declined["requires_explicit_user_request_to_search_alternatives"]
+    assert declined["complete_necessary_fact_recording_before_stop"]
+    strategy = context["planning_contract"]["game_query_strategy_contract"]
+    policy = strategy["exclude_declined_options"]
+    assert "同一桌即使出现在 matches 也不能推荐" in policy
+    assert "本人退席或拒邀、未来通知分别根据各自证据和权限处理" in policy
+    assert "客户明确请店家有合适的局就主动通知" in tools["register_waiting_demand"]["description"]
+    message = UserMessage("private-choice", "customer", "客户", "这一桌不考虑，看看还有别桌吗？以后有无烟的也可以喊我。")
+    context["sender_active_game_memberships"] = []
+    context["turn_tool_evidence"] = [{
+        "name": "record_candidate_reply", "called": True, "allowed": True, "error": None,
+        "result": {"next_step_policy": {"declined_invitation_without_seat_release": True}},
+    }]
+    text = "这桌给你退掉了。"
+    action = AgentAction(goal="排除不选的桌并核对独立查局和通知", objective_status="completed",
+                         reasoning_summary="", reply_to_user=text)
+    items = [{"item_id": "reply_to_user", "recipient_id": "customer", "text": text}]
+    review = build_reply_self_review_payload(message=message, action=action, context_payload=context,
+        review_scope="reply_to_user", review_items=items)
+    assert review["sender_active_game_memberships"] == []
+    assert review["game_query_strategy_contract"]["exclude_declined_options"] == policy
+    decline_only = review["current_invite_decline_without_seat_release"]
+    assert decline_only is True
+    assert review["follow_up_commitment_evidence"] == []
+    rules = review["semantic_fidelity_contract"]["rules"]
+    assert any("未完成的明确要求" in rule and "实际承担未来责任" in rule for rule in rules)
+    approval = {"item_id": "reply_to_user", "approved": True, "suggested_safe_text": text, "follow_up_commitments": []}
+    rejected, = normalize_item_reviews({"item_reviews": [approval]}, review["review_items"],
+        follow_up_evidence=review["follow_up_commitment_evidence"], decline_without_seat_release=decline_only)
+    assert rejected["approved"] is False
+    assert f"customer_visible_contract:{INVITE_DECLINE_NOT_WITHDRAWAL}" in rejected["violations"]
 
 
 @pytest.mark.parametrize("has_reserved_seat", (False, True))
@@ -944,12 +1428,28 @@ def test_review_uses_own_seat_evidence_only_for_current_private_recipient(has_re
         assert "sender_active_game_memberships" not in other
 
 
-def test_review_output_example_keeps_required_empty_follow_up_assessment():
-    """无后续承诺的普通查房也会送入私聊审查，成功示例必须展示应填的空数组。"""
-    prompt = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_reply_self_review.md").read_text(encoding="utf-8")
-    example = prompt.split("输出必须是 JSON object", 1)[1]
-    payload, _ = json.JSONDecoder().raw_decode(example[example.index("{"):])
-    assert payload["item_reviews"][0]["follow_up_commitments"] == []
+def test_review_output_requires_empty_follow_up_assessment_without_commitments():
+    """普通查房没有后续承诺，审查须显式提交空数组，遗漏该字段不能放行。"""
+    message, context = main_context()
+    text = "六点半还有空包间。"
+    action = AgentAction(goal="答复实时房态", objective_status="completed", reasoning_summary="", reply_to_user=text)
+    items = [{"item_id": "reply_to_user", "recipient_id": "customer", "text": text}]
+    payload = build_reply_self_review_payload(message=message, action=action, context_payload=context,
+        review_scope="reply_to_user", review_items=items)
+    evidence = payload["follow_up_commitment_evidence"]
+    assert evidence == []
+    field = payload["review_contract"]["field_types"]["item_reviews[].follow_up_commitments"]
+    assert "Required JSON array for every approved item" in field and "even when" in field
+    assert "follow_up_commitments: []" in field
+    approval = {"item_id": "reply_to_user", "approved": True, "suggested_safe_text": text}
+    approved, = normalize_item_reviews({"item_reviews": [{**approval, "follow_up_commitments": []}]},
+        payload["review_items"], follow_up_evidence=evidence)
+    assert approved["approved"] is True and approved["follow_up_commitments"] == []
+    for invalid in (approval, {**approval, "follow_up_commitments": None}):
+        rejected, = normalize_item_reviews({"item_reviews": [invalid]},
+            payload["review_items"], follow_up_evidence=evidence)
+        assert rejected["approved"] is False
+        assert "unverified_follow_up_commitment_assessment" in rejected["violations"]
 
 
 def test_search_feedback_does_not_reintroduce_a_fixed_closing_or_treat_accurate_echo_as_fact_error():
@@ -957,10 +1457,13 @@ def test_search_feedback_does_not_reintroduce_a_fixed_closing_or_treat_accurate_
     from mahjong_agent_runtime.domains.tools.shared import current_game_search_reply_contract
 
     contract = current_game_search_reply_contract({"stake": "0.5"}, [])
-    assert "no fixed closing" in contract["customer_visible_rule"]
-    assert "style issue" in contract["customer_visible_rule"]
-    assert "七点三缺一，0.5无烟杭麻，打吗" in contract["style_only_echo_examples"]
-    assert "七点三缺一，0.5无烟杭麻，打吗" not in contract["bad_reply_examples"]
+    assert contract["game_query_strategy_contract"] == game_query_strategy_contract()
+    assert "no fixed option count" in contract["reply_shape"]
+    rule = contract["customer_visible_rule"]
+    assert "no fixed closing" in rule
+    assert "style issue, not a factual or authorization error" in rule
+    assert "unless needed to identify the option or answer the customer" in rule
+    assert {"good_reply_examples", "bad_reply_examples", "style_only_echo_examples"}.isdisjoint(contract)
 
 
 @pytest.mark.parametrize("case", ["named_empty", "tentative_table", "explicit_party"])
@@ -1023,14 +1526,14 @@ def test_v7_0103_table_shorthand_is_not_a_requester_party_or_arrival(tmp_path, c
     else:
         assert search["result"]["matches"] == []
         assert search["result"]["customer_reply_contract"]["evidence_scope"]["supports_narrower_empty_claim"]
-    prompt, payload = reviewer.calls[0]["messages"]
+    payload = reviewer.calls[0]["messages"][-1]
     unwrapped = json.loads(payload["content"])
     strategy = unwrapped["game_query_strategy_contract"]["named_table_lookup"]
-    assert "试探「你说的是七点半三缺一那桌吗」" in strategy
-    assert "不在问题里预设「你们仨七点半到、缺一位」" in strategy
-    assert "明确说「我们仨七点半能到」" in strategy
-    assert "问号不能补足依据" in prompt["content"]
-    assert any("不在问题里预设" in frame["content"] for frame in main.calls[0]["messages"])
+    main_contract = read_main_agent_system_contract(main.calls[0]["messages"][0])
+    assert main_contract["planning_contract"]["game_query_strategy_contract"]["named_table_lookup"] == strategy
+    assert "role=current" in strategy and "scope.call_id" in strategy
+    assert "可辨认选项" in strategy and "没有其他可靠锚点时不能直接认桌" in strategy
+    assert "table_reference_evidence" in strategy
     receipt, = result["archive_outputs"]
     assert receipt["text"] == reply and receipt["source_message_id"] == "private-read"
     assert not store.invite_drafts and not store.room_reservations
@@ -1040,15 +1543,19 @@ def test_v7_0103_table_shorthand_is_not_a_requester_party_or_arrival(tmp_path, c
 
 def test_specific_table_inquiry_does_not_filter_it_out_with_requested_changes():
     """指定桌的定位条件与顾客希望改变的条件应分别进入规划和独立审查。"""
-    prompts = ROOT / "src/mahjong_agent_runtime/prompts"
-    main = (prompts / "agent_runtime_system.md").read_text(encoding="utf-8")
-    review = (prompts / "agent_runtime_reply_self_review.md").read_text(encoding="utf-8")
-    assert all(key in main for key in ("named_table_lookup", "scope.call_id", "role=condition"))
-    lookup = game_query_strategy_contract()["named_table_lookup"]
+    message, context = main_context()
+    text = "在问的是哪桌？"
+    action = AgentAction(goal="区分原桌和新条件", objective_status="waiting_user",
+                         reasoning_summary="", reply_to_user=text)
+    review = build_reply_self_review_payload(message=message, action=action, context_payload=context,
+        review_scope="reply_to_user", review_items=[{"item_id": "reply_to_user", "recipient_id": "customer", "text": text}])
+    strategy = context["planning_contract"]["game_query_strategy_contract"]
+    lookup = strategy["named_table_lookup"]
     assert "role=current" in lookup and "scope.call_id" in lookup
     assert "role=condition" in lookup and "不当作定位过滤" in lookup
-    assert "先定位原桌、再据实说明差异或待定项" in review
-    assert "不能据此断定所指桌不存在" in review
+    assert review["game_query_strategy_contract"]["named_table_lookup"] == lookup
+    assert "也先定位原桌" in lookup and "用于解释差异" in lookup
+    assert "另查的空结果不回答原桌是否存在" in lookup
 
 
 def test_v6_0022_read_and_reply_keeps_the_original_tables_smoke_status_unknown(tmp_path):
@@ -1057,7 +1564,8 @@ def test_v6_0022_read_and_reply_keeps_the_original_tables_smoke_status_unknown(t
     inbound = "老板你好 这桌红中2～3元的能搭吗 是无烟吗 我最早19点30到"
     verified = {"clock_role": "arrival_not_before", "lookup_scope": "specific_table", "opening_window": None,
         "accepted_stake_range": None, "known_cap_score": None, "has_fixed_opening_authority": False,
-        "current_ref": 1, "supporting_customer_refs": [1], "opening_customer_ref": None}
+        "current_ref": 1, "supporting_customer_refs": [1], "opening_customer_ref": None,
+        "specific_table_smoke": {"value": None, "customer_ref": 1, "quote": "是无烟吗"}}
     terms = {"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3}}
     reply = "那桌红中2～3还在凑，差三位。烟况还没定，七点半到的话得看那会儿还有没有位。"
     model = StaticAgentClient([
@@ -1093,7 +1601,8 @@ def test_v6_0022_read_and_reply_keeps_the_original_tables_smoke_status_unknown(t
     store._connection.close()
 
 
-@pytest.mark.parametrize("wording", ["unrelated_preference", "uncertain_quote", "other_table_description", "confirmed_description"])
+@pytest.mark.parametrize("wording", ["unrelated_preference", "uncertain_quote", "other_table_description",
+                                    "confirmed_description", "fabricated_description"])
 def test_named_smoke_question_keeps_independent_personal_filter_and_known_table_description(wording):
     """待核烟况原桌、明确的其他个人需求和已知桌标签不互相覆盖。"""
     at = datetime.fromisoformat("2026-11-26T09:09:30+08:00")
@@ -1104,12 +1613,24 @@ def test_named_smoke_question_keeps_independent_personal_filter_and_known_table_
         "uncertain_quote": "这桌可以搭吗？烟况定了没？",
         "other_table_description": "这桌红中2到3是无烟吗？无烟那桌是另一桌，我先问这桌。",
         "confirmed_description": "无烟那桌有位吗？烟况定了没？",
+        "fabricated_description": "最上面那个红中2到3还有位吗？",
     }[wording]
     quote = (QuotedMessageRef("board", text="人齐开 红中 2～3元 烟况待定 173", conversation_id="room")
              if wording == "uncertain_quote" else None)
     message = UserMessage("customer", "guest", "顾客", text, message_id="current", sent_at=at, quoted_message=quote)
     store, trace = InMemoryAgentStore(), InMemoryTraceRecorder()
-    service = ToolExecutionService(store, ToolGateway(store), trace)
+    verified = {"clock_role": "other", "lookup_scope": "specific_table", "opening_window": None,
+        "accepted_stake_range": None, "known_cap_score": None, "has_fixed_opening_authority": False,
+        "current_ref": 1, "supporting_customer_refs": [1], "opening_customer_ref": None}
+    if wording == "unrelated_preference":
+        verified["also_requests_personal_options"] = True
+    smoke_clues = {"unrelated_preference": (None, "这桌红中2到3的是无烟吗"),
+        "uncertain_quote": (None, "烟况定了没"), "other_table_description": (None, "这桌红中2到3是无烟吗"),
+        "confirmed_description": ("无烟", "无烟那桌"), "fabricated_description": (None, "是无烟吗")}
+    clue, excerpt = smoke_clues[wording]
+    verified["specific_table_smoke"] = {"value": clue, "customer_ref": 1, "quote": excerpt}
+    client = StaticAgentClient([json.dumps(verified, ensure_ascii=False)])
+    service = ToolExecutionService(store, ToolGateway(store), trace, table_availability_client=client)
 
     def query(step, scope, terms):
         call = ToolCall("search_current_games", {"lookup_scope": scope, "requirement": terms}, call_id=f"lookup-{step}")
@@ -1123,11 +1644,16 @@ def test_named_smoke_question_keeps_independent_personal_filter_and_known_table_
             requirement=named, known_players=[], trace_id="original")
         other, _ = store.create_game(conversation_id="host2", organizer_id="host2", organizer_name="另一牌友",
             requirement=personal, known_players=[], trace_id="other")
+        store.activate_task_context(conversation_id=message.conversation_id, customer_id=message.sender_id,
+            trace_id="named-smoke", activity_at=at, started_at=at, reason="test",
+            force_new=False, archive_previous=False)
         store.accept_user_input(message, trace_id="named-smoke", message_key=message.message_id)
         query_terms = personal if wording == "confirmed_description" else named | {"smoke_preference": "no_smoking"}
         specific = query(1, "specific_table", query_terms)
         if wording == "confirmed_description":
             assert specific.called and specific.result["matches"][0]["game"]["game_id"] == other.game_id
+        elif wording == "fabricated_description":
+            assert specific.called and specific.allowed
         else:
             assert not specific.called and "移除 smoke_preference" in specific.error
             corrected = query(2, "specific_table", named)
@@ -1136,4 +1662,46 @@ def test_named_smoke_question_keeps_independent_personal_filter_and_known_table_
             independent = query(3, "personal", personal)
             assert independent.called and independent.result["requirement"]["smoke_preference"] == "no_smoking"
             assert [row["game"]["game_id"] for row in independent.result["matches"]] == [other.game_id]
+    reviews = [event.content for event in trace.events if event.step == "table_availability_authorization_result"]
+    assert len(reviews) == 1
+    verified_smoke = reviews[0]["decision"].get("specific_table_smoke")
+    if wording == "fabricated_description":
+        assert verified_smoke is None
+    else:
+        assert verified_smoke == {"value": "no_smoking" if clue else None, "customer_ref": 1, "quote": excerpt}
     assert not store.invite_drafts and set(store.games) == {original.game_id, other.game_id}
+
+
+def test_named_smoke_recheck_retains_its_own_filter_without_changing_personal_filter():
+    """无显式钟点的并列查局里，仅原桌复核可修正原桌烟况。"""
+    stamp = datetime.fromisoformat("2026-11-26T19:35:00+08:00")
+    text = "看板上那桌无烟川麻还有位吗？另外帮我找可以抽烟的红中。"
+    message = UserMessage("dm", "guest", "顾客", text, message_id="mixed-smoke", sent_at=stamp)
+    primary = {"clock_role": "other", "lookup_scope": "personal", "opening_window": None,
+        "accepted_stake_range": None, "known_cap_score": None, "has_fixed_opening_authority": False,
+        "current_ref": 1, "supporting_customer_refs": [1]}
+    both = primary | {"lookup_scope": "specific_table", "also_requests_personal_options": True,
+        "specific_table_smoke": {"value": "无烟", "customer_ref": 1, "quote": "看板上那桌无烟川麻"}}
+    trace = InMemoryTraceRecorder()
+    store = InMemoryAgentStore()
+    reviewer = StaticAgentClient([json.dumps(item, ensure_ascii=False) for item in (primary, both)])
+    service = ToolExecutionService(store, ToolGateway(store), trace, table_availability_client=reviewer)
+    filters = {"specific_table": {"game_type": "sichuan_mahjong", "smoke_preference": "no_smoking"},
+               "personal": {"game_type": "red_center_mahjong", "smoke_preference": "smoking"}}
+    with using_clock(lambda: stamp):
+        store.activate_task_context(conversation_id=message.conversation_id, customer_id=message.sender_id,
+            trace_id="mixed-smoke", activity_at=stamp, started_at=stamp, reason="test",
+            force_new=False, archive_previous=False)
+        store.accept_user_input(message, trace_id="mixed-smoke", message_key=message.message_id)
+        action = AgentAction("查局", "needs_tool", "分别读取不同场次", tool_calls=[
+            ToolCall("search_current_games", {"lookup_scope": scope, "requirement": requirement},
+                     call_id=scope, depends_on=[]) for scope, requirement in filters.items()
+        ])
+        reports = service.execute_tool_calls(action, message=message, trace_id="mixed-smoke", run_id="mixed-smoke",
+            run_version=store.conversation_version(message.conversation_id), previous_step_tool_results=[],
+            step_index=1).tool_results
+    assert len(reviewer.calls) == 2
+    assert [report.called and report.allowed for report in reports] == [True, True]
+    assert [report.result["requirement"]["smoke_preference"] for report in reports] == ["no_smoking", "smoking"]
+    assert any(event.step == "table_availability_authorization_result" and
+               event.content.get("review_purpose") == "independent_specific_table_read" for event in trace.events)

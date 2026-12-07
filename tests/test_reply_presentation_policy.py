@@ -32,7 +32,9 @@ def test_presentation_revision_keeps_original_bytes_and_factual_requirements():
     assert case["product_contract_revision_ids"] == [revision["revision_id"]]
     scene = next(item for item in owner.live_eval_scenarios(apply_current_topic_policy=False) if item.scenario_id == revision["live_scenario_id"])
     assert scene.required_tool_names == ["search_current_games"]
-    assert scene.expected_tool_result_paths["search_current_games"]["result.requirement.stake"] == "0.5"
+    search_paths = scene.expected_tool_result_paths["search_current_games"]
+    variants = search_paths if isinstance(search_paths, list) else [search_paths]
+    assert variants and all(item["result.requirement.stake"] == "0.5" for item in variants)
     assert "打吗" in scene.required_reply_any[2]
     assert "候选人" in scene.forbidden_reply_contains
     assert "系统" in scene.forbidden_reply_contains

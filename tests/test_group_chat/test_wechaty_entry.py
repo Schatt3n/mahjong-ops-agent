@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
+import http.client
 import json
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from mahjong_agent_runtime import AgentRuntime, InMemoryAgentStore, ScheduledAgentTask, StaticAgentClient
-from mahjong_agent_runtime.group_chat import BOARD_TASK_TYPE, GroupHandleResult, GroupRoomPolicy
+from mahjong_agent_runtime import AgentRuntime, InMemoryAgentStore, ScheduledAgentTask, StaticAgentClient, ToolResult
+from mahjong_agent_runtime.group_chat import BOARD_TASK_TYPE, ChannelIdentity, GroupHandleResult, GroupRoomPolicy
+from mahjong_agent_runtime.group_chat.board_engine import BoardPublicationError, EMPTY_BOARD_TEXT
+from mahjong_agent_runtime.group_chat.models import BoardSnapshot, BoardSnapshotItem
+from mahjong_agent_runtime.models import MessageReference, using_clock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,6 +72,97 @@ def _managed_config(tmp_path: Path, *, room_id: str = "@@managed") -> Path:
         encoding="utf-8",
     )
     return path
+
+
+def test_wechaty_room_departure_requires_bridge_proof_and_exact_active_management(monkeypatch, tmp_path):
+    """用本机实际 HTTP 入口验证认证、重试、配置撤权，以及响应中无对客回复。"""
+    room_id, guest, bot = "@@table", "wxid_guest", "wxid_bot"
+    monkeypatch.setenv("MAHJONG_WECHATY_MANAGED_ROOMS_PATH", str(_managed_config(tmp_path, room_id=room_id)))
+    observe_path = tmp_path / "observe_rooms.json"
+    monkeypatch.setenv("MAHJONG_WECHATY_OBSERVE_ONLY_ROOMS_PATH", str(observe_path))
+    monkeypatch.delenv("MAHJONG_WECHATY_OBSERVE_ONLY_ROOM_IDS", raising=False)
+    monkeypatch.setenv("MAHJONG_WECHATY_BOT_ID", bot)
+    monkeypatch.setenv("MAHJONG_AGENT_API_TOKEN", "runtime-fixture-token")
+    monkeypatch.setenv("MAHJONG_WECHATY_CONTROL_TOKEN", "bridge-fixture-token")
+    monkeypatch.setattr(app, "TRACE_PATH", tmp_path / "trace.log")
+    monkeypatch.setattr(app, "channel_raw_log_path", lambda _channel: tmp_path / "raw.jsonl")
+    runtime = AgentRuntime(llm_client=StaticAgentClient(outputs=[]), store=InMemoryAgentStore())
+    monkeypatch.setattr(app, "get_runtime", lambda: runtime)
+    store = runtime.store
+    app.synchronize_managed_room_policies(store)
+    seed_at = app.now() - timedelta(seconds=3)
+    with using_clock(lambda: seed_at):
+        store.upsert_channel_identity(ChannelIdentity(channel="wechaty", external_user_id=guest, customer_id="customer-guest",
+            public_name="客人", private_conversation_id=f"wechaty:contact:{guest}", can_private_message=True, is_friend=True))
+        game, _ = store.create_game(conversation_id="owner", organizer_id="host", organizer_name="老板",
+            requirement={"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "scheduled",
+                         "planned_start_at": (seed_at + timedelta(hours=1)).isoformat()}, known_players=[], trace_id="create")
+        store.join_game(game_id=game.game_id, customer_id="customer-guest", display_name="客人", trace_id="book")
+        store.bind_table_group(game_id=game.game_id, room_id=room_id, trace_id="bind")
+
+    def envelope(moment):
+        stamp = moment.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        source = json.dumps([room_id, guest, bot, stamp], ensure_ascii=False, separators=(",", ":"))
+        event_id = "wechaty-room-leave-" + hashlib.sha256(source.encode()).hexdigest()
+        return {"event_type": "room_member_departed", "departure_kind": "voluntary", "event_at": stamp,
+                "platform_name": "wechaty", "is_room": True, "room": {"id": room_id}, "sender_id": guest,
+                "actor_id": guest, "listener": {"id": bot}, "self_message": False,
+                "conversation_id": f"wechaty:room:{room_id}", "message_id": event_id, "source_message_id": event_id}
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), app.AgentRuntimeHandler)
+    runner = Thread(target=server.serve_forever, daemon=True)
+    runner.start()
+
+    def send(payload, *, with_bridge=True, channel="wechaty"):
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        headers = {"Authorization": "Bearer runtime-fixture-token", "Content-Type": "application/json"}
+        if with_bridge:
+            headers["X-Mahjong-Bridge-Token"] = "bridge-fixture-token"
+        try:
+            connection.request("POST", f"/api/channels/{channel}/raw", body=json.dumps(payload), headers=headers)
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
+    def guest_status():
+        return next(participant.status for participant in store.require_game(game.game_id).participants
+                    if participant.customer_id == "customer-guest")
+
+    try:
+        payload = envelope(app.now())
+        assert send(payload, with_bridge=False) == (403, {"error": "bridge_authentication_required"})
+        status, wrong_channel = send(payload, channel="agent-wechat")
+        assert status == 200 and wrong_channel["route_result"]["audit"]["reason"] == "invalid_room_departure_evidence"
+        status, removed = send({**payload, "actor_id": bot})
+        assert status == 200 and removed["route_result"]["audit"]["reason"] == "invalid_room_departure_evidence"
+        monkeypatch.setenv("MAHJONG_WECHATY_AUTO_ROUTE_TO_AGENT", "0")
+        status, paused = send(payload)
+        assert status == 200 and paused["route_result"]["observe_only"] is True
+        assert guest_status() in {"joined", "confirmed"}
+
+        monkeypatch.setenv("MAHJONG_WECHATY_AUTO_ROUTE_TO_AGENT", "1")
+        observe_path.write_text(json.dumps({"room_ids": [room_id]}), encoding="utf-8")
+        status, observing = send(payload)
+        assert status == 200 and observing["route_result"]["observe_only"] is True
+        assert guest_status() in {"joined", "confirmed"}
+        observe_path.unlink()
+
+        status, trusted = send(payload)
+        assert status == 200 and trusted["route_result"]["audit"]["reason"] == "room_departure_handled"
+        assert trusted["route_result"]["agent_result"] is None
+        assert trusted["route_result"]["managed_group"] is True
+        assert guest_status() == "declined"
+        remaining = store.require_game(game.game_id).remaining_seats
+        assert send(payload)[0] == 200
+        assert store.require_game(game.game_id).remaining_seats == remaining
+        stored = store.get_channel_observation("wechaty", payload["message_id"])
+        assert stored["route_mode"] == "managed_group" and not stored["text"]
+        assert not store.recent_turns(f"wechaty:room:{room_id}")
+    finally:
+        server.shutdown()
+        server.server_close()
+        runner.join(timeout=5)
 
 
 def test_managed_room_bypasses_self_only_and_uses_group_handler(monkeypatch, tmp_path) -> None:
@@ -380,6 +478,92 @@ def test_wechaty_group_messenger_sends_room_target_with_reference_metadata(monke
     assert calls[-1][1]["target_type"] == "room"
     assert calls[-1][1]["to"] == "@@managed"
     assert calls[-1][1]["source_message_id"] == "group_board:snapshot-1"
+
+
+@pytest.mark.parametrize("outcome", ["confirmed", "unproven", "changed_during_review"])
+def test_wechaty_only_sends_empty_board_when_previous_live_projection_is_stale(monkeypatch, outcome) -> None:
+    """空版无需披露牌友数据，只有已送达前版和审后仍无招募局才允许发送。"""
+    room, conversation = "@@managed", "wechaty:room:@@managed"
+    store = InMemoryAgentStore()
+    runtime = AgentRuntime(llm_client=StaticAgentClient(outputs=[]), store=store)
+    store.upsert_group_room_policy(GroupRoomPolicy(room_id=room, managed=True, board_enabled=True, outbound_enabled=True))
+    store.save_board_snapshot(BoardSnapshot(
+        "previous", room, conversation, "already-sent", "当前缺人局：\n1、杭麻 371",
+        [BoardSnapshotItem(1, "old-table", "1、杭麻 371")],
+    ))
+    store.register_message_reference(MessageReference(
+        "group_board:clear", conversation, "group_board_snapshot", "clear",
+        text=EMPTY_BOARD_TEXT, channel="wechaty", recipient_id=room,
+        metadata={"room_id": room, "item_game_ids": [],
+                  "clears_board_snapshot_id": "forged" if outcome == "unproven" else "previous"},
+    ))
+    checks, calls = [], []
+
+    def review(processor, **kwargs):
+        evidence, = kwargs["context_payload"]["turn_tool_evidence"]
+        assert evidence["result"] == {"public_games": [], "board_text": EMPTY_BOARD_TEXT, "no_recruiting_games": True}
+        checks.append(evidence)
+        return ToolResult("customer_visible_content_review", True, True, result={"approved": True})
+
+    def board_inventory(_store, room_id):
+        assert room_id == room
+        return ["new-recruiting-game"] if outcome == "changed_during_review" and checks else []
+
+    def fake_request(path, *, payload=None, timeout_seconds=3.0):
+        calls.append((path, payload))
+        if path == "/health":
+            return {"send_channel_enabled": True, "auto_send_reply": True}
+        return {"ok": True, "message_id": "actual-clear-message"}
+
+    monkeypatch.setattr(type(runtime.action_processor), "review_customer_visible_content", review)
+    monkeypatch.setattr(type(store), "get_board_eligible_games", board_inventory)
+    monkeypatch.setattr(app, "request_local_json", fake_request)
+    messenger = app.WechatyGroupMessenger(runtime)
+    metadata = {
+        "message_type": "game_board", "trace_id": "clear-board", "source_message_id": "group_board:clear",
+        "business_ref_type": "group_board_snapshot", "business_ref_id": "clear",
+    }
+    if outcome == "confirmed":
+        assert messenger.send_group_message(room, EMPTY_BOARD_TEXT, metadata=metadata) == "actual-clear-message"
+        assert [path for path, _ in calls] == ["/health", "/send"]
+        assert calls[-1][1]["text"] == EMPTY_BOARD_TEXT
+    else:
+        with pytest.raises(BoardPublicationError, match="empty board projection has no current transition"):
+            messenger.send_group_message(room, EMPTY_BOARD_TEXT, metadata=metadata)
+        assert [path for path, _ in calls] == ["/health"]
+    assert len(checks) == (0 if outcome == "unproven" else 1)
+
+
+@pytest.mark.parametrize(("response", "confirmed"), [
+    ({"message_id": "public-message", "room_id": "@@managed"}, True),
+    ({"external_message_id": "public-message", "send_state": "sent"}, True),
+    ({"source_message_id": "unlinked-source"}, False),
+    ({}, False),
+    ({"message_id": "public-message", "delivery_uncertain": True}, False),
+    ({"message_id": "public-message", "send_state": "queued"}, False),
+    ({"message_id": "public-message", "send_state": "needs_review"}, False),
+    ({"message_id": "public-message", "reference_pending": True}, False),
+    ({"message_id": "public-message", "room_id": "@@other"}, False),
+    ({"message_id": "public-message", "suppressed": True}, False),
+])
+def test_managed_group_table_reply_reference_requires_confirmed_platform_id(monkeypatch, response, confirmed):
+    """适配器普通返回值可继续用于原流程，只有同步确认的实际群消息号能用于业务引用。"""
+    runtime = AgentRuntime(llm_client=StaticAgentClient(outputs=[]), store=InMemoryAgentStore())
+    room = "@@managed"
+    runtime.store.upsert_group_room_policy(GroupRoomPolicy(room_id=room, managed=True, outbound_enabled=True))
+
+    def bridge(path, *, payload=None, timeout_seconds=3.0):
+        if path == "/health":
+            return {"send_channel_enabled": True, "auto_send_reply": True}
+        assert payload["to"] == room
+        return {"ok": True, **response}
+
+    monkeypatch.setattr(app, "request_local_json", bridge)
+    messenger = app.WechatyGroupMessenger(runtime)
+    sent = messenger.send_group_message(room, "这桌还缺两位。", metadata={"message_type": "agent_reply"})
+    assert messenger.confirmed_group_reply_id(room, sent) is confirmed
+    assert not messenger.confirmed_group_reply_id("@@other", sent)
+    assert not app.WechatyGroupMessenger(runtime).confirmed_group_reply_id(room, sent)
 
 
 def test_managed_room_outbound_switch_also_blocks_private_handoff(monkeypatch) -> None:

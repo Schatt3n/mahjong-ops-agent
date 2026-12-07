@@ -5,16 +5,18 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Collection, Sequence
 from dataclasses import asdict, dataclass, replace
+import json
 import random
 import re
 from typing import Any, Literal
 
-from .venue_actors import Persona
+from .venue_actors import Persona, SpeechExample
 from .venue_history_seed import DEFAULT_HISTORY_CASE_ID, DEFAULT_HISTORY_DATASET, load_historical_group_seed
 from .venue_private_history_seed import DEFAULT_PRIVATE_HISTORY_DATASET, load_historical_private_seed
 
 
 _NOV22 = DEFAULT_HISTORY_DATASET.with_name("real_group_chat_20261122.jsonl")
+_SPEECH_QUOTES = DEFAULT_HISTORY_DATASET.parents[1] / "venue_speech_quotes.jsonl"
 _REVIEWED_GROUP_PREFIXES = (
     (DEFAULT_HISTORY_DATASET, DEFAULT_HISTORY_CASE_ID, "m04"),
     (_NOV22, "real_group_smoke_alternative_20261122_001", "m02"),
@@ -75,6 +77,28 @@ class VenueRoleBlend:
 
     people: tuple[Persona, ...]
     attributions: tuple[VenueRoleAttribution, ...]
+
+
+def with_venue_speech_examples(people: Sequence[Persona], *, seed: int) -> tuple[Persona, ...]:
+    """新滚动档按 UID 固定少量口吻参考，由人物归档保留，回合中不查询或执行语录。"""
+    examples = []
+    used_ids = set()
+    for line in _SPEECH_QUOTES.read_text(encoding="utf-8").splitlines():
+        quote = json.loads(line)
+        if quote["role"] != "customer" or quote["review_status"] not in {"source_verified", "simulation_prepared"}:
+            continue
+        if (quote["schema_version"] != 1 or quote["id"] in used_ids
+                or not all(isinstance(quote[key], str) and quote[key].strip() for key in ("text", "use_when"))):
+            raise ValueError("可用顾客语录须有唯一编号、短句及适用语境")
+        used_ids.add(quote["id"])
+        examples.append((quote["id"], SpeechExample(quote["text"], quote["use_when"])))
+    choices = [example for _, example in sorted(examples)]
+    profiles = []
+    for person in people:
+        randomizer = random.Random(f"venue-speech:{seed}:{person.sender_id}")
+        picked = tuple(randomizer.sample(choices, k=min(2, len(choices))))
+        profiles.append(replace(person, speech_examples=picked))
+    return tuple(profiles)
 
 
 def load_reviewed_venue_role_traits() -> tuple[VenueRoleTrait, ...]:

@@ -62,7 +62,7 @@ def test_longer_limit_does_not_bypass_semantics_privacy_or_message_contract(tmp_
 
 def test_length_policy_preserves_other_scenarios_explicit_limits_and_semantics():
     original = owner.live_eval_scenarios(apply_current_topic_policy=False)
-    current = {scene.scenario_id: scene for scene in owner.live_eval_scenarios()}
+    current = {scene.scenario_id: scene for scene in policy.apply_topic_policy_to_scenarios(original)}
     for scene in original:
         assert current[scene.scenario_id].max_reply_chars == (200 if scene.scenario_id in CASUAL_IDS else scene.max_reply_chars)
     for explicit in (12, 40, None):

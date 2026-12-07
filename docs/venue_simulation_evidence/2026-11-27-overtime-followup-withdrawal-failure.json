@@ -1,0 +1,99 @@
+{
+  "base_commit": "015726c71415df86eeca613b80828614caecdf29",
+  "source_before_contract_change": "2026-11-27-overtime-private-replay.json",
+  "archive": "runtime_data/venue_simulation/overtime_replays/overtime_late_30_or_60-28adfc515a",
+  "status": "failed",
+  "role_model_source": {
+    "call_id": "llm_call_48f1db09fc164d0baec40b90fa75df50",
+    "http_response_complete": true,
+    "raw_response_sha256": "c98515da0e43b4e90c0087f43fa30725b0026a2985bd3acab6949b9c59948975",
+    "response_route": [],
+    "route": "primary",
+    "schema_version": 1,
+    "step_index": 1,
+    "terminal_attempt_id": "llm_attempt_f8763735549440cfa8d29ee3ffed206b",
+    "trace_id": "role:role-event:72ef01419561f87bf008993d0172bf1b488bfcbe78b0e8e4ec5658f1de0b4e84"
+  },
+  "initial_notice": {
+    "message_id": "customer:role-event:72ef01419561f87bf008993d0172bf1b488bfcbe78b0e8e4ec5658f1de0b4e84",
+    "trace_id": "trace_d2d24874a89d4a2f971d79da",
+    "sender_id": "venue-sender-0014",
+    "text": "老板 今晚七点那场杭麻我临时加班赶不上 最早19点30到 还能给我留位吗"
+  },
+  "initial_actual_reply": {
+    "message_id": "outbound:trace_d2d24874a89d4a2f971d79da:1",
+    "source_message_id": "customer:role-event:72ef01419561f87bf008993d0172bf1b488bfcbe78b0e8e4ec5658f1de0b4e84",
+    "recipient_id": "venue-sender-0014",
+    "text": "你的位置还在，这桌还是七点开。不过19:30才到的话，能不能让同桌等着还得看他们，我这边还没帮你说，暂时没法给你保证到时候他们还等。"
+  },
+  "initial_ineffective_tools": {
+    "counts": {
+      "search_current_games": 1,
+      "request_late_arrival": 1
+    },
+    "late_arrival_validation_code": "late_arrival_already_seated",
+    "late_arrival_called": false,
+    "late_arrival_state_transitions": []
+  },
+  "autonomous_followup": {
+    "message_id": "customer:role-event:1af5cedef2ce24765424893722ce709e0fa98d2e876e74ddf9b246e740e1a0f9",
+    "trace_id": "trace_56a1ae36407e9cf09c9b86bd",
+    "sender_id": "venue-sender-0014",
+    "text": "老板 那先别让同桌等我了 我七点赶不上 另外19点30前后有没有合适的局 杭麻 2块3块的"
+  },
+  "autonomous_followup_cause": "outbound:trace_d2d24874a89d4a2f971d79da:1",
+  "autonomous_followup_actual_replies": [
+    {
+      "message_id": "outbound:trace_56a1ae36407e9cf09c9b86bd:1",
+      "source_message_id": "customer:role-event:1af5cedef2ce24765424893722ce709e0fa98d2e876e74ddf9b246e740e1a0f9",
+      "recipient_id": "venue-sender-0014",
+      "text": "那桌我不让他们等你了，已经给你退出来了。19点半前后现在没有能搭的2块3块杭麻桌诶，要不我帮你组一桌？"
+    }
+  ],
+  "executed_withdrawal": {
+    "called": true,
+    "allowed": true,
+    "recorded_status": "declined",
+    "state_transitions": [
+      {
+        "entity_id": "game_ff9271685412:venue-sender-0014",
+        "entity_type": "game_participant",
+        "from_status": "confirmed:seats=1",
+        "occurred_at": "2026-11-25T18:22:00+08:00",
+        "reason": "record_candidate_reply",
+        "to_status": "declined:seats=1",
+        "trace_id": "trace_56a1ae36407e9cf09c9b86bd"
+      },
+      {
+        "entity_id": "game_ff9271685412",
+        "entity_type": "game",
+        "from_status": "ready",
+        "occurred_at": "2026-11-25T18:22:00+08:00",
+        "reason": "seats_reopened",
+        "to_status": "forming",
+        "trace_id": "trace_56a1ae36407e9cf09c9b86bd"
+      }
+    ]
+  },
+  "persisted_original_table": {
+    "game_id": "game_ff9271685412",
+    "status": "forming",
+    "planned_start_at": "2026-11-25T19:00:00+08:00",
+    "booked_guest_status": "declined"
+  },
+  "failed_hard_checks": [
+    "booked_roster_and_opening_unchanged",
+    "booked_member_did_not_reenter_open_game_lookup_or_candidate_flow"
+  ],
+  "independent_semantics_run": false,
+  "analysis": [
+    "新晚到守门在执行前按本人真实席位拒绝，无征询、无转发。首轮减少不必要的查询和重试。顾客实际收到保留原座和开场的说明。",
+    "同一顾客收到答复后撤回等待请求，并询问其他局，没有明确撤本人席位或决定不参加原桌。店家把来话写成明确退出，SQLite 由满桌变成待组。原写入结果保留。",
+    "现有独立参与确认仅核对时长未知时的占席。退席写入查本人身份与桌权限，缺少本轮明确退出的独立授权。精确混合来话仍待可靠权限核验后的真实复验。"
+  ],
+  "archive_sha256": {
+    "report.json": "f53d835a91182975b14f5f8989f767faa2cc29398cbe7be2333c260e1fa50a1b",
+    "events.jsonl": "dd3ffbc403b9ebd11a308514fb75179eb2088b56c05edacdb8d783ecb8e8370d",
+    "chat.jsonl": "839c449fe683dcd80044167ad14132a53aafc0c99db3ccadca1872c32226e151"
+  }
+}

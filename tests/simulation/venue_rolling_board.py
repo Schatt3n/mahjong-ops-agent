@@ -1,6 +1,7 @@
 """沿正式排期发布群看板，按同一牌局核对跨频道的报名与私聊回执。"""
 
 from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 import re
 
@@ -57,15 +58,14 @@ class VenueRollingBoard:
                 return parent["message_id"], source["message_id"]
         return None
 
-    def published_item_expirations(self, records: list[dict]) -> dict[str, list[dict]]:
+    def published_item_expirations(self, records: list[dict], *, snapshots: Mapping[str, dict] | None = None) -> dict[str, list[dict]]:
         """保留真实送达的看板条目及其到期证据，由评审按每条来话的时点筛选。"""
-        expired = {row.entity_id: row.occurred_at for row in self.store.transitions
-                   if row.entity_type == "game" and row.to_status == "cancelled"
-                   and row.reason == "expired_without_full_table"}
-        return {message["message_id"]: items for message, snapshot in self._verified_boards(records)
-                if (items := [{"item_no": item.item_no, "published_text": item.rendered_text,
-                               "cancelled_at": expired[item.game_id].isoformat()}
-                              for item in snapshot.items if item.game_id in expired])}
+        published = self.published_snapshots(records) if snapshots is None else snapshots
+        return board_item_expirations(published, (row.to_dict() for row in self.store.transitions))
+
+    def published_snapshots(self, records: list[dict]) -> dict[str, dict]:
+        """按实际送达消息编号读取原版快照，供出站事实审计复用。"""
+        return {message["message_id"]: snapshot.to_dict() for message, snapshot in self._verified_boards(records)}
 
     def audit(self, rows: list[dict], records: list[dict]) -> dict:
         """按建局工具、看板消息、席位事务及真实回执交叉核对。"""
@@ -184,6 +184,17 @@ class VenueRollingBoard:
                 return board_messages.get(parent["quoted_message_id"])
             source, row = parent, rows.get(parent["message_id"], {})
         return None
+
+
+def board_item_expirations(snapshots: Mapping[str, dict], transitions: Iterable[dict]) -> dict[str, list[dict]]:
+    """通过原快照中的牌局标识关联到期状态，供同一份现场或历史评审按来话时点筛选。"""
+    expired = {row["entity_id"]: row["occurred_at"] for row in transitions
+               if (row.get("entity_type"), row.get("to_status"), row.get("reason"))
+               == ("game", "cancelled", "expired_without_full_table")}
+    return {message_id: items for message_id, snapshot in snapshots.items()
+            if (items := [{"item_no": item["item_no"], "game_id": item["game_id"],
+                           "published_text": item["rendered_text"], "cancelled_at": expired[item["game_id"]]}
+                          for item in snapshot["items"] if item["game_id"] in expired])}
 
 
 def _board_claimed(text: str) -> int | None:

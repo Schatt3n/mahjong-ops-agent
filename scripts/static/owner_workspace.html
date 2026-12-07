@@ -31,10 +31,10 @@
   .schedule-line{padding:7px 0;overflow-wrap:anywhere}
   .schedule-line+.schedule-line{border-top:1px solid #edf3fa}
   .schedule-line .room-assignment{display:flex;align-items:center;gap:8px;margin-top:6px}
-  #roomAssignmentDialog{width:min(420px,calc(100vw - 36px));padding:20px;border:1px solid var(--console-border);border-radius:12px}
-  #roomAssignmentDialog form{display:grid;gap:10px}
-  #roomAssignmentDialog label{display:grid;gap:4px}
-  #roomAssignmentDialog .room-dialog-actions{display:flex;justify-content:flex-end;gap:8px}
+  .owner-game-dialog{width:min(420px,calc(100vw - 36px));padding:20px;border:1px solid var(--console-border);border-radius:12px}
+  .owner-game-dialog form{display:grid;gap:10px}
+  .owner-game-dialog label{display:grid;gap:4px}
+  .owner-game-dialog .room-dialog-actions{display:flex;justify-content:flex-end;gap:8px}
   .schedule-status{display:inline-block;margin-left:8px;font-size:13px;color:var(--console-muted)}
   .draft-item{border:1px solid var(--console-border);border-radius:9px;padding:12px}
   .owner-handoffs{margin-bottom:16px}
@@ -213,6 +213,7 @@
   <div class="owner-grid">
     <section id="current-games" class="console-panel owner-pane" aria-labelledby="gamesTitle">
       <h2 id="gamesTitle">当前局列表</h2>
+      <p id="tableGroupOutput" class="status" role="status" hidden></p>
       <div id="gameSchedule" class="schedule"><p class="status">正在读取当前局。</p></div>
     </section>
     <div class="owner-column">
@@ -228,7 +229,7 @@
     </div>
   </div>
 </main>
-<dialog id="roomAssignmentDialog" aria-labelledby="roomAssignmentTitle">
+<dialog id="roomAssignmentDialog" class="owner-game-dialog" aria-labelledby="roomAssignmentTitle">
   <h2 id="roomAssignmentTitle">给这桌安排房间</h2>
   <form id="roomAssignmentForm" onsubmit="submitRoomAssignment(event)">
     <label>实际房间<select name="room_id" required></select></label>
@@ -237,6 +238,18 @@
     <div class="room-dialog-actions">
       <button type="button" class="secondary" onclick="this.closest('dialog').close()">取消</button>
       <button type="submit">确认分桌</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="tableGroupDialog" class="owner-game-dialog" aria-labelledby="tableGroupTitle">
+  <h2 id="tableGroupTitle"></h2>
+  <p class="status" id="tableGroupHelp"></p>
+  <form id="tableGroupForm" onsubmit="submitTableGroupAction(event)">
+    <label><span id="tableGroupChoiceLabel"></span><select name="choice" required></select></label>
+    <p class="status" id="tableGroupStatus" role="status" hidden></p>
+    <div class="room-dialog-actions">
+      <button type="button" class="secondary" onclick="this.closest('dialog').close()">关闭</button>
+      <button type="submit"></button>
     </div>
   </form>
 </dialog>

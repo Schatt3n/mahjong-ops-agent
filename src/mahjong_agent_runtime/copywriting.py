@@ -15,6 +15,7 @@ from .customer_visible_contract import (
     customer_visible_text_contract_violations,
 )
 from .models import AgentAction, ToolResult, UserMessage
+from .domains.invitation_policy import INVITE_AGREED_DURATION_REQUIRED, invite_includes_agreed_duration
 from .domains.query_contract import game_query_strategy_contract
 
 
@@ -97,9 +98,69 @@ def build_customer_visible_text_generation_payload(
             "item_id": str(item.get("item_id") or ""),
             "source": str(item.get("source") or ""),
             "text": str(item.get("text") or ""),
+            **({"invite_agreed_duration_hours": item["invite_agreed_duration_hours"]}
+               if item.get("source") == "create_invite_drafts" and "invite_agreed_duration_hours" in item else {}),
         }
         for item in items
     ]
+    has_invite_duration = any("invite_agreed_duration_hours" in item for item in public_items)
+    if generation_scope == "tool_calls":
+        # 候选邀约与外发草稿面向其他收件人，不传发起人原话、引用、主模型动作边界及整份查局策略，
+        # 只保留各条文稿本身与后端绑定的已约时长，避免隐私越界并显著压缩生成载荷。
+        return {
+            "generation_scope": generation_scope,
+            "items": public_items,
+            "generation_goal": (
+                "Rewrite only the outbound/invitation text in items into natural mahjong-shop owner WeChat wording. "
+                "Keep recipient decision facts intact without leaking organizer context or seat shortages."
+            ),
+            "semantic_source_of_truth": (
+                "Only each item's own text and its verified invite_agreed_duration_hours (when provided) are allowed as factual sources. "
+                "Preserve the fixed duration exactly; do not turn it into an approximation, cap or range. "
+                "Include invite_agreed_duration_hours in that candidate invitation even if the original draft omitted it. "
+                "For candidate invitations (source=create_invite_drafts), remove seat counts, shortage codes (such as 173/272/371/三缺一), "
+                "and other customer identities while keeping time, game type, stake, smoke preference, and agreed duration."
+                if has_invite_duration else
+                "Only each item's own text is allowed as factual source. "
+                "For candidate invitations (source=create_invite_drafts), remove seat counts, shortage codes (such as 173/272/371/三缺一), "
+                "and other customer identities while keeping all valid public decision facts."
+            ),
+            "style_quality_contract": {
+                "voice": "mahjong_shop_owner_wechat",
+                "target": "short, direct, decision-focused Chinese that a mahjong-shop owner would send in WeChat",
+                "forbidden_customer_service_phrases": list(FORBIDDEN_CUSTOMER_SERVICE_PHRASES),
+                "preferred_short_phrases": list(PREFERRED_CANDIDATE_INVITE_PHRASES),
+                "must_preserve_if_present": ["time", "game type", "stake", "smoking condition", "duration", "next decision question"],
+            },
+            "forbidden_changes": [
+                "Do not add people, counts, missing seats, relationships, confirmed status, invite status, or tool execution facts.",
+                "Do not disclose seat counts, shortage codes, or other customer identities in candidate invitations.",
+                "Do not expose internal process details such as drafts, approval, tools, candidate counts, or backend state labels.",
+                "Do not turn an uncertain or unagreed duration into a fixed duration, and never roughen an exact invite_agreed_duration_hours.",
+            ],
+            "output_contract": {
+                "format": "json_object",
+                "required_keys": ["reasoning_summary", "item_rewrites"],
+                "item_rewrites_contract": {
+                    "one_item_per_input_item": True,
+                    "item_id": "must equal input items[].item_id",
+                    "final_text": "required non-empty customer-visible Chinese text",
+                    "semantic_preserved": "required boolean true; false means backend will discard the rewrite",
+                    "used_facts": "array of public facts used",
+                    "withheld_facts": "array of facts intentionally not disclosed",
+                    "style_checks": "array of style/self-check notes",
+                    "change_summary": "short description of wording-only changes",
+                },
+                "invariants": [
+                    "Do not output tool calls or Markdown.",
+                    "Only use facts explicitly present in each item's text and its verified invite_agreed_duration_hours when provided.",
+                    "Do not invent external actions such as already sent or already asked.",
+                    "Do not expose internal enum values or backend state labels.",
+                    "Every rewrite must set semantic_preserved=true.",
+                ],
+                "available_tools": [],
+            },
+        }
     return {
         "generation_scope": generation_scope,
         "game_query_strategy_contract": game_query_strategy_contract(),
@@ -118,7 +179,12 @@ def build_customer_visible_text_generation_payload(
             "This is a semantic-preserving surface rewrite stage, not a business reasoning stage."
         ),
         "semantic_source_of_truth": (
-            "Only items[].text is allowed as factual source for output. current_request is only used to decide "
+            ("Only items[].text and an item's verified invite_agreed_duration_hours are allowed as factual sources. "
+             "Preserve the fixed duration exactly; do not turn it into an approximation, cap or range. "
+             "Include it in the candidate invitation even if the original draft omitted it. "
+             if has_invite_duration
+             else "Only items[].text is allowed as factual source for output. ")
+            + "current_request is only used to decide "
             "which already-present facts directly answer the user; it must never introduce new output facts."
         ),
         "reply_relevance_contract": {
@@ -215,7 +281,7 @@ def build_customer_visible_text_generation_payload(
             "invariants": [
                 "Do not output tool calls.",
                 "Do not output Markdown.",
-                "Only use facts explicitly present in input items[].text.",
+                "Only use facts explicitly present in input items[].text and that item's verified invite_agreed_duration_hours when provided.",
                 "Use current_request only to enforce reply relevance, never as a source of new output facts.",
                 "Never repair missing business facts in this stage.",
                 "Do not invent external actions such as already sent or already asked.",
@@ -247,6 +313,8 @@ def parse_customer_visible_text_generation(
         errors.append("item_rewrites must be array")
         raw_rewrites = []
     input_ids = [str(item.get("item_id") or "") for item in items]
+    invite_durations = {str(item.get("item_id") or ""): item.get("invite_agreed_duration_hours") for item in items
+                        if item.get("source") == "create_invite_drafts"}
     rewrite_ids: list[str] = []
     normalized: list[dict[str, Any]] = []
     for index, raw in enumerate(raw_rewrites, start=1):
@@ -266,6 +334,8 @@ def parse_customer_visible_text_generation(
         if semantic_preserved is not True:
             errors.append(f"item_rewrites[{index}].semantic_preserved must be true")
         text_violations = customer_visible_text_contract_violations(final_text)
+        if not invite_includes_agreed_duration(final_text, invite_durations.get(item_id)):
+            text_violations.append(INVITE_AGREED_DURATION_REQUIRED)
         if text_violations:
             errors.append(f"item_rewrites[{index}].final_text violates customer-visible contract: {', '.join(text_violations)}")
         normalized.append(

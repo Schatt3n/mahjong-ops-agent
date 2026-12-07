@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import timedelta
+import json
 
 import pytest
 
-from mahjong_agent_runtime import AgentAction, InMemoryAgentStore, SQLiteAgentStore, InMemoryTraceRecorder, ToolCall, ToolGateway, UserMessage
+from mahjong_agent_runtime import AgentAction, InMemoryAgentStore, SQLiteAgentStore, InMemoryTraceRecorder, StaticAgentClient, ToolCall, ToolGateway, UserMessage
 from mahjong_agent_runtime.models import now
 from mahjong_agent_runtime.services import ToolExecutionService
 
@@ -19,10 +20,17 @@ def chain(request, tmp_path):
                    "planned_start_at": start.isoformat(), "duration_hours": 4}
     game, _ = store.create_game(conversation_id="private_a", organizer_id="A", organizer_name="A", requirement=requirement,
         known_players=[{"customer_id": a, "display_name": a} for a in "ABC"], trace_id="fixture")
-    message = UserMessage(conversation_id="private_a", sender_id="A", sender_name="A", text="保留两个时间备选，早场ABC，晚场ABE。", message_id="source")
+    message = UserMessage(conversation_id="private_a", sender_id="A", sender_name="A", text="杭麻保留两个时间备选，早场ABC，晚场ABE。", message_id="source")
     store.append_user_turn(message, "source")
     trace = InMemoryTraceRecorder()
-    service = ToolExecutionService(store=store, tool_gateway=ToolGateway(store, trace_recorder=trace), trace_recorder=trace)
+    party_auth = StaticAgentClient([json.dumps({
+        "scope": "create", "customer_ref": 1, "shop_offer_ref": None,
+        "party_seat_evidence": {"seat_count": 3, "customer_ref": 1, "quote": "晚场ABE"},
+    }, ensure_ascii=False)])
+    service = ToolExecutionService(
+        store=store, tool_gateway=ToolGateway(store, trace_recorder=trace), trace_recorder=trace,
+        creation_authorization_client=party_auth, creation_authorization_timeout_seconds=5.0,
+    )
     yield store, game, message, service
     if request.param == "sqlite":
         store._connection.close()

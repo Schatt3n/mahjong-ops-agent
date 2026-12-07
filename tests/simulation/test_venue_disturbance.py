@@ -6,6 +6,7 @@ import json
 import pytest
 
 from mahjong_agent_runtime.llm import AgentLLMConfig, OPENCODE_GO_BASE_URL
+from mahjong_agent_runtime.tracing import JsonlTraceRecorder
 from scripts.run_venue_simulation import _real_roles, run_simulation
 
 from .venue_actors import ModelActor
@@ -34,9 +35,17 @@ def test_mock_disturbances_check_real_chat_delivery_and_domain_state(tmp_path):
     assert report["checks"]["out_of_town.invite_decline_recorded"]
     assert report["checks"]["out_of_town.invite_decline_tool_evidence"]
     assert report["checks"]["repeat_visit.morning_play_stayed_finished"]
-    states = {row["kind"]: row["persisted_game_state"] for row in _jsonl(tmp_path / "exercise" / "events.jsonl")}
+    events = {row["kind"]: row for row in _jsonl(tmp_path / "exercise" / "events.jsonl")}
+    states = {kind: row["persisted_game_state"] for kind, row in events.items()}
     assert (states["rain"]["customer_seat_before"], states["rain"]["customer_seat_after"]) == (True, False)
     assert (states["traffic"]["customer_seat_before"], states["traffic"]["customer_seat_after"]) == (True, True)
+    trace = JsonlTraceRecorder(tmp_path / "exercise" / "agent_trace.log")
+    rain = trace.get_trace(events["rain"]["trace_id"])
+    authorization, = [event.content for event in rain if event.step == "booked_withdrawal_authorization_result"]
+    assert authorization["decision"]["authorized"] and authorization["decision"]["quote"] == "今晚那桌把我那位让了吧"
+    assert any(event.step == "booked_withdrawal_veto_result" and event.content["authorized"] for event in rain)
+    invited = trace.get_trace(events["out_of_town"]["trace_id"])
+    assert not any(event.step == "booked_withdrawal_authorization_prompt" for event in invited)
     rows = _jsonl(tmp_path / "exercise" / "chat.jsonl")
     assert any("三四点" in row["text"] for row in rows if row["direction"] == "inbound")
     assert not any("event_condition" in row["text"] for row in rows)

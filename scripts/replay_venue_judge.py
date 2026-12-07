@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from hashlib import sha256
+from contextlib import closing
+from hashlib import file_digest, sha256
 import json
 from pathlib import Path
+import sqlite3
 import sys
 from tempfile import NamedTemporaryFile
 
@@ -23,6 +25,7 @@ from tests.simulation.venue_judging import (  # noqa: E402
     ROLLING_REVIEW_INSTRUCTIONS, judge_prepared_dialogue, prepare_dialogue_review, review_dialogue,
 )
 from tests.simulation.venue_models import deepseek_official_config, opencode_auxiliary  # noqa: E402
+from tests.simulation.venue_rolling_board import board_item_expirations  # noqa: E402
 
 
 def _read_rows(path: Path) -> list[dict]:
@@ -78,6 +81,28 @@ def _configured_retry_judge(report: dict, *, timeout: float) -> SemanticJudge:
     return SemanticJudge(client, timeout_seconds=timeout)
 
 
+def _read_frozen_board_evidence(run_dir: Path, records: list[dict]) -> tuple[dict, dict, str | None]:
+    """从已归档的业务库只读重建发出的原版看板与取消记录，不创建 SQLite 附属文件。"""
+    deliveries = {row["message_id"] for row in records
+                  if (row.get("kind"), row.get("direction")) == ("group", "outbound")
+                  and row["message_id"].startswith("outbound:board:")}
+    if not deliveries:
+        return {}, {}, None
+    path = run_dir / "agent.sqlite3"
+    wal = path.with_suffix(path.suffix + "-wal")
+    if wal.exists() and wal.stat().st_size:
+        raise ValueError("原运行的业务库仍有未归档写入，无法核验看板")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        snapshots = {message_id: json.loads(payload) for message_id, payload in db.execute(
+            "SELECT external_message_id, payload FROM runtime_group_board_snapshots")
+            if message_id in deliveries}
+        expirations = board_item_expirations(snapshots, (json.loads(payload) for payload, in db.execute(
+            "SELECT payload FROM runtime_state_transitions WHERE entity_type = 'game' ORDER BY id")))
+    with path.open("rb") as handle:
+        source_sha256 = file_digest(handle, "sha256").hexdigest()
+    return snapshots, expirations, source_sha256
+
+
 def retry_unavailable(run_dir: Path, output: Path, *, judge_factory: Callable[[dict], SemanticJudge],
                       verify_only: bool = False) -> dict:
     """补判传输失败的原样本，只读归档并在调用前核对所有重建的证据。"""
@@ -110,6 +135,7 @@ def retry_unavailable(run_dir: Path, output: Path, *, judge_factory: Callable[[d
     records = [json.loads(line) for line in sources["chat.jsonl"].splitlines() if line.strip()]
     prepared = []
     untouched = []
+    board_evidence = None
     for case_id, sample in zip(ids, saved, strict=True):
         original = {key: sample.get(key) for key in ("case_id", "status", "verdict")}
         if original["status"] != "transport_error":
@@ -118,9 +144,15 @@ def retry_unavailable(run_dir: Path, output: Path, *, judge_factory: Callable[[d
         customer_id = case_id.removeprefix("dialogue:")
         if not turns.get(customer_id) or not sample.get("evidence"):
             raise ValueError(f"原判定缺少可核对的证据：{case_id}")
-        review = prepare_dialogue_review(customer_id=customer_id, turns=turns[customer_id], records=records,
-                                        role_only=True, delivered_history=True,
-                                        projection_version=(sample.get("projection") or {}).get("version", 9))
+        projection_version = (sample.get("projection") or {}).get("version", 9)
+        if projection_version >= 16 and board_evidence is None:
+            board_evidence = _read_frozen_board_evidence(run_dir, records)
+        board_snapshots, expirations, _ = board_evidence or ({}, {}, None)
+        visible_records = [row for row in records if not row.get("table_game_id")
+                           or customer_id in row.get("visible_to", ())]
+        review = prepare_dialogue_review(customer_id=customer_id, turns=turns[customer_id], records=visible_records,
+                                        role_only=True, delivered_history=True, projection_version=projection_version,
+                                        board_snapshots=board_snapshots, board_expirations=expirations)
         if _canonical_json(review.archive) != _canonical_json(sample["evidence"]):
             raise ValueError(f"判定证据与原报告不同：{case_id}")
         rolling_check_ids = (sample.get("projection") or {}).get("rolling_check_ids") is True
@@ -135,6 +167,8 @@ def retry_unavailable(run_dir: Path, output: Path, *, judge_factory: Callable[[d
         "retry_samples": [],
         "retry_verdicts": {},
     }
+    if board_evidence is not None and board_evidence[2] is not None:
+        artifact["source_sha256"]["agent.sqlite3"] = board_evidence[2]
     if verify_only:
         return artifact
     judge = judge_factory(report) if prepared else None

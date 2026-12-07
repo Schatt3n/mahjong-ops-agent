@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from ...models import CustomerProfile, Game, GameStatus, InviteStatus, now
@@ -50,7 +51,8 @@ def build_game_context(
         or any(participant.customer_id == sender_id for participant in game.participants)
     }
     own_invites = [draft for draft in store.invite_drafts.values() if draft.customer_id == sender_id]
-    related_game_ids.update(draft.game_id for draft in own_invites)
+    # 未发出的邀请只供草稿流程使用，不能把另一张桌当成本人已收到的局况证据。
+    related_game_ids.update(draft.game_id for draft in own_invites if draft.status == InviteStatus.SENT)
     related_game_ids.update(
         str(draft.metadata.get("game_id") or "")
         for draft in store.outbound_message_drafts.values()
@@ -58,6 +60,9 @@ def build_game_context(
         and draft.purpose == "waiting_match_notification"
         and draft.metadata.get("game_id")
     )
+    from ...group_chat.waiting_match_delivery import delivered_waiting_game_ids
+
+    related_game_ids.update(delivered_waiting_game_ids(store, conversation_id=conversation_id, sender_id=sender_id))
     games = [game for game in all_active_games if game.game_id in related_game_ids]
     # 牌局相关性允许理解邀约和本人的席位，不等于能查看另一段会话中的名单或自由摘要。
     owned_game_ids = {game.game_id for game in games
@@ -110,6 +115,37 @@ def build_game_context(
         active_parties=active_parties,
         current_sender_invites=current_sender_invites,
     )
+
+
+def recent_own_closed_games(
+    store: AgentStore, *, conversation_id: str, sender_id: str, at: datetime,
+) -> list[dict[str, Any]]:
+    """提供本人在同一私聊委托过的近期终态局，无权扩大有效库存或恢复旧授权。"""
+    games = sorted(
+        (game for game in store.games.values()
+         if game.conversation_id == conversation_id and game.organizer_id == sender_id
+         and game.status in {GameStatus.CANCELLED, GameStatus.FINISHED} and game.updated_at <= at),
+        key=lambda game: (game.updated_at, game.game_id),
+        reverse=True,
+    )[:4]
+    result = []
+    for game in games:
+        public = public_game_lookup_projection(game.to_dict())
+        # 只保留可辨认原桌的公开条件。人数、名字、备注、招募窗口不能被当成当前事实。
+        terms = {key: value for key, value in public["requirement"].items()
+                 if key not in {"known_player_count", "needed_seats", "seat_format", "recruitment_status"}}
+        result.append({
+            "game_id": game.game_id,
+            "status": game.status.value,
+            "created_at": game.created_at.isoformat(),
+            "closed_at": game.updated_at.isoformat(),
+            "public_requirement": terms,
+            **({"planned_start_at": public["planned_start_at"]} if public.get("planned_start_at") else {}),
+            **({"actual_started_at": public["actual_started_at"]} if public.get("actual_started_at") else {}),
+            # 任意自定义关停原因可含内部备注，仅给业务上明确允许对本人解释的生命周期结论。
+            **({"closed_reason": game.closed_reason} if game.closed_reason == "expired_without_full_table" else {}),
+        })
+    return result
 
 
 def _private_room_assignments(store: AgentStore, games: list[Game], sender_id: str) -> dict[str, dict[str, Any]]:

@@ -107,8 +107,31 @@ def test_flexible_game_cannot_start_before_future_lookup_window():
     with using_clock(lambda: datetime.fromisoformat("2026-11-26T09:07:00+08:00")):
         error = validate_tool_call_consistency(call, [lookup])
         assert "no enforceable earliest start" in error and window["start_at"] in error
+        assert "提一个可行开场请本人确认" in error
     with using_clock(lambda: datetime.fromisoformat(window["start_at"])):
         assert validate_tool_call_consistency(call, [lookup]) is None
+
+
+def test_flexible_creation_feedback_distinguishes_search_window_and_duration_cap():
+    """人齐开超出实查窗口时保留拒绝，并让主模型凭来源重查或请本人确认开场。"""
+    floor = "2026-11-26T19:15:00+08:00"
+    narrow_end = "2026-11-26T22:00:00+08:00"
+    expiry = "2026-11-26T22:12:00+08:00"
+
+    def search(end):
+        return ToolResult("search_current_games", True, True, result={"requirement": {
+            "start_time_range": {"start_at": floor, "end_at": end}, "max_duration_hours": 2,
+        }})
+
+    # 直接传守卫已经收到的后端核实下界，避免把它当成模型可提交的字段。
+    call = ToolCall("create_game", {"requirement": {"start_time_kind": "asap_when_full",
+        "opening_not_before_at": floor, "max_duration_hours": 2}})
+    with using_clock(lambda: datetime.fromisoformat("2026-11-26T18:12:00+08:00")):
+        error = validate_tool_call_consistency(call, [search(narrow_end)])
+        assert all(fragment in error for fragment in (
+            floor, narrow_end, expiry, "保留本人时长上限", "提一个可行开场请本人确认",
+        ))
+        assert validate_tool_call_consistency(call, [search(expiry)]) is None
 
 
 def test_verified_arrival_window_and_stake_do_not_authorize_fixed_opening():
@@ -136,6 +159,28 @@ def test_verified_arrival_window_and_stake_do_not_authorize_fixed_opening():
         assert "还没选定" in validate_table_availability(create, evidence)
         assert validate_table_availability(create, evidence | {"has_fixed_opening_authority": True}) is None
         assert validate_table_availability(create, evidence | {"lookup_scope": "specific_table"}) is None
+
+
+
+@pytest.mark.parametrize("nearby", [
+    {"center_at": ANCHOR, "period_start_at": "2026-10-30T00:00:00+08:00",
+     "period_end_at": "2026-10-30T23:59:59.999999+08:00"},
+    None,
+])
+def test_approximate_opening_rejection_calls_for_one_opening_confirmation(nearby):
+    """近似开场只支持读取；写入拒绝指向本轮可以实际推进的开场追问。"""
+    evidence = {"lookup_scope": "personal", "has_fixed_opening_authority": False,
+                "nearby_opening_search": nearby, "accepted_stake_range": {"min": 2, "max": 3}}
+    create = ToolCall("create_game", {"requirement": {
+        "game_type": "red_center_mahjong", "smoke_preference": "no_smoking",
+        "stake_range": evidence["accepted_stake_range"], "planned_start_at": ANCHOR, "start_time_kind": "scheduled",
+    }})
+    error = validate_table_availability(create, evidence)
+    assert error is not None
+    assert "本次未建局" in error
+    assert "保留原组局委托和其他已核实条件" in error
+    assert "只请本人确认具体开场" in error and "waiting_user" in error
+    assert "已完成的查询" in error and "不要重新征询组局或重试建局" in error
 
 
 def test_tool_service_enforces_verified_terms_before_store_read_and_write(monkeypatch):
@@ -196,6 +241,9 @@ def explicit_error(reference, proposed):
     ({"start_time": "2026-10-30T00:30:00+08:00"}, {"start_time": "2026-10-29T16:30:00Z"}),
     ({"start_time": "00:30", "planned_start_at": "2026-10-30T00:30:00+08:00"}, {"start_time": "2026-10-29T16:30:00Z"}),
     ({"start_time": "18.30"}, {"start_time": "18:30"}),
+    # 查局用带日期时区的 start_time_range 覆盖已确认时刻时，即使附带 start_time 也不应误报缺 planned_start_at。
+    ({"start_time": "18:30", "planned_start_at": ANCHOR},
+     {"start_time": "18:30", "start_time_range": {"start_at": ANCHOR, "end_at": ANCHOR}}),
 ])
 def test_time_guard_accepts_only_proven_representation_equivalence(reference, proposed):
     assert explicit_error(reference, proposed) is None
@@ -216,6 +264,9 @@ def test_time_guard_accepts_only_proven_representation_equivalence(reference, pr
     ({"start_time": ANCHOR}, {"start_time": "2026-10-31T18:30:00+08:00"}),
     ({"planned_start_at": ANCHOR}, {"planned_start_at": "2026-10-30T18:30:00+09:00"}),
     ({"planned_start_at": ANCHOR}, {"planned_start_at": "2026-10-30T18:30:00"}),
+    # start_time_range 未覆盖已确认时刻时仍必须拒绝。
+    ({"start_time": "18:30", "planned_start_at": ANCHOR},
+     {"start_time": "18:30", "start_time_range": {"start_at": "2026-10-31T18:30:00+08:00", "end_at": "2026-10-31T18:30:00+08:00"}}),
 ])
 def test_time_guard_rejects_missing_anchor_day_offset_and_internal_conflicts(reference, proposed):
     assert explicit_error(reference, proposed)

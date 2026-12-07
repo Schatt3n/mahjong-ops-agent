@@ -1,13 +1,13 @@
 """从已送达的桌群协商接续同行签到、四小时占用和散场。"""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
 from mahjong_agent_runtime import SQLiteAgentStore
 from mahjong_agent_runtime.models import GameStatus, using_clock
-from scripts.run_venue_table_opening import _CompanionProbe, _prepare_companion
+from scripts.run_venue_table_opening import _CompanionProbe, _physical_checks, _prepare_companion, _rebook_released_room
 
 from .sim_adapter import build_runtime
 from .test_venue_rolling_late_opening import _FrozenReviewer, _ReplayActor, _REVISED
@@ -38,6 +38,8 @@ class _PhysicalRoles(_ReplayActor):
             receipt = projected["delivery"]
             assert receipt["kind"] == "group" and receipt["message_id"].startswith(TABLE_OPENING_CONFIRM_PREFIX)
             assert "game_id" not in event["details"] and "table_room_id" not in event["details"]
+            if event["kind"] == "arrival":
+                assert datetime.fromisoformat(event["details"]["participation_receipt_at"]) == datetime.fromisoformat(receipt["sent_at"])
             if self.wait and context.persona.sender_id == "venue-sender-0001":
                 return ActorAction("wait")
             return ActorAction("arrive" if event["kind"] == "arrival" else "leave")
@@ -83,6 +85,7 @@ def test_companion_votes_physical_actions_and_room_release_all_use_the_same_game
     assert game.requirement.get("duration_kind") is None and game.requirement["duration_hours"] == 4
     assert game.status == GameStatus.FINISHED and game.planned_start_at == _REVISED
     assert game.actual_started_at == _REVISED + ACTUAL_START_DELAY and game.actual_ended_at - game.actual_started_at == PLAY_DURATION
+    assert all(_physical_checks(store.path, game_id, report, {person.sender_id for person in people[:-1]}).values())
     group = runner.channel.table_group(VenueTableGroup.room_id_for_game(game_id))
     assert not group.events_for(people[-1].sender_id)
 
@@ -91,10 +94,17 @@ def test_companion_votes_physical_actions_and_room_release_all_use_the_same_game
                              identities={person.sender_id: person.name for person in people})
     assert scenario(channel).run()["rolling_play"] == report
 
+    rebooked = _rebook_released_room(store, game_id, report)
+    assert rebooked["status"] == "verified"
+    reopened = SQLiteAgentStore(store.path)
+    previous = reopened.room_reservations[game.play_reservation_id]
+    current = reopened.room_reservations[rebooked["new_reservation"]["reservation_id"]]
+    assert previous.status == "released" and current.status == "held" and previous.room_id == current.room_id
+
 
 @pytest.mark.parametrize("case", ["missing_confirmation", "unconfirmed_text", "unproven_acceptance", "wait"])
 def test_table_cannot_start_from_only_votes_or_an_unproven_arrival(tmp_path, case):
-    game_id, runner, _, _ = _fixture(tmp_path, case)
+    game_id, runner, _, people = _fixture(tmp_path, case)
     report = runner.run()["rolling_play"]
     group = runner.channel.table_group(VenueTableGroup.room_id_for_game(game_id))
     assert VenueTableOpening(group).current()["committed"]
@@ -104,6 +114,10 @@ def test_table_cannot_start_from_only_votes_or_an_unproven_arrival(tmp_path, cas
         assert report["arrival_plans"] == report["verified_arrival_decisions"] == 0
     game = runner.channel.runtime.store.require_game(game_id)
     assert not game.actual_started_at and report["actually_started"] == 0
+    checks = _physical_checks(runner.channel.runtime.store.path, game_id, report, {person.sender_id for person in people[:-1]})
+    assert not checks["four_arrivals_and_four_departures_verified"]
+    assert not checks["played_four_hours_in_persisted_game"]
+    assert not checks["room_occupied_until_departure_and_rebookable"]
 
 
 def test_same_four_names_cannot_reuse_a_confirmed_opening_after_a_seat_changes(tmp_path):

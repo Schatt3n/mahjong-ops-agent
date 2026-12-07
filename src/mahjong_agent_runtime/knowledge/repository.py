@@ -116,11 +116,14 @@ def _normalize(value: object) -> str:
 
 
 def _alias_present(normalized_text: str, alias: str) -> bool:
+    """按术语边界查找别名，避免把较长的数字协议误读为已知档位。"""
     normalized_alias = _normalize(alias)
     if not normalized_alias:
         return False
     if normalized_alias.isdigit():
         return re.search(rf"(?<!\d){re.escape(normalized_alias)}(?!\d)", normalized_text) is not None
+    if re.fullmatch(r"\d+(?:-\d+)+", normalized_alias):
+        return re.search(rf"(?<![\d-]){re.escape(normalized_alias)}(?![\d-])", normalized_text) is not None
     if normalized_alias.isascii() and normalized_alias.isalpha():
         return (
             re.search(

@@ -204,16 +204,25 @@ def test_negative_scope_verdict_is_not_overridden_by_true_background_facts(scope
     assert [game.to_dict() for game in scoped_store.games.values()]==before
 
 
-def test_prompt_contracts_preserve_new_anchors_without_repeating_known_conditions():
-    """静态合同回归保护同一范围定义，真实语义还须用独立真实模型证据验收。"""
+def test_review_contract_preserves_new_anchors_without_repeating_known_conditions(scoped_store):
+    """核对审查请求持有真实选项、回复范围和已知条件的省略边界。"""
     prompt_dir=ROOT/'src/mahjong_agent_runtime/prompts'
     generation=(prompt_dir/'customer_visible_text_generation.md').read_text()
-    review=(prompt_dir/'agent_runtime_reply_self_review.md').read_text()
     assert '人数、缺口和进展不属于此豁免' in generation
-    assert '局选项的识别锚点、真正存在的条件差异' in review
-    assert '当前所指局已清楚且只是询问人数变化，不得强制补回已知时间、档位或烟况' in review
-    assert '已明确且未变化的条件默认省略，包括真实局选项' in review
-    assert '偶尔复述准确条件属于风格瑕疵' in review
-    assert '待审文本擅自附带未请求的局况、进展、招揽或参加确认' in review
-    assert '必须以 `unsolicited_goal_expansion` 拒绝' in review
-    assert '不机械按字段删除' in generation and '不机械按字段删减' in review
+    message, context = _build(scoped_store, "现在几个人了")
+    action = AgentAction(goal="回答实时人数", objective_status="completed", reasoning_summary="", reply_to_user="三个。")
+    review = build_reply_self_review_payload(message=message, action=action, context_payload=context,
+        review_scope="reply_to_user", review_items=[{"item_id": "reply_to_user", "recipient_id": message.sender_id,
+                                                    "text": action.reply_to_user}])
+    fidelity = review["semantic_fidelity_contract"]
+    assert fidelity["progress_queries_require_all_decision_anchors"] is True
+    assert fidelity["allow_known_user_echo_omission"] is True
+    assert fidelity["narrow_reply_must_not_add_unrequested_status_or_confirmation"] is True
+    rules = "\n".join(fidelity["rules"])
+    assert "真实新变化、条件差异、辨认所指局必要的锚点" in rules
+    assert "偶尔复述准确条件是风格瑕疵，不因此阻断" in rules
+    assert "unsolicited_goal_expansion" in rules
+    summary = review["active_game_visible_summaries"][0]
+    assert summary["status_query_reply_contract"]["preservation_mode"] == "all_decision_anchors"
+    assert summary["seat_summary"]["claimed_seats"] == 3
+    assert '不机械按字段删除' in generation

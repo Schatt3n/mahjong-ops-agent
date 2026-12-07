@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from mahjong_agent_runtime import SQLiteAgentStore
+from mahjong_agent_runtime.group_chat.board_engine import EMPTY_BOARD_TEXT
 from scripts.run_venue_simulation import run_simulation
 from scripts import run_venue_simulation as runner
 from tests.simulation.venue_actors import ActorAction, ActorDecision, MockActor, SemanticJudge, generate_personas
@@ -48,7 +49,10 @@ def test_venue_full_game_keeps_role_truth_chat_and_actual_play_separate(tmp_path
     assert [event["board_table_state"]["remaining_seats"] for event in boards] == [3, 2, 1, 0]
     assert report["checks"]["board_schedule_drained"] is True
     snapshots = [snapshot for event in boards for snapshot in event["publication"]["snapshots"]]
-    assert [snapshot["items"][0]["rendered_text"].split()[-1] for snapshot in snapshots] == ["173", "272", "371"]
+    assert [len(snapshot["items"]) for snapshot in snapshots] == [1, 1, 1, 0]
+    assert [snapshot["items"][0]["rendered_text"].split()[-2:] for snapshot in snapshots[:-1]] == [
+        ["173", "4小时"], ["272", "4小时"], ["371", "4小时"],
+    ]
     published = [row for row in archive if row["message_id"].startswith("outbound:board:")]
     assert [row["message_id"] for row in published] == [snapshot["external_message_id"] for snapshot in snapshots]
     for receipt, snapshot in zip(published, snapshots, strict=True):
@@ -59,10 +63,12 @@ def test_venue_full_game_keeps_role_truth_chat_and_actual_play_separate(tmp_path
         assert datetime.fromisoformat(receipt["sent_at"]) == datetime.fromisoformat(snapshot["created_at"])
     assert boards[-1]["board_table_state"]["status"] == "ready" and not boards[-1]["board_table_state"]["eligible"]
     full, = boards[-1]["publication"]["tasks"]
-    assert full["status"] == "completed" and full["snapshot"] is None and not boards[-1]["publication"]["archive_outputs"]
+    cleared, = boards[-1]["publication"]["archive_outputs"]
+    assert full["status"] == "completed" and full["snapshot"] == snapshots[-1]
+    assert cleared == published[-1] and cleared["text"] == EMPTY_BOARD_TEXT
     refreshed = [event for event in events if event.get("decision") and event["kind"] == "opportunity"
                  and event["caused_by"] in {row["message_id"] for row in published}]
-    assert [event["caused_by"] for event in refreshed] == [row["message_id"] for row in published]
+    assert [event["caused_by"] for event in refreshed] == [row["message_id"] for row in published[:-1]]
     for event in refreshed:
         assert sum(row["message_id"] == event["caused_by"] for row in event["decision"]["context"]["history"]) == 1
     invitation = next(row for row in events if row["kind"] == "peer_invite" and row.get("decision"))
@@ -109,9 +115,12 @@ def test_venue_full_game_keeps_role_truth_chat_and_actual_play_separate(tmp_path
     assert len(set(started["game"]["actual_attendee_ids"])) == 4
     assert finished["released"]["status"] == "released"
     rebooked = next(row for row in events if row["kind"] == "rebook")["next_booking"]
-    persisted = SQLiteAgentStore(run_dir / "agent.sqlite3").room_reservations
+    store = SQLiteAgentStore(run_dir / "agent.sqlite3")
+    persisted = store.room_reservations
     assert persisted[rebooked["reservation_id"]].room_id == report["room_id"]
     assert persisted[finished["released"]["reservation_id"]].status == "released"
+    assert [store.get_board_snapshot(item["snapshot_id"]).to_dict() for item in snapshots] == snapshots
+    assert store.get_latest_board_snapshot(snapshots[-1]["room_id"]).to_dict() == snapshots[-1]
     assert report["physical_play"] == {
         "status": "passed", "actual_started_at": started["game"]["actual_started_at"],
         "actual_ended_at": finished["game"]["actual_ended_at"],

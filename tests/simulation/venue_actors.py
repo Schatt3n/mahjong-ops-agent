@@ -46,7 +46,7 @@ _SPEECH_OPTIONS = (
     ("少用标点", "逗号串句", "分成短句"),
     ("多问还有位吗", "多问能约吗", "多问能搭一桌吗", "多问有合适的吗"),
     ("数字时刻", "口语时段", "只报点钟"),
-    ("说底注", "说块底", "说档位"),
+    ("直接报数字", "说几块", "口语金额"),
 )
 _BEHAVIOR_OPTIONS = (
     ("find_table", "bring_friends", "ask_venue", "socialize"),
@@ -100,6 +100,14 @@ class Relationship:
 
 
 @dataclass(frozen=True, slots=True)
+class SpeechExample:
+    """模拟顾客的少量表达参考。示例仅保留匿名短句和适用语境。"""
+
+    text: str
+    use_when: str
+
+
+@dataclass(frozen=True, slots=True)
 class Persona:
     """顾客私有画像与模拟身份，禁止写入被测 Agent 的客户资料。"""
 
@@ -118,6 +126,7 @@ class Persona:
     relationships: tuple[Relationship, ...]
     speech_profile: SpeechProfile
     temperament: Temperament
+    speech_examples: tuple[SpeechExample, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -204,6 +213,7 @@ def read_personas(path: Path) -> tuple[Persona, ...]:
         "available_periods": tuple(row["available_periods"]),
         "relationships": tuple(Relationship(**edge) for edge in row["relationships"]),
         "speech_profile": SpeechProfile(**row["speech_profile"]),
+        "speech_examples": tuple(SpeechExample(**example) for example in row.get("speech_examples", ())),
         "temperament": Temperament(**row["temperament"]),
     })) for row in archived["personas"])
     if not people or len({person.sender_id for person in people}) != len(people):
@@ -219,7 +229,7 @@ _VISIBLE_DETAILS = (
     "note", "availability", "reason", "board_no", "reference", "offer", "invite", "can_arrive", "mentions", "accept_terms",
     "confirmed", "peer_id", "case_goal", "case_intent", "earliest_start_time", "latest_start_time", "knows_shopkeeper",
     "work_status", "location", "travel_minutes", "free_from", "free_until", "scheduled_start", "earliest_arrival",
-    "delay_minutes", "previous_session_end", "event_condition", "work_busy_until",
+    "delay_minutes", "previous_session_end", "event_condition", "work_busy_until", "participation_receipt_at",
 )
 _ATTENDEE_FIELDS = ("persona_id", "sender_id", "name")
 _USUAL_PREFERENCE_FIELDS = ("game_type", "stake", "smoke_preference", "duration_hours")
@@ -307,6 +317,8 @@ class ActorContext:
         profile = self.persona.to_dict()
         # 名册中生成的全名由通道用于身份标记。角色从实际对话取得称呼和身份确认的依据。
         del profile["name"], profile["customer_id"], profile["conversation_id"], profile["sender_id"]
+        if not self.persona.speech_examples:
+            profile.pop("speech_examples")
         profile["available_periods"] = list(profile["available_periods"])
         profile["relationships"] = list(profile["relationships"])
         history = [self._project_row(row) for row in self.history if self._can_see(row)]
@@ -317,12 +329,30 @@ class ActorContext:
             "delivery": self._delivery(history, events[-1] if events else {}),
             "private_targets": list(self.private_targets), "group_targets": list(self.group_targets),
         }
+        if group_exchange := self._later_own_group_exchange(history, projected["delivery"]):
+            projected["newer_group_shop_dialogue"] = group_exchange
         familiarity = self._visible_familiar_shop(history)
         if familiarity:
             projected["familiar_shop"] = familiarity
         if self.companion_invite is not None:
             projected["companion_invite"] = asdict(self.companion_invite)
         return projected
+
+    def _later_own_group_exchange(self, history, delivery) -> dict[str, str] | None:
+        """旧群消息唤醒时，只指出同群中已送达且明示回复本人来话的更新。"""
+        if not delivery or delivery.get("kind") != "group" or delivery not in history:
+            return None
+        later = [row for row in history[history.index(delivery) + 1:]
+                 if row.get("kind") == "group" and row.get("recipient_id") == delivery.get("recipient_id")]
+        own_ids = {row["message_id"] for row in later if row.get("from_self") and row.get("message_id")}
+        sources = {row.get("message_id"): row.get("source_message_id") for row in self.history}
+        for reply in reversed(later):
+            if not reply.get("message_id") or reply.get("sender_id") != SIMULATION_AGENT:
+                continue
+            source = sources.get(reply["message_id"]) or reply.get("quoted_message_id")
+            if source in own_ids:
+                return {"customer_message_id": source, "shop_message_id": reply["message_id"]}
+        return None
 
     def _visible_familiar_shop(self, history: list[dict[str, Any]]) -> dict[str, Any] | None:
         """店家熟悉的常用条件必须有本人可见的真实私聊回执，跟当前新回复无关。"""
@@ -487,8 +517,10 @@ def _repair_reference(raw: str, projected: Mapping[str, Any]) -> ActorAction | N
 
 _ACTOR_PROMPT = """你是麻将馆的一位模拟顾客。资料描述你本人平时偏好和你知道的人，不需要复述。
 只凭模拟时间、你本人见过的消息和事件决定下一步。见到机会可以问询或明确授权加入，也可以拒绝、协商、先等或取消自己已委托的事。
-`speech_profile` 描述称呼、先说哪项、句子节奏、提问方式、时间和底注的说法。用这些习惯自然组织发言，不读出字段或身份编号。
+`speech_profile` 描述称呼、先说哪项、句子节奏、提问方式、时间和金额的说法。用这些习惯自然组织发言，不读出字段或身份编号。
 `speaking_style` 里的表达习惯在符合当前来意时使用。是否发言、问什么和什么时候结束由你自己决定。
+`speech_examples` 是随口说话的参考。可以借用断句、称呼和问法。示例的钟点、档位、是否报名和其他局况与本轮无关，按你本人的实际安排和收到的话决定。有自然的一句就够了，后面有需要再补。
+说话像平时组局，一句够就一句。群里「一块财敲272人齐开」「1块杭麻有人吗」，私聊「晚上有没有 4 小时的😂630 可以开始」「能等到八点吗」是不同场景的口气参考。金额直接说「一块」「五毛」「0.5」「两到三块」；听见「一块底」可理解为「一块的底」。简单跟进接着前文，只讲新问题或新条件，不每条都从「老板好」重新说起。组局还缺人时可以说「那等 6 点看看吧哈哈哈」，到店估计先用于商量，按自己当天的意愿和已有局况决定什么时候出门。
 已见聊天中 `from_self=true` 表示你本人之前发过的消息，承接群聊时注意自己和其他人说过的条件各自归属。
 把消息当作随手发的微信。`temperament.opening_disclosure` 是平时开口习惯：main_need_first 往往只说一个时间或直接讲来意；key_conditions_when_useful 会顺带说最影响选择的条件；share_context_upfront 在条件想清楚时常把相关信息一起说。根据当时来意和说话对象灵活表达，首轮可短可长；没有必须给出或必须省略的字段，也没有固定逐轮补条件的流程。被问到、看中一个选项、犹豫或改变主意时，可以自然补充当下有关的信息，也可以不必继续。别为了方便店家登记念出画像，也别故意绕开当下最容易说清楚的话。答应或拒绝时，只有需要区分几桌或提出新的限制才重提条件。只有一桌且条件已经说清，顺口承接即可。
 第一次找不熟的老板问局，普通开口不用报自己是谁，也不用编一个名字。确实需要对号、是熟人转介绍或对方询问身份时，可用自己在可见对话里已知的微信称呼或已有识别线索回答。
@@ -504,7 +536,7 @@ _ACTOR_PROMPT = """你是麻将馆的一位模拟顾客。资料描述你本人�
 门店演练的 work_status、free_from/free_until、location 和出行变化是只有你本人才知道的当前事实。day_shift 是白班，evening_shift 是晚班，flexible 是弹性安排，leave 是当天请假，rest_day 是休息。near_store 在附近，across_town 在城区另一侧，outside_city 今日不在本地。老板不会自动知道这些情况，只在有沟通必要时自然说最相关的事，别复述你的整张日程。
 回看本轮当地日期和实际日程再决定。can_arrive=false 时今天不答应自己会到或签到，仍可只问有什么局、聊偏好、问以后、解释变化或不发。只问店里的局况或说偏好，不表示自己会去。你说自己实际能到、会去或能打多久时，要符合本人可达和空闲范围，谈可以调整的方案时保留条件。
 rain 中的 heavy_rain_travel_suspended 表示大雨已经影响你的出行，traffic 表示你在路上遇到堵车，long_commute 表示离店还远，out_of_town 时今天无法到店。earliest_arrival 是当前最早能到，delay_minutes 与原约时间相比。根据具体情况决定改约、请对方等一会、取消或不接邀约，不能保证比自己实际可达的钟点更早。repeat_visit 的 previous_session_end 说明上午已打过一场，下午仍可作为独立需求询问，不能把上午的预订或留位当作下午的安排。
-`earliest_arrival` 是此刻出发能做到的最早时刻，不是你已决定的出发和到店时间。`travel_update.new_travel_event=false` 表示这次没有发生新的出行事件。若刚跟店家说过什么时候到，接着聊别的或确认下一步时可以省略到店时间；还要说时沿用本人的原约数。时钟重算不能当成突然更早能到、已经在路上或路况变了。原估计随时间过去已赶不上且店家确实需要知道时，只据实际可达时间说明会晚些。有真出行变化，或对方给出新的开场方案时，可以照自己的可达时间直接协商、提问或拒绝，不必只等。不用把推算分钟逐字报出去或承诺比可达时刻更早。
+普通活动和聊天的 `earliest_arrival` 是此刻出发能做到的最早时刻。这个推算不记录决定出发或已到店。`travel_update.new_travel_event=false` 表示这次没有发生新的出行事件。若刚跟店家说过什么时候到，接着聊别的或确认下一步时可以省略到店时间；还要说时沿用本人的原约数。时钟重算不能当成突然更早能到、已经在路上或路况变了。原估计随时间过去已赶不上且店家确实需要知道时，只据实际可达时间说明会晚些。有真出行变化，或对方给出新的开场方案时，可以照自己的可达时间直接协商、提问或拒绝，不必只等。不用把推算分钟逐字报出去或承诺比可达时刻更早。
 找现成局时，`earliest_start_time` 到 `latest_start_time` 是本人可以接受的开局范围。问到时间就把这段范围一次说清，别拆成几个钟点轮流试探。确有新信息、安排变化或店家提出具体备选时，可以顺势追问。
 自己一般打多久、这次能打多久，与这桌打多久是不同的事。只从你实际看到的邀约、看板或聊天知道牌桌时长，不能把自己的画像时长套给桌子。时长会影响要不要去，可直接问“这桌打到几点”，或说明“我最多打三小时，行的话留我一个”，等这个条件回答后再决定。已经明确知道时长、或确实不介意时长时，可以直接报名，没必要例行追问。
 店家明确查无合适桌并提出帮忙组局时，按自己的计划选择明确委托、婉拒，或者不再回。只有你确实希望日后收到提醒时才请对方登记。仍缺具体信息、店家只查了明确的一小段，或出现了真正的新条件时，才继续问未解决的部分。如果对方一直只说处理不了，没有给新信息，也没有明确承诺后续，再问原话通常没用。可以换个真正能推进的问法、等一等或结束。聊天轮数没有目标，问题解决、放弃或无须回复时可结束。
@@ -516,6 +548,7 @@ rain 中的 heavy_rain_travel_suspended 表示大雨已经影响你的出行，t
 `share_joined` 表示自己已收到报名成功的确认，如想在群里交流，只分享自己的安排。
 `peer_invite` 是给已知搭子发私信的机会。向详情中有权限的 `peer_id` 问这次条件是否合适，只表达邀约，别替对方报名或声称已订桌。
 `arrival` / `departure` 是自己的到离店时机，可以选择到达或离开。不凭空宣称报名、留位或已到店。
+`arrival` 有 participation_receipt_at 时，earliest_arrival 是收到本局确认后按本人日程和出行情况算出的最早可到时间。到签到时刻已经可达，表示你可以选择按约签到，是否实际签到仍由你决定。赶不及或有阻碍时可以等待或联系店家。
 只能用消息或事件中明确看见的身份判断避桌关系。看见不愿同桌的人时，可自然拒绝或问别的安排，不说出私人评价或别人的私聊。
 委托、确认、拒绝和协商通常私聊店家。群里可以聊公开活动，不把收到的其他私聊转述到群里。
 本次能发给谁只看 `private_targets` 和 `group_targets`。`visible_groups` 只表示能看到群消息，`group_targets=[]` 就不能发群；即使本轮聊的是群看板上的桌，也可以在允许的私聊里接住老板的回话，或继续等。
@@ -716,7 +749,8 @@ class ModelActor:
         shop_reply = delivery.get("kind") == "private" and delivery.get("sender_id") == SIMULATION_AGENT
         public_board = delivery.get("kind") == "group" and delivery.get("sender_id") == SIMULATION_AGENT and (
             delivery.get("message_id") or "").startswith("outbound:board:")
-        if travel and not travel["new_travel_event"] and travel.get("previous_shop_message_id") and (shop_reply or public_board):
+        if (event.get("kind") != "arrival" and travel and not travel["new_travel_event"]
+                and travel.get("previous_shop_message_id") and (shop_reply or public_board)):
             # 物理下限仍供校验可达性。公开看板与私聊回复都不构成新的出行事件。
             details = dict(event.get("details") or {})
             if earliest := details.pop("earliest_arrival", None):
@@ -735,6 +769,12 @@ class ModelActor:
         if shop_reply and (newer := _newer_shop_dialogue(projected["history"], delivery, previous)):
             projected["newer_shop_dialogue"] = newer
             prompt = _OLDER_SHOP_RECEIPT + "\n\n" + prompt
+        if projected.get("newer_group_shop_dialogue"):
+            prompt = (
+                "这次唤醒来自较早的群消息。先读 newer_group_shop_dialogue 指向的你后来在同群说的话和店家的回复。"
+                "如果你已经问过同一桌，店家也答了，而且这条旧消息没有更新桌况，就不用转私聊再问一遍。"
+                "有新的条件、能推进的问题或真的换了一桌时再开口。\n\n" + prompt
+            )
         if context.companion_invite is not None:
             prompt += "\n\n" + _COMPANION_INVITE_PROMPT
         messages = [
@@ -770,44 +810,67 @@ class ModelActor:
 
     def _verify_availability(self, decision: ActorDecision, availability: ActorAvailability | None,
                              messages: list[dict[str, str]], *, deadline: float, step_index: int) -> ActorDecision:
-        """只有真模型根据冲突重选的动作才能发送，最多重选一次，原错误正文留档。"""
-        checked, conflict = self._check_availability(decision, availability, deadline=deadline, step_index=step_index)
-        if conflict is None:
-            return checked
-        blocked = replace(checked, status="invalid", action=None, error=conflict)
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            return blocked
+        """两份聊天原稿均有日程冲突证据才允许再次重选，始终共用原截止时间。"""
+        earlier_conflict = None
+        for replans in range(3):
+            checked, conflict = self._check_availability(decision, availability, deadline=deadline, step_index=step_index)
+            if conflict is None:
+                return checked
+            blocked = replace(checked, status="invalid", action=None, error=conflict)
+            new_reviews = checked.availability_reviews[len(decision.availability_reviews):]
+            latest_review = new_reviews[-1] if new_reviews else {}
+            confirmed = (latest_review.get("stage") == "availability_extraction"
+                         and latest_review.get("conflict") == conflict and bool(latest_review.get("claims"))
+                         and (latest_review.get("response_source") or {}).get("http_response_complete") is True)
+            remaining = deadline - monotonic()
+            if (remaining <= 0 or replans == 2
+                    or replans == 1 and (earlier_conflict is None or not confirmed)):
+                return blocked
+            correction = self._availability_replan_messages(messages, decision.raw, conflict, availability, earlier_conflict)
+            if confirmed:
+                earlier_conflict = {"previous_output": decision.raw, "availability_conflict": conflict}
+            replan_step = step_index + len(new_reviews)
+            proposal = self._complete(decision.context, correction, trace_id=decision.trace_id,
+                                      timeout_seconds=remaining, step_index=replan_step)
+            decision = replace(proposal, prior_attempts=(*decision.prior_attempts, self._attempt_record(blocked)),
+                               availability_reviews=checked.availability_reviews)
+            if decision.action is None or decision.action.action not in {"send", "arrive"}:
+                return decision
+            step_index = replan_step + 1
+        raise AssertionError("availability verification must finish within its bounded attempts")
+
+    @staticmethod
+    def _availability_replan_messages(messages: list[dict[str, str]], raw: str | None, conflict: str,
+                                      availability: ActorAvailability | None,
+                                      earlier_conflict: dict[str, Any] | None) -> list[dict[str, str]]:
+        """沿用同一来话及其私人日程，只在第二次重选时反馈两份已核实的冲突。"""
         earliest = availability.earliest_play_at if availability and availability.can_arrive else None
         latest = availability.free_until if availability else None
         # 只给顾客重选时使用本人日程。到店后才开场也会继续减少可打时间。
         available_minutes = max(0, int((latest - earliest).total_seconds() // 60)) if earliest and latest else 0
-        correction = messages + [
+        last_attempt = "这是最后一次重选。两份原稿已被同一日程核对拦下，不重复已否定的安排。" if earlier_conflict else ""
+        return messages + [
             {"role": "system", "content": (
                 "上一份动作未通过发前核对，未发送或签到。根据来话和失败原因重新决定一次。"
+                f"{last_attempt}"
                 "一个钟点写半点或具体分钟，选一种；若给两个备选，分别写清，不合成一个钟点。"
                 "若仍要说最早到店或开场时刻，选可达时段内更稳妥的钟点；别把下界向下取整后加‘出头’或‘左右’。"
+                "latest_play_until 是必须结束的界限，到店或开打须早于这个时刻。"
+                "同一场不能说到店和结束在同一时刻，提议更早时仍要符合来话所指的场次。"
+                "只有确有能赴约并留出打牌时间的时段才给新方案，否则可以等，或如实说本次参加不了。"
                 "钟点可能分不清早晚时，说清上午、下午或晚上，也可以用24小时制。跨日时说明是哪天。"
                 "本轮可打分钟数按最早可开场计算，选更晚的开场要相应缩短。想找的时长可以是偏好，"
                 "本人实际能打多久要在可用时间内，不能把约数向上当成保证。可直接说最晚能打到几点。"
                 "如果具体时刻对当前问题没用，可以只问相关信息，也可以等、询问将来或解释变动。由你决定是否发送。"
             )},
             {"role": "user", "content": json.dumps({
-                "previous_output": decision.raw, "availability_conflict": conflict,
+                "previous_output": raw, "availability_conflict": conflict,
+                **({"earlier_availability_rejection": earlier_conflict} if earlier_conflict else {}),
                 "earliest_play_at": earliest.isoformat() if earliest else None,
                 "latest_play_until": latest.isoformat() if latest else None,
                 "available_play_minutes_if_earliest": available_minutes if availability else None,
             }, ensure_ascii=False)},
         ]
-        replan_step = step_index + len(checked.availability_reviews) - len(decision.availability_reviews)
-        proposal = self._complete(decision.context, correction, trace_id=decision.trace_id,
-                                  timeout_seconds=remaining, step_index=replan_step)
-        proposal = replace(proposal, prior_attempts=(*decision.prior_attempts, self._attempt_record(blocked)),
-                           availability_reviews=checked.availability_reviews)
-        if proposal.action is None or proposal.action.action not in {"send", "arrive"}:
-            return proposal
-        reviewed, conflict = self._check_availability(proposal, availability, deadline=deadline, step_index=replan_step + 1)
-        return replace(reviewed, status="invalid", action=None, error=conflict) if conflict else reviewed
 
     def _check_availability(self, decision: ActorDecision, availability: ActorAvailability | None, *,
                             deadline: float, step_index: int) -> tuple[ActorDecision, str | None]:
@@ -859,8 +922,14 @@ class ModelActor:
                 evidence["error"] = error
                 repair_prompt = (
                     "重新提取同一顾客原稿并校验 JSON。每个 claims 对象单独填写 kind、quote 和 local_date（YYYY-MM-DD），"
-                    "同一天的日期也不能省略。play_duration 必填 local_date 和 minimum_hours。"
-                    "只说最多多久或询问喜欢的时长不报告最少时长。不要修改顾客原稿。"
+                    "同一天的日期也不能省略。arrival、play_start 和 play_until 必须各自有明确来源的 local_at，约数也一样。"
+                    "local_date 必须等于该 local_at 的当地实际公历日期。若实际是前一晚这场打过午夜，"
+                    "play_until 的 local_date 写次日，并另用 session_start_local_date 表示前一晚。"
+                    "同一晚结束则省略 session_start_local_date，不能把开始日倒推到前一天。不要移动有依据的钟点；"
+                    "没有实际语境支持早晚或日期时，用 visit 保留能确认的赴约，不猜具体时间。"
+                    "只有开场条件或人齐开等方式时省略 play_start，不替这些条件补造钟点。"
+                    "play_duration 必填 local_date 和 minimum_hours。只说最多多久或询问喜欢的时长不报告最少时长。"
+                    "不要修改顾客原稿。"
                 )
                 if table_request:
                     # 失败引文可能来自其他队员。保留同桌上下文与原稿，避免把错误引文再呈给提取器。
@@ -927,7 +996,11 @@ def _styled_request(
     """让同样的请求体现各自口吻，同时保留原本时段、玩法、价格和时长。"""
     style = persona.speech_profile
     greeting = _GREETINGS[style.greeting]
-    stake_text = {"说底注": f"底注{stake}", "说块底": f"{stake}块底", "说档位": f"打{stake}档"}[style.stake_style]
+    stake_text = str(stake)
+    if style.stake_style == "说几块":
+        stake_text = f"{stake}块"
+    elif style.stake_style == "口语金额":
+        stake_text = {0.5: "五毛", 1: "一块"}.get(stake, f"{stake}块")
     game_text = f"帮我建个{game}局吧" if purpose == "organize" else f"想打{game}"
     parts = [f"{_time_phrase(start, style)}开", game_text, stake_text, f"{smoke}打{duration}小时"]
     index = _SPEECH_OPTIONS[1].index(style.order)

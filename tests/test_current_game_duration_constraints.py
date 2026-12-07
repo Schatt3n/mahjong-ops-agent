@@ -7,13 +7,14 @@ import json
 import pytest
 
 from mahjong_agent_runtime import (
-    AgentAction, AgentContextBuilder, CustomerProfile, InMemoryAgentStore, SQLiteAgentStore, ToolCall, ToolGateway,
-    UserMessage,
+    AgentAction, AgentContextBuilder, AgentRuntime, CustomerProfile, InMemoryAgentStore, SQLiteAgentStore,
+    StaticAgentClient, ToolCall, ToolGateway, UserMessage,
 )
 from mahjong_agent_runtime.customer_visible_review import build_reply_self_review_payload
 from mahjong_agent_runtime.domains.context_builders.tool_results import compact_tool_payload
 from mahjong_agent_runtime.group_chat.projections import public_group_game_summary
 from mahjong_agent_runtime.models import now, using_clock
+from tests.simulation.venue_channel import SandboxChannel
 
 
 @pytest.fixture(params=['memory', 'sqlite_reopened'])
@@ -202,7 +203,7 @@ def test_search_model_context_preserves_agreed_end_but_omits_lifecycle_defaults(
     assert {"planned_end_at", "lifecycle_expires_at", "lifecycle_ttl_hours"}.isdisjoint(unknown["requirement"])
 
 
-def test_unknown_table_end_is_hidden_in_follow_up_context_and_public_projection(duration_store):
+def test_unknown_table_end_is_hidden_in_follow_up_context_and_public_projection(duration_store, tmp_path):
     """顾客23点离开时，先前仍未约定时长的20:45桌没有可用来判冲突的默认00:45。"""
     store, _ = duration_store
     observed = datetime.fromisoformat("2026-11-25T19:12:00+08:00")
@@ -219,12 +220,26 @@ def test_unknown_table_end_is_hidden_in_follow_up_context_and_public_projection(
         assert created.called and created.allowed and not created.error
         raw = created.result["game"]
         table_id = raw["game_id"]
-        # 顾客看到的是能接续的外部牌桌，已有本人关联，却没有本人占席证据。
-        store.create_invite_drafts(game_id=table_id, invitations=[{
-            "customer_id": "requester", "display_name": "客户", "message_text": "20:45的杭麻有空位。",
+        # 邀约经过沙盒私聊投递后才成为顾客可接续的同桌事实，顾客仍未占席。
+        channel = SandboxChannel(AgentRuntime(llm_client=StaticAgentClient([]), store=store),
+            room_id="duration-room", identities={"requester": "客户"}, archive_path=tmp_path / "duration-chat.sqlite3")
+        conversation_id = channel.private_conversation_id("requester")
+        drafts, _ = store.create_invite_drafts(game_id=table_id, invitations=[{
+            "customer_id": "requester", "display_name": "客户", "message_text": "20:45的杭麻一块，来吗？",
+            "metadata": {"content_review_approved": True},
         }], trace_id="earlier-related-game")
-        store.append_assistant_turn("request-chat", "20:45那桌时长还没定。你能打到几点？", "prior-duration-question")
-        message = UserMessage(conversation_id="request-chat", sender_id="requester", sender_name="客户",
+        draft, = drafts
+        store.claim_manual_invite_delivery(draft.draft_id, trace_id="earlier-invite-delivery")
+        receipt = channel.publish_owner(kind="private", recipient_id="requester", text=draft.message_text,
+            sent_at=observed, message_id=f"earlier-invite-receipt:{draft.draft_id}")
+        assert receipt["status"] == "delivered"
+        delivered, = channel.events_for("requester")
+        assert delivered["conversation_id"] == conversation_id and delivered["recipient_id"] == draft.customer_id
+        assert delivered["text"] == draft.message_text and delivered["kind"] == "private"
+        store.finalize_manual_invite_delivery(draft.draft_id, trace_id="earlier-invite-delivery",
+            platform_message_id=delivered["message_id"])
+        store.append_assistant_turn(conversation_id, "20:45那桌时长还没定。你能打到几点？", "prior-duration-question")
+        message = UserMessage(conversation_id=conversation_id, sender_id="requester", sender_name="客户",
                               text="老板，能打到十一点。20:45那桌1块位的，合适就留我一个。", sent_at=observed)
         context = AgentContextBuilder(store, gateway).build(message, trace_id="duration-follow-up").payload
         unknown = next(row for row in context["active_games"] if row["game_id"] == table_id)

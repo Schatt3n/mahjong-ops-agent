@@ -6,6 +6,7 @@ import pytest
 
 from mahjong_agent_runtime import AgentRuntimeResult, InMemoryAgentStore, SQLiteAgentStore, ToolGateway
 from mahjong_agent_runtime.group_chat import BoardEngine, ChannelIdentity, ClaimHandler, GroupMessage, GroupRoomPolicy, NotifyDispatcher
+from mahjong_agent_runtime.group_chat.board_engine import EMPTY_BOARD_TEXT
 from mahjong_agent_runtime.group_chat.topic_models import PUBLIC_TOPIC_FIELDS
 from mahjong_agent_runtime.models import GameStatus, now, using_clock
 
@@ -78,6 +79,27 @@ def test_new_game_schedules_one_durable_board_refresh() -> None:
     tasks = [item for item in store.scheduled_tasks.values() if item.task_type == "publish_group_board"]
     assert len(tasks) == 1
     assert tasks[0].due_at == datetime(2026, 7, 22, 12, 0, tzinfo=TZ) + timedelta(seconds=30)
+
+
+def test_owner_board_uses_spoken_money_and_only_known_duration() -> None:
+    """真人看板里的财敲、金额和明确时长可走真实发布，未约时长不排进正文。"""
+    store, messenger, engine = _engine()
+    _identity(store)
+    first = engine.import_game_from_post(
+        _post("财敲 272，18.30，无烟，0.5，4小时", message_id="owner-board-duration"),
+        trace_id="owner-board-duration",
+    )
+    second = engine.import_game_from_post(
+        _post("财敲 173，19.10，有烟，1块", message_id="owner-board-stake"),
+        trace_id="owner-board-stake",
+    )
+    engine.publish("room-1", trace_id="owner-board-publish")
+    snapshot = store.get_latest_board_snapshot("room-1")
+    rows = {item.game_id: item.rendered_text for item in snapshot.items}
+    assert "财敲 0.5 无烟 272 4小时" in rows[first.game_id]
+    assert "财敲 1块 有烟 173" in rows[second.game_id]
+    assert "小时" not in rows[second.game_id]
+    assert messenger.group_messages[-1][1] == snapshot.rendered_text
 
 
 def test_371_post_models_one_contact_representing_three_seats() -> None:
@@ -211,6 +233,40 @@ def test_no_active_games_does_not_publish_empty_board() -> None:
 
     assert engine.publish("room-1", trace_id="trace-empty") is None
     assert messenger.group_messages == []
+
+
+@pytest.mark.parametrize("store_type", [InMemoryAgentStore, SQLiteAgentStore])
+def test_last_recruiting_table_clears_previous_board_once(tmp_path, store_type) -> None:
+    """最后一桌满员给群送达空版，保留旧引用并按发布任务去重。"""
+    store = store_type(tmp_path / "board.sqlite3") if store_type is SQLiteAgentStore else store_type()
+    messenger = FakeMessenger()
+    clock = lambda: datetime(2026, 7, 22, 12, 0, tzinfo=TZ)
+    engine = BoardEngine(store=store, messenger=messenger, clock=clock)
+    _identity(store)
+    with using_clock(clock):
+        game = engine.import_game_from_post(_post(), trace_id="seed-board")
+        previous = engine.publish("room-1", trace_id="open-board", publication_id="open-board")
+        assert previous is not None and previous.items[0].game_id == game.game_id
+        store.join_game(game_id=game.game_id, customer_id="joiner", display_name="加入者", trace_id="last-seat")
+
+        cleared = engine.publish("room-1", trace_id="clear-board-1", publication_id="clear-board")
+        assert cleared is not None and cleared.items == [] and cleared.rendered_text == EMPTY_BOARD_TEXT
+        assert store.get_latest_board_snapshot("room-1") == cleared
+        assert store.get_board_snapshot_by_message_id("room-1", previous.external_message_id) == previous
+        assert engine.resolve_item_no("room-1", 1) is None
+        source = store.resolve_message_reference(conversation_id=cleared.conversation_id,
+                                                 message_id=f"group_board:{cleared.snapshot_id}")
+        assert source.metadata["clears_board_snapshot_id"] == previous.snapshot_id
+        assert source.metadata["item_game_ids"] == []
+        assert engine.publish("room-1", trace_id="clear-board-retry", publication_id="clear-board") == cleared
+        assert engine.publish("room-1", trace_id="still-empty", publication_id="still-empty") is None
+
+    assert messenger.group_messages == [
+        ("room-1", previous.rendered_text, previous.external_message_id),
+        ("room-1", EMPTY_BOARD_TEXT, cleared.external_message_id),
+    ]
+    if store_type is SQLiteAgentStore:
+        store._connection.close()
 
 
 def test_sqlite_restart_restores_room_game_and_board_number(tmp_path) -> None:

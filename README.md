@@ -538,9 +538,10 @@ python scripts/run_agent_app.py
 此入口用于 `agent-wechat` 部署。在 Codex 的运行菜单选择 **启动棋牌室运营**，或在 macOS Finder 双击项目根目录的
 [`启动棋牌室运营.command`](启动棋牌室运营.command)。也可以在终端运行 `bash ./启动棋牌室运营.command`。
 
-入口依次确认 agent-wechat、Python 主 Agent 和 Node 适配器就绪，并在终端显示控制台地址。
+入口依次确认 agent-wechat、Python 主 Agent 和 Node 适配器就绪，并在终端显示老板工作台地址。
 微信会优先复用已有会话，并尝试使用所选数据目录保存的设备信任恢复登录。需要扫码时，启动器会在 macOS 上用独立窗口显示二维码。
-在手机微信完成登录后，窗口会自动关闭，适配器会自动接通。已在运行且通过配置校验的服务可直接复用。
+在手机微信完成登录后，窗口会自动关闭。适配器接通后，macOS 会在 Google Chrome 打开新版老板工作台。
+已在运行且通过配置校验的服务可直接复用，启动器也会打开老板工作台。
 
 退出时，在 Codex 选择 **停止棋牌室运营**，在 Finder 双击
 [`停止棋牌室运营.command`](停止棋牌室运营.command)，或在启动终端按 `Ctrl-C`。

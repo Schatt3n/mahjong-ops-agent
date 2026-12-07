@@ -20,7 +20,8 @@ from .models import (
     now,
 )
 from .stores import AgentStore
-from .domains.stake_values import stake_options, stake_requirements_overlap
+from .domains.game_domain import current_game_query_start_range
+from .domains.stake_values import parse_number, stake_options, stake_requirements_overlap
 from .domains.waiting_domain import (
     WAITING_DEMAND_EXPIRY_TASK_TYPE,
     next_waiting_expiry_due,
@@ -177,7 +178,8 @@ class MatchTrigger:
 
         result = dict(event.payload.get("result") or {})
         name = str(result.get("name") or "")
-        if name not in {"create_game", "record_candidate_reply", "record_registered_member_withdrawal", "join_game"}:
+        if name not in {"create_game", "record_candidate_reply", "record_registered_member_withdrawal", "join_game",
+                        "update_game_requirement"}:
             return
         if not result.get("called") or not result.get("allowed") or result.get("error"):
             return
@@ -216,9 +218,11 @@ class MatchTrigger:
                 "active_demand_count": len(active),
             },
         )
+        from .group_chat.waiting_match_delivery import plan_waiting_match_notice
+
         matched_ids: list[str] = []
         for demand in active:
-            reason = waiting_demand_mismatch_reason(demand, game)
+            reason = waiting_demand_mismatch_reason(demand, game, at=now())
             if reason:
                 self.trace_recorder.record(
                     trace_id,
@@ -226,7 +230,10 @@ class MatchTrigger:
                     {"game_id": game.game_id, "demand_id": demand.demand_id, "reason": reason},
                 )
                 continue
-            claimed = self.store.claim_waiting_demand_match(demand.demand_id, game.game_id, at=now())
+            delivery_task = plan_waiting_match_notice(self.store, demand, game)
+            claimed = self.store.claim_waiting_demand_match(
+                demand.demand_id, game.game_id, at=now(), delivery_task=delivery_task, trace_id=trace_id,
+            )
             if claimed is None:
                 self.trace_recorder.record(
                     trace_id,
@@ -245,6 +252,12 @@ class MatchTrigger:
                     "new_status": "matched",
                 },
             )
+            if delivery_task is not None:
+                self.trace_recorder.record(trace_id, "waiting_match_notice_queued", {
+                    "task_id": delivery_task.task_id, "demand_id": claimed.demand_id, "game_id": game.game_id,
+                })
+                matched_ids.append(claimed.demand_id)
+                continue
             try:
                 self.dispatcher.dispatch_match(claimed, game, trace_id=trace_id)
             except Exception as exc:
@@ -271,15 +284,27 @@ class MatchTrigger:
         return matched_ids
 
 
-def waiting_demand_mismatch_reason(demand: WaitingDemand, game: Game) -> str:
-    """返回稳定的不匹配原因；兼容时返回空字符串。"""
+def waiting_demand_mismatch_reason(demand: WaitingDemand, game: Game, *, at: datetime | None = None) -> str:
+    """返回稳定的不匹配原因，并对有界候补拒绝开场未知或已过时的牌局。"""
 
+    if at is not None and game.planned_start_at is not None and game.planned_start_at < at:
+        return "planned_opening_passed"
     if any(item.customer_id == demand.sender_id for item in game.participants):
         return "customer_already_in_game"
     if demand.demand.get("game_type") and demand.demand["game_type"] != game.requirement.get("game_type"):
         return "game_type_mismatch"
     if demand.demand.get("game_variant") and demand.demand["game_variant"] != (game.requirement.get("game_variant") or game.requirement.get("variant")):
         return "game_variant_mismatch"
+    if demand.demand.get("excluded_game_id") == game.game_id:
+        return "customer_excluded_game"
+    preference = parse_number(demand.demand.get("preferred_duration_hours"))
+    if preference is not None:
+        # 按登记的理想时长筛通知；后台占房估计不能证明桌局有这个时长。
+        duration = parse_number(game.requirement.get("duration_hours"))
+        if duration is None:
+            return "game_duration_unknown"
+        if duration != preference:
+            return "game_duration_mismatch"
     if demand.demand.get("match_remaining_seats") is not None and int(demand.demand["match_remaining_seats"]) != game.remaining_seats():
         return "remaining_seats_mismatch"
     if stake_options(demand.demand) and not stake_requirements_overlap(demand.demand, game.requirement):
@@ -291,7 +316,14 @@ def waiting_demand_mismatch_reason(demand: WaitingDemand, game: Game) -> str:
     actual_smoke = _normalize_smoke(game.requirement.get("smoke_preference"))
     if expected_smoke != "any" and expected_smoke and expected_smoke != actual_smoke:
         return "smoke_mismatch"
-    if not _time_preference_matches(
+    try:
+        opening = current_game_query_start_range(demand.demand)
+    except ValueError:
+        return "time_mismatch"
+    if opening is not None:
+        if game.planned_start_at is None or not max(opening[0], at or demand.created_at) <= game.planned_start_at <= opening[1]:
+            return "time_mismatch"
+    elif not _time_preference_matches(
         str(demand.demand.get("time_preference") or ""),
         game,
         anchor=demand.created_at,
@@ -324,7 +356,11 @@ def public_match_game_context(game: Game) -> dict[str, Any]:
         "smoke_label": _smoke_label(game.requirement.get("smoke_preference")),
         "time_label": _time_label(game),
         "planned_start_at": game.planned_start_at.isoformat() if game.planned_start_at else None,
+        "status": game.status.value,
+        "seat_summary": {"seats_total": game.seats_total, "claimed_seats": claimed, "remaining_seats": remaining},
         "current_player_count": claimed,
+        "game_type": game.requirement.get("game_type"),
+        "duration_hours": game.requirement.get("duration_hours"),
         "remaining_seats": remaining,
         "shortage_label": _shortage_label(claimed, remaining),
     }
@@ -375,6 +411,8 @@ def _waiting_demand_context(demand: WaitingDemand) -> dict[str, Any]:
         "cap_score": demand.demand.get("cap_score"),
         "smoke_preference": demand.demand.get("smoke_preference"),
         "time_preference": demand.demand.get("time_preference"),
+        "preferred_duration_hours": demand.demand.get("preferred_duration_hours"),
+        **({"start_time_range": demand.demand["start_time_range"]} if "start_time_range" in demand.demand else {}),
         "extra_constraints": list(demand.demand.get("extra_constraints") or []),
         "expires_at": demand.expires_at.isoformat(),
     }
@@ -408,6 +446,8 @@ def _normalize_smoke(value: object) -> str:
 
 
 def _smoke_label(value: object) -> str:
+    if not str(value or "").strip():
+        return "烟况待定"
     return {"no_smoking": "无烟", "smoking": "有烟", "any": "烟都可"}.get(
         _normalize_smoke(value),
         str(value or ""),

@@ -1,7 +1,9 @@
 """验证独立补判只请求原传输失败样本，不修改原账本或覆盖旧判决。"""
 
+from contextlib import closing
 from hashlib import sha256
 import json
+import sqlite3
 import sys
 
 import pytest
@@ -9,6 +11,8 @@ import pytest
 from scripts import replay_venue_judge
 from scripts.replay_venue_judge import retry_unavailable
 from tests.simulation.venue_actors import SemanticJudge
+from tests.simulation.test_venue_judging import _board_fixture, _chat, _turn
+from tests.simulation.venue_rolling_board import board_item_expirations
 from tests.simulation.venue_judging import AGENT_CHECK, ROLLING_CHECK_IDS, ROLLING_REVIEW_INSTRUCTIONS, ROLE_CHECK, review_dialogue
 
 
@@ -69,6 +73,47 @@ def frozen_archive(tmp_path, request):
     for name in ("agent.sqlite3", "chat.sqlite3"):
         (run / name).write_bytes(b"database access is forbidden for this replay fixture")
     return run
+
+
+def test_retry_reconstructs_bound_board_from_original_business_archive(tmp_path):
+    """最新投影的原看板和同桌失效从只读账本复核，业务库改动不能变成同证据补判。"""
+    run = tmp_path / "archived-board"
+    run.mkdir()
+    board, snapshot = _board_fixture("archive", "game-live-before-expiry", "2、人齐开 无烟 173",
+                                     "2026-11-26T17:00:00+08:00")
+    board_id = board["message_id"]
+    transition = {"entity_type": "game", "entity_id": "game-live-before-expiry", "to_status": "cancelled",
+                  "reason": "expired_without_full_table", "occurred_at": "2026-11-26T18:00:00+08:00"}
+    path = run / "agent.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE runtime_group_board_snapshots(external_message_id TEXT, payload TEXT)")
+        db.execute("INSERT INTO runtime_group_board_snapshots VALUES (?, ?)", (board_id, json.dumps(snapshot)))
+        db.execute("CREATE TABLE runtime_state_transitions(id INTEGER, entity_type TEXT, payload TEXT)")
+        db.execute("INSERT INTO runtime_state_transitions VALUES (1, 'game', ?)", (json.dumps(transition),))
+    turn = _turn(1, cause=board_id) | {"visible_cause_verified": True}
+    turn["decision"]["context"]["history"] = [dict(board)]
+    inbound = _chat("u1", text="看板上的无烟桌还缺人吗") | {"sent_at": "2026-11-26T19:00:00+08:00"}
+    reply = _chat("a1", reply_to="u1", text="那桌已经散了") | {"sent_at": inbound["sent_at"]}
+    records = [board, inbound, reply]
+    snapshots = {board_id: snapshot}
+    saved = review_dialogue(SemanticJudge(_JudgeClient("transport_error")), customer_id="a", turns=[turn],
+        records=records, role_only=True, delivered_history=True, additional_instructions=ROLLING_REVIEW_INSTRUCTIONS,
+        rolling_check_ids=True, board_snapshots=snapshots, board_expirations=board_item_expirations(snapshots, [transition]))
+    _write_rows(run / "events.jsonl", [turn])
+    _write_rows(run / "chat.jsonl", records)
+    (run / "report.json").write_text(json.dumps({"mode": "real", "scenario": "rolling-roles", "status": "inconclusive",
+        "semantic_samples": [saved]}, ensure_ascii=False), encoding="utf-8")
+    initial = {file.name: file.read_bytes() for file in run.iterdir()}
+    output = tmp_path / "verification.json"
+    verify_only = {"verify_only": True, "judge_factory": lambda _: pytest.fail("只读核对时不能调用模型")}
+    result = retry_unavailable(run, output, **verify_only)
+    assert result["candidate_samples"] == 1 and result["status"] == "verified_only"
+    assert result["source_sha256"]["agent.sqlite3"] == sha256(initial["agent.sqlite3"]).hexdigest()
+    assert {file.name: file.read_bytes() for file in run.iterdir()} == initial
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DELETE FROM runtime_state_transitions")
+    with pytest.raises(ValueError, match="判定证据与原报告不同"):
+        retry_unavailable(run, output, **verify_only)
 
 
 def test_retry_keeps_original_scope_and_records_only_transport_rescores(frozen_archive, tmp_path):

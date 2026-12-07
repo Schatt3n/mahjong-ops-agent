@@ -631,3 +631,43 @@ def test_quiet_elapsed_cannot_wait_forever(monkeypatch) -> None:
     assert result["input_status"] == PendingInputBatchStatus.COMPLETED.value
     assert len(runtime.received) == 1
     assert runtime.received[0].metadata["input_window"]["quiet_period_elapsed"] is True
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("actual_ack", ["delivered", "pending", "other_sender"])
+def test_main_context_projects_only_the_same_batch_delivered_ack(tmp_path, backend, actual_ack):
+    """模型看得到已经送达的前序确认，命中待发或其他收件人时仍保留原输入事实。"""
+    from mahjong_agent_runtime import ToolGateway
+    from mahjong_agent_runtime.domains.context_builders.builder import AgentContextBuilder
+
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "prompt-input.sqlite3")
+    deadline = dt.datetime.now().astimezone()
+    first = message("老板", "prompt-first")
+    batch, _, _ = store.upsert_pending_input_fragment(first, trace_id="first", quiet_deadline=deadline)
+    batch, _, _ = store.upsert_pending_input_fragment(
+        message("八点杭麻还有位吗", "prompt-next"), trace_id="next", quiet_deadline=deadline,
+    )
+    claimed, _ = store.claim_pending_input_batch(
+        batch_id=batch.batch_id, expected_version=batch.version, trace_id="input-batch",
+    )
+    received = aggregate_pending_input_batch(claimed, quiet_period_elapsed=True, trigger="quiet_period_elapsed")
+    received.metadata["delivery_context"] = {
+        "mode": "follow_up_after_immediate_ack", "immediate_ack_text": "来话元数据中的内容",
+    }
+    store.accept_user_input(received, trace_id="accepted", message_key="actual-input")
+    store.append_assistant_turn(received.conversation_id, "行，我看看", "actual-ack", metadata={
+        "message_type": "input_received_ack",
+        "recipient_id": "someone-else" if actual_ack == "other_sender" else received.sender_id,
+        "delivery_status": "pending_operator_send" if actual_ack == "pending" else "delivered",
+        "input_window": {"batch_id": batch.batch_id, "batch_version": batch.version},
+    })
+
+    payload = AgentContextBuilder(store, ToolGateway(store)).build(received, trace_id="context").payload
+    input_options = payload["current_message"]["metadata"]
+    assert [row["text"] for row in input_options["input_window"]["fragments"]] == ["老板", "八点杭麻还有位吗"]
+    assert input_options["input_sequence_guidance"]
+    if actual_ack == "delivered":
+        assert input_options["delivered_input_ack"]["text"] == "行，我看看"
+    else:
+        assert "delivered_input_ack" not in input_options
+    assert "来话元数据中的内容" not in str(input_options)

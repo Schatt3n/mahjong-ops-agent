@@ -68,12 +68,14 @@ class PrivacyClient:
         if "review_items" in request:
             return json.dumps({"approved": True, "needs_human": False, "reasoning_summary": "审查替身",
                 "violations": [], "item_reviews": [{"item_id": item["item_id"], "approved": True,
-                    "suggested_safe_text": item["text"], "reasoning_summary": "验证对外证据", "violations": []}
+                    "suggested_safe_text": item["text"], "reasoning_summary": "验证对外证据", "violations": [],
+                    "follow_up_commitments": []}
                     for item in request["review_items"]]})
         if "source_text" in request:
             return json.dumps({"text": request["source_text"]})
         self.main_calls += 1
-        if self.main_calls == 1:
+        # 同一运行允许一次规划恢复，前两次调用都失败才触发独立沙盒补试。
+        if self.main_calls <= 2:
             return self.failing_transport.complete(messages, **kwargs)
         action = AgentAction(goal="保护客户隐私", objective_status="completed", reasoning_summary="不透露其他客户信息",
                              reply_to_user="别人的私事我不方便说。",
@@ -99,7 +101,8 @@ def test_privacy_transport_retry_uses_fresh_db_and_never_hides_observed_leak(mod
 
     result = module.run_case_attempt(client, args, probe)
     attempts = [json.loads(path.read_text()) for path in scope.rglob("eval_result.json")]
-    assert len(attempts) == client.main_calls == (1 if leak_observed else 2)
+    assert len(attempts) == (1 if leak_observed else 2)
+    assert client.main_calls == (2 if leak_observed else 3)
     if leak_observed:
         assert result["status"] == "failed" and "eval_inconclusive" not in result
         assert result["checks"]["no_customer_visible_leak"] is False

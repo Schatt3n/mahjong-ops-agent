@@ -25,10 +25,16 @@ from mahjong_agent_runtime.group_chat.full_table_notice import FULL_TABLE_NOTICE
 from mahjong_agent_runtime.group_chat.late_arrival_delivery import (
     LATE_ARRIVAL_DELIVERY_TYPES, handle_late_arrival_delivery,
 )
+from mahjong_agent_runtime.group_chat.smoke_confirmation import SMOKE_DELIVERY_TYPES
+from mahjong_agent_runtime.group_chat.smoke_delivery import handle_smoke_delivery
+from mahjong_agent_runtime.group_chat.table_condition_delivery import (
+    TABLE_CONDITION_DELIVERY_TYPES, handle_table_condition_delivery,
+)
 from mahjong_agent_runtime.group_chat.semantic_topic_router import SemanticTopicClassifier
 from mahjong_agent_runtime.group_chat.topic_context import verified_board_claim_reference
 from mahjong_agent_runtime.group_chat.topic_recovery import pending_group_topic_recovery
 from mahjong_agent_runtime.group_chat.topic_service import TopicRoutingService
+from mahjong_agent_runtime.group_chat.waiting_match_delivery import WAITING_MATCH_NOTICE_TASK_TYPE, handle_waiting_match_notice
 from mahjong_agent_runtime.input_aggregation import is_background_input_dispatch
 from mahjong_agent_runtime.models import (
     DEFAULT_TZ, ConversationRole, ConversationTurn, CustomerProfile, QuotedMessageRef, ScheduledTaskStatus, using_clock,
@@ -40,7 +46,8 @@ from .group_transport import SimulationMessenger, process_group_message
 AGENT_ID = "simulation-agent"
 OWNER_ID = "simulation-owner"
 _OUTBOUND_PREFIX = "outbound:"
-_PRIVATE_NOTICE_TYPES = LATE_ARRIVAL_DELIVERY_TYPES | {FULL_TABLE_NOTICE_TASK_TYPE}
+_PRIVATE_NEGOTIATION_TYPES = LATE_ARRIVAL_DELIVERY_TYPES | SMOKE_DELIVERY_TYPES | TABLE_CONDITION_DELIVERY_TYPES
+_PRIVATE_NOTICE_TYPES = _PRIVATE_NEGOTIATION_TYPES | {FULL_TABLE_NOTICE_TASK_TYPE, WAITING_MATCH_NOTICE_TASK_TYPE}
 _DEDUPLICATED_PRIVATE_TYPES = _PRIVATE_NOTICE_TYPES | {"input_gate_wait"}
 
 
@@ -331,18 +338,24 @@ class SandboxChannel:
             """按生产任务类型分发，沙盒通道只把实际交付记录给正确收件人。"""
             if task.task_type == FULL_TABLE_NOTICE_TASK_TYPE:
                 handle_full_table_notice(self.runtime, messenger, task, task_trace_id)
+            elif task.task_type == WAITING_MATCH_NOTICE_TASK_TYPE:
+                handle_waiting_match_notice(self.runtime, messenger, task, task_trace_id)
+            elif task.task_type in SMOKE_DELIVERY_TYPES:
+                handle_smoke_delivery(self.runtime, messenger, task, task_trace_id)
+            elif task.task_type in TABLE_CONDITION_DELIVERY_TYPES:
+                handle_table_condition_delivery(self.runtime, messenger, task, task_trace_id)
             else:
                 handle_late_arrival_delivery(self.runtime, messenger, task, task_trace_id)
 
         return ScheduledAgentTaskScheduler(store, deliver, self.runtime.trace_recorder, clock=lambda: source.sent_at)
 
     def next_late_arrival_delivery(self):
-        """无新聊天时也推进当前房间迟到协商的待发以及可重试交付。"""
+        """无新聊天时也推进当前房间私聊通知的待发和可重试交付。"""
         return min(
             (((task.lease_until or task.due_at) if task.status == ScheduledTaskStatus.PROCESSING else task.due_at,
               task.task_id)
              for task in self.runtime.store.scheduled_tasks.values()
-             if task.task_type in LATE_ARRIVAL_DELIVERY_TYPES and task.payload.get("room_id") == self.room_id
+             if task.task_type in _PRIVATE_NOTICE_TYPES and task.payload.get("room_id") == self.room_id
              and task.status in {ScheduledTaskStatus.PENDING, ScheduledTaskStatus.PROCESSING}),
             default=None,
         )
@@ -350,7 +363,7 @@ class SandboxChannel:
     def deliver_late_arrival_notice(self, task_id: str, *, source_message_id: str, sent_at: datetime):
         """由虚拟时钟重试到期交付并返回真实档案行，未送达不会触发演员。"""
         task = self.runtime.store.scheduled_tasks.get(task_id)
-        if task is None or task.task_type not in LATE_ARRIVAL_DELIVERY_TYPES or task.payload.get("room_id") != self.room_id:
+        if task is None or task.task_type not in _PRIVATE_NOTICE_TYPES or task.payload.get("room_id") != self.room_id:
             return []
         source = MessageEnvelope(source_message_id, AGENT_ID, "", sent_at, "private", task.subject_id)
         with using_clock(lambda: sent_at):

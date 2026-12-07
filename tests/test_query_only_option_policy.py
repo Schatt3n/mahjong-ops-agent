@@ -7,6 +7,8 @@ import pytest
 import mahjong_agent_runtime
 from mahjong_agent_runtime import (AgentAction, AgentRuntime, AgentContextBuilder, InMemoryAgentStore,
     InMemoryTraceRecorder, StaticAgentClient, ToolCall, ToolGateway, UserMessage)
+from mahjong_agent_runtime.domains.context_builders.builder import read_main_agent_system_contract
+from mahjong_agent_runtime.customer_visible_review import build_reply_self_review_payload
 from mahjong_agent_runtime.domains.query_contract import game_query_strategy_contract
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,17 +21,22 @@ def test_query_only_contract_is_consistent_in_main_prompt_and_context_without_re
     message = UserMessage(conversation_id='query-policy', sender_id='customer', sender_name='客户', text='只看看有没有现成局')
     built = AgentContextBuilder(store, ToolGateway(store)).build(message, trace_id='query-policy')
     prompt = built.messages[0]['content']
-    matching_rule = next(line for line in prompt.splitlines() if '如果有一个或多个匹配局' in line)
-    hint = built.payload['planning_contract']['tool_selection_hints']['new_matching_goal']
-    for contract in (matching_rule, hint):
-        assert '仅查询且无有效找人或组局委托' in contract
-        assert '纯告知' in contract and 'completed' in contract
-        assert '征询选择' in contract and 'waiting_user' in contract
-        assert '已有有效委托按原目标推进' in contract
-        assert '实际待答选择' in contract
-    assert '查局后等待新组确认' not in prompt
-    assert '回复可选现成局并问用户是否加入' not in prompt
-    assert '仍需先征询是否帮忙才能转入招募或新组局' in prompt
+    contract = read_main_agent_system_contract(built.messages[0])
+    planning = contract["planning_contract"]
+    assert planning == built.payload["planning_contract"]
+    guidance = json.loads(built.messages[-1]["content"])["workflow_reference"]["guidance"]
+    assert '仅查询且无有效找人或组局委托' in guidance
+    assert '纯告知' in guidance and 'completed' in guidance
+    assert '征询选择' in guidance and 'waiting_user' in guidance
+    assert '已有有效委托按原目标推进' in guidance
+    assert '实际待答选择' in guidance
+    assert '查局后等待新组确认' not in prompt + guidance
+    assert '回复可选现成局并问用户是否加入' not in prompt + guidance
+    assert planning["game_query_strategy_contract"]["request_scope_contract"][
+        "explicit_inventory_only_allows_recruitment"] is False
+    reply_scope, = [rule for rule in contract["output_contract"]["invariants"] if "empty_personal_matching_default" in rule]
+    assert "only when planning_contract.game_query_strategy_contract.empty_personal_matching_default allows it" in reply_scope
+    assert "waiting_user" in reply_scope and "wait for customer authorization before executing" in reply_scope
 
 
 def test_query_option_flexibility_preserves_authorized_recruitment_and_empty_help_defaults():
@@ -40,14 +47,22 @@ def test_query_option_flexibility_preserves_authorized_recruitment_and_empty_hel
     assert '明确不需招募或已有招募委托' in empty
     assert '不授权建局、占座、招募或外发' in strategy['side_effect_boundary']
     assert '缺人数或档位仍可只读查局' in strategy['delegation_acceptance']['execution']
-    prompt = (ROOT/'src/mahjong_agent_runtime/prompts/agent_runtime_system.md').read_text()
-    assert '同一尚未完成目标中的明确委托' in prompt
-    assert '必要建局事实（含实际己方人数和底注或可接受档位范围）已确认，才调用 `create_game`' in prompt
-    assert '保留原委托和已知条件，使用 `waiting_user` 只问实际缺项，不调用 `create_game`' in prompt
-    assert 'create_game.result.recruitment_policy.status=scheduled' in prompt
-    review = (ROOT/'src/mahjong_agent_runtime/prompts/agent_runtime_reply_self_review.md').read_text()
-    assert '纯结果告知且无待答选择可 completed' in review
-    assert '不按问号或单个关键词判断' in review
+    execution = strategy["delegation_acceptance"]["execution"]
+    assert "必要写入事实已齐" in execution
+    assert "本次底注或可接受档位范围" in execution
+    assert "保留原委托及已知条件" in execution
+    assert "以 waiting_user 只问缺项，不提交 create_game" in execution
+    create = next(spec for spec in ToolGateway(InMemoryAgentStore()).tool_specs_for_prompt()
+                  if spec["name"] == "create_game")
+    assert "后端持久化定时任务" in create["description"]
+    message = UserMessage(conversation_id="query", sender_id="guest", sender_name="客户", text="有国标局吗")
+    action = AgentAction(goal="告知查局结果", objective_status="completed", reasoning_summary="", reply_to_user="有一桌。")
+    review = build_reply_self_review_payload(message=message, action=action, context_payload={},
+        review_scope="reply_to_user", review_items=[{"item_id": "reply_to_user", "recipient_id": message.sender_id,
+                                                    "text": action.reply_to_user}])
+    assert review["action_boundary"]["turn_state_semantics"]["current_user_answer_requirement"] == "absent"
+    assert any("无待答的纯告知须 completed" in rule and "不凭问号" in rule
+               for rule in review["semantic_fidelity_contract"]["rules"])
 
 
 @pytest.mark.parametrize('status,reply', [

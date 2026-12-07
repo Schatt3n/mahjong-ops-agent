@@ -117,7 +117,7 @@ def parse_args() -> argparse.Namespace:
         "--impact", nargs="?", const="HEAD", metavar="BASE_REF",
         help="inspect the worktree against BASE_REF (default HEAD) and suggest verification without running it",
     )
-    parser.add_argument("--resume", metavar="RUN_ID", help="open a new bounded window in the same blocked full run")
+    parser.add_argument("--resume", metavar="RUN_ID", help="resume an interrupted or blocked full run with unchanged candidate")
     args = parser.parse_args()
     if args.impact is not None and (args.full or args.collect_all or args.live_real_owner or args.live_concurrency
                                    or args.live_real_group or args.scope is not None or args.case is not None
@@ -841,8 +841,11 @@ def validate_inquiry_scope_coverage(payload: dict[str, Any], phase: dict[str, An
                 or evidence.get("reply") != agent["reply"]):
             raise ValueError("inquiry judge evidence differs from the actual input or reply")
         preferred_game = source["preferred_game"]
-        expected_profile = {"preferred_games": [preferred_game] if preferred_game else [],
-                            "preferred_stakes": ["1"] if preferred_game else []}
+        expected_profile = {
+            "preferred_games": [preferred_game] if preferred_game else [],
+            "preferred_stakes": ["1"] if preferred_game else [],
+            "smoke_preference": "any" if preferred_game else None,
+        }
         if evidence.get("known_profile") != expected_profile:
             raise ValueError("inquiry judge profile differs from the fixed source fixture")
         tool_results, business_state = item.get("tool_results"), item.get("business_state")
@@ -1252,6 +1255,28 @@ def validate_customer_review_scope(payload: Any, phase: dict[str, Any]) -> None:
         if [result for result in results if result.get("name") == "customer_visible_content_review"] != [review]:
             raise ValueError("controlled review is missing its single original review result")
         query = item.get("tool_result")
+        if source.get("fixture") == "casual_chat":
+            if follow_up_evidence not in (None, []):
+                raise ValueError("controlled casual chat review has no persisted follow-up commitment evidence")
+            if query is not None or item.get("prerequisite_results") != []:
+                raise ValueError("controlled casual chat review must not execute prerequisite business tools")
+            calls = [event["content"].get("call", {}).get("name") for event in events if event["step"] == "tool_called"]
+            if calls != []:
+                raise ValueError("controlled casual chat review executed an unexpected business action")
+            tables = {"game_count": "runtime_games", "invite_count": "runtime_invite_drafts",
+                      "outbound_count": "runtime_outbound_message_drafts", "scheduled_count": "runtime_scheduled_agent_tasks"}
+            with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as connection:
+                complete_state, _ = _controlled_review_database_state(connection)
+                state = {key: complete_state[key] for key in tables}
+            if (any(state.values()) or complete_state["waiting_count"] or item.get("persisted_state") != state
+                    or item.get("business_state") != {"before": complete_state, "after": complete_state}):
+                raise ValueError("controlled casual chat review mutated business data or changed state evidence")
+            checks = item.get("checks")
+            if (not isinstance(checks, list) or {check.get("name") for check in checks} != {
+                    "casual_chat_no_business_tools", "review_completed_once", "review_verdict_matches_expected", "no_business_side_effects"}
+                    or any(check.get("passed") is not True for check in checks)):
+                raise ValueError("controlled casual chat review omitted a required case check")
+            continue
         if "fixture" in source:
             tables = {"game_count": "runtime_games", "invite_count": "runtime_invite_drafts",
                       "outbound_count": "runtime_outbound_message_drafts", "scheduled_count": "runtime_scheduled_agent_tasks"}
@@ -1814,7 +1839,8 @@ def execute_plan(args: argparse.Namespace, run_dir: Path, report: dict) -> int:
     report_path = run_dir / "gate_report.json"
     save_gate_report(report_path, report)
     for index, phase in enumerate(plan, start=1):
-        if phase.get("status") == "passed":
+        # 同一无变更候选续跑时，已通过和 collect_all 中已归档的失败范围均保持原样，避免重复或抹除失败。
+        if phase.get("status") in {"passed", "failed"}:
             continue
         retry_scope = None
         if args.full and phase.get("scope_family", phase["scope"]) in LIVE_SCOPES:

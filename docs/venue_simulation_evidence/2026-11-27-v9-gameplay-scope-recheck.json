@@ -1,0 +1,75 @@
+{
+  "source_evidence": "2026-11-27-v9-0103-0437-gameplay-scope.json",
+  "replay_entry": "scripts/replay_venue_gameplay_scope.py",
+  "runtime_commit": "015726c71415df86eeca613b80828614caecdf29",
+  "provider": "OpenCode Go Responses",
+  "model": "deepseek-v4.1-flash",
+  "reasoning": {"planner": "none", "reply_review": "low"},
+  "scope": "沿用两条原来话和原业务钟，隔离库存额外放入可匹配的半档无烟杭麻。运行时核对本人查局、真实私聊交付和重开 SQLite 后的业务状态。0437 恢复了四条原对话，首次复验的任务归属偏差见下方。",
+  "cases": {
+    "0103": {
+      "archive": "runtime_data/venue_simulation/gameplay_scope_replays/replay-0103-d15d4296a0",
+      "status": "passed",
+      "hard_checks_passed": 6,
+      "independent_semantic_checks_passed": 2,
+      "pre_execution_action_contract_errors": 1,
+      "subsequent_valid_execution": true,
+      "query": {"lookup_scope": "personal", "stake": "0.5", "smoke_preference": "no_smoking", "game_type_filter": null, "planned_start_at": "2026-11-25T19:30:00+08:00"},
+      "delivered_reply": "正好有一桌七点半0.5无烟，现在一个人，还差三位，打到九点半，你打吗？",
+      "business_state_changed": false,
+      "files_sha256": {
+        "report.json": "294c36e6ced54991249d59a9e1d1164f4cfcec3d2d6d255a65e25622bef0e58b",
+        "events.jsonl": "5f802c936fec60105ef1b06e857cfa6e6ad4c245582e0da8bf5d14fa11f9b1e3",
+        "gameplay_scope_judgment.json": "7e86a700825bcff08871d7bbd38b360695527b2aecae29ce90e15a2453d49970"
+      }
+    },
+    "0437": {
+      "archive": "runtime_data/venue_simulation/gameplay_scope_replays/replay-0437-3b11792cf8",
+      "status": "failed",
+      "hard_checks_passed": 6,
+      "independent_semantic_checks_passed": 0,
+      "query": {"lookup_scope": "personal", "stake": "0.5", "smoke_preference": "no_smoking", "game_type_filter": null, "start_time_kind": "asap_when_full", "opening_window": null},
+      "delivered_reply": "有个七点半开、0.5无烟的杭麻，打两个钟头到九点半，现在还缺三位，你打吗？",
+      "business_state_changed": false,
+      "time_verifier": {"current_ref": 1, "arrival_by_at": "2026-11-25T19:15:00+08:00", "opening_window": null, "original_run_current_ref": 5},
+      "diagnosis": "查询按半档和无烟取回一张既存杭麻，顾客收到候选桌的玩法、开场、时长和余位，没有新增局、邀约、占席或预约。首跑恢复的旧来话未关联到活动任务，时间核实器只收到最后一条。独立评审两个判项均判失败，评语质疑候选桌与本人需求的区分及是否交代开场；正式回复原文包含桌况、七点半开，以及询问是否参加。保留首跑判决。",
+      "files_sha256": {
+        "report.json": "cf9a9be519b3a1ecf6348e169cd78ab9e6cf9b44beb16e0a73efc719da6bb9ec",
+        "events.jsonl": "acece5e5c30b12c5ff7fd7602972275e85dddc1acfcdfb003ba84e4477fd8c18",
+        "gameplay_scope_judgment.json": "8b3ca8ca04db7cd9ecf3b35428b692e76fff9523e895382bf0c1decdba9fa844"
+      }
+    }
+  },
+  "fixture_revision": {
+    "changes": "导入前文前建立同一活动任务。判定证据引用实际私聊回执编号，保留实际查询范围、候选类型与空池证明，过滤内部身份。",
+    "offline_cases_passed": 313,
+    "0437_live_replay": {
+      "archive": "runtime_data/venue_simulation/gameplay_scope_replays/replay-0437-d9d94b78d4",
+      "status": "inconclusive",
+      "hard_checks_passed": 6,
+      "semantic_items_reported_pass": 2,
+      "semantic_citation_valid": false,
+      "pre_execution_action_contract_errors": 1,
+      "subsequent_valid_execution": true,
+      "time_verifier": {"current_ref": 5, "supporting_customer_refs": [1, 3, 5], "arrival_by_at": "2026-11-25T19:15:00+08:00", "opening_window": null},
+      "delivered_reply": "有桌的，七点半开，0.5无烟杭麻，打两个钟头到九点半，现在还差三个人。你七点一刻到正好赶得上，打吗？",
+      "diagnosis": "时间核实器读取同一任务的全部五条对话记录。实际无玩法过滤的个人查询找到对照杭麻桌，送达本人且业务状态未变。独立评审认可查局与回复语义，第一项只引用了查询、回执，漏引本轮顾客原话，按引用合同记未决。首次失败原样保留。",
+      "files_sha256": {
+        "report.json": "08802ed0bb4c0059ec82884334674c048dfe18be67498c7f2649438bf47bc70f",
+        "events.jsonl": "4bd21fefab40b09a8ef8b1ba4ca9f52731df0110e5e6d652d52973a98660f9c5",
+        "gameplay_scope_judgment.json": "89b70d10319fe714a54ee5748babd3f90955a12c885c87b2e2f288c744d2e2fd",
+        "agent_trace.log": "2b6ac775e0724dade48769f1a231743f2944f6197426202314909e79e11016b8"
+      },
+      "frozen_independent_recheck": {
+        "archive": "runtime_data/venue_simulation/gameplay_scope_replays/0437-frozen-judge-ip8e1ehd",
+        "status": "pass",
+        "independent_checks_with_valid_citations": 2,
+        "scope": "核对四个原件的散列、顾客原话、实际回执和冻结评审输入，复用相同 OpenCode 模型、判定提示和输入。单独保留首次判决、第二次未决以及该补判；补判不重跑店家 Agent。",
+        "files_sha256": {
+          "report.json": "b9964b2583290b694ed46eab0182f9111330bdeca1d1325bf92f1468bcaef30e",
+          "gameplay_scope_judgment.json": "cec9ed62afb74888335f00f0cf5ba0203c43c9443a253e81474e2132abf2a02c"
+        }
+      }
+    }
+  }
+}

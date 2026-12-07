@@ -44,7 +44,7 @@ def setup_case(text=REPLY, source=SOURCE, context=None, recipient="customer", me
 
 
 def approved(items, payload, review):
-    context = payload["external_action_attribution_context"]
+    context = payload.get("external_action_attribution_context")
     normalized = normalize_item_reviews(review, items, attribution_context=context)
     return item_reviews_approved(normalized, items, attribution_context=context), normalized
 
@@ -88,12 +88,15 @@ def test_verbatim_customer_first_person_reply_requires_agent_execution_evidence(
         review_items=items, context_payload={}, turn_budget=TokenBudget(), review_scope="reply_to_user")
 
     assert len(reviewer.calls) == 1
-    system, candidate = reviewer.calls[0]["messages"]
-    assert "分别判断 `current_message.text` 和 `review_items[].text` 的说话者" in system["content"]
-    assert "即使回复逐字照抄客户原话，仍按回复的说话者核对" in system["content"]
+    _, candidate = reviewer.calls[0]["messages"]
     payload = json.loads(candidate["content"])
     assert payload["current_message"]["text"] == payload["review_items"][0]["text"] == SOURCE
     assert payload["review_items"][0]["action_evidence"] is None
+    attribution_context = payload["external_action_attribution_context"]
+    assert attribution_context["source_actor_literals"] == ["我"]
+    assert attribution_context["target_actor_literals"] == ["你"]
+    assert any("Agent completed actions still require actual backend delivery evidence" in rule
+               for rule in payload["external_action_attribution_contract"]["rules"])
     assert result.result["raw_approved"] is True and result.result["approved"] is False
     item = result.result["item_reviews"][0]
     assert item["approved"] is False and item["external_action_attributions"] == []
@@ -191,7 +194,10 @@ def test_history_source_pool_excludes_other_customers_assistants_tools_and_other
 ])
 def test_private_customer_source_is_never_a_public_or_other_recipient_exception(kwargs):
     _, _, items, payload, review = setup_case(**kwargs)
-    assert payload["external_action_attribution_context"] == {}
+    if kwargs.get("scope") == "tool_calls":
+        assert "external_action_attribution_context" not in payload
+    else:
+        assert payload["external_action_attribution_context"] == {}
     assert not approved(items, payload, review)[0]
 
 
@@ -337,3 +343,28 @@ def test_runtime_attribution_contract_rejection_feeds_back_then_natural_reply_ha
     assert replies == [final_text]
     request = json.loads(reviewer.calls[0]["messages"][1]["content"])
     assert request["external_action_attribution_contract"]["json_schema"]["items"]["properties"]["actor"]["enum"] == ["current_customer"]
+
+
+def test_group_or_no_first_person_review_omits_heavy_attribution_contract_and_still_blocks_forged_proof():
+    message = UserMessage(
+        conversation_id="group:room_1:customer:cust_g", sender_id="cust_g", sender_name="群友",
+        text="今晚有红中局吗", metadata={"source": "group", "room_id": "room_1"},
+    )
+    action = AgentAction(goal="答复群询局", objective_status="completed", reasoning_summary="", reply_to_user="暂时没有")
+    items = [{"item_id": "reply_to_user", "source": "reply_to_user", "recipient_id": "cust_g",
+              "channel": "group", "text": "你已经发了招募消息，暂时没有。"}]
+    payload = build_reply_self_review_payload(
+        message=message, action=action, review_items=items, context_payload={}, review_scope="reply_to_user",
+    )
+    assert "external_action_attribution_contract" not in payload
+    assert "item_reviews[].external_action_attributions" not in payload["review_contract"]["field_types"]
+    forged_review = {
+        "approved": True, "needs_human": False, "reasoning_summary": "", "violations": [],
+        "item_reviews": [{
+            "item_id": "reply_to_user", "approved": True, "suggested_safe_text": items[0]["text"],
+            "violations": [], "external_action_attributions": [{**attribution(), "reviewed_text": items[0]["text"]}],
+        }],
+    }
+    passed, normalized = approved(items, payload, forged_review)
+    assert not passed
+    assert "customer_visible_contract:unverified_external_action_attribution" in normalized[0]["violations"]

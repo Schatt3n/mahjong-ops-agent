@@ -3,22 +3,19 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
-from pathlib import Path
 
 import pytest
 
 from mahjong_agent_runtime import (
     AgentAction, CustomerProfile, InMemoryAgentStore, SQLiteAgentStore, ToolCall, ToolGateway, UserMessage,
 )
-from mahjong_agent_runtime.customer_visible_review import build_reply_self_review_payload
+from mahjong_agent_runtime.customer_visible_review import build_reply_self_review_payload, item_reviews_approved
 from mahjong_agent_runtime.domains.context_builders.builder import AgentContextBuilder
-from mahjong_agent_runtime.models import now
+from mahjong_agent_runtime.models import SystemTriggerMessage, now
 from mahjong_agent_runtime.services.objective_continuation import blocking_continuation
 from mahjong_agent_runtime.task_context import TaskContextManager
-
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(params=["memory", "sqlite"])
@@ -80,6 +77,36 @@ def test_empty_candidates_may_finish_without_manufacturing_future_tasks(open_gam
     assert store.active_games()[0].remaining_seats() == 3
     assert not store.scheduled_tasks and not store.waiting_demands
     assert not store.invite_drafts and not store.outbound_message_drafts
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_full_table_review_scope_requires_system_identity_and_preserves_other_evidence(
+    open_game_with_empty_candidates, trusted,
+):
+    """成局事件与普通来话各自受审，同目标内另有真实安排时仍按原证据核对。"""
+    store, gateway, message, _, execute = open_game_with_empty_candidates
+    stamp = now()
+    result = execute("schedule_follow_up", {"goal": "十分钟内复核另一项已约的开场安排", "waiting_for": "commitment",
+        "due_at": (stamp + timedelta(minutes=2)).isoformat(), "expires_at": (stamp + timedelta(minutes=10)).isoformat(),
+        "review_budget": 1}, 4)
+    assert result.called and result.allowed and not result.error
+    trigger_message = SystemTriggerMessage(trigger_id="ready-table-notice", trigger_type="group_game_full",
+        conversation_id=message.conversation_id, sender_id=message.sender_id, sender_name=message.sender_name,
+        payload={"game": {"status": "ready", "remaining_seats": 0}}).to_user_message()
+    current = trigger_message if trusted else replace(message, metadata=trigger_message.metadata)
+    context = AgentContextBuilder(store, gateway).build(current, trace_id="opening-review").payload
+    claim = "十分钟内我再核对一次开场安排"
+    text = f"这桌人齐了。{claim}。"
+    items = [{"item_id": "reply_to_user", "recipient_id": current.sender_id, "text": text}]
+    payload = build_reply_self_review_payload(message=current,
+        action=AgentAction("通报局况", "completed", "", reply_to_user=text),
+        review_items=items, review_scope="reply_to_user", context_payload=context)
+    assert ("这是正在发的成局回告" in payload["semantic_fidelity_contract"]["rules"][0]) is trusted
+    evidence, = payload["follow_up_commitment_evidence"]
+    assert evidence["ref"] == f"follow_up:{result.result['follow_up']['task_id']}"
+    assert item_reviews_approved([{"item_id": "reply_to_user", "approved": True, "suggested_safe_text": text,
+        "follow_up_commitments": [{"quote": claim, "kind": "finite_recheck", "arrangement_ref": evidence["ref"]}]}],
+        items, follow_up_evidence=[evidence])
 
 
 @pytest.mark.parametrize("text", ["好。", "要我帮你留意着，有合适的叫你吗？", "行，我帮你留意着，有合适的叫你。"])
@@ -193,14 +220,16 @@ def test_unusable_follow_up_cannot_become_current_responsibility_evidence(open_g
     assert payload["active_follow_up_summaries"] == []
 
 
-def test_prompt_and_mirror_separate_acknowledgement_proposal_and_future_obligation():
+def test_review_contract_separates_acknowledgement_proposal_and_future_obligation(open_game_with_empty_candidates):
     """合同明确保持提议正例，同时不把开放局或任意任务视为未来回信凭证。"""
-    prompt = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_reply_self_review.md").read_text()
-    assert "对本轮真实完成的建局、找候选人或准备邀约可以正常短承接" in prompt
-    assert "这与持续关注、再次检索、后续回信是不同责任" in prompt
-    assert "开放局、一次查询、已有草稿或任意其他任务都不能单独证明" in prompt
-    assert "无任务证据不能反向把第一类服务提议判成第二类承诺" in prompt
-    assert "服务中将要做的打听、留意、回信或通知仍属于待同意的内容" in prompt
-    assert "不能因已有开放局就补上该承诺" in prompt
-    assert "active_follow_up_summaries 中的有效同目标任务支持有限复查" in prompt
-    assert "并可按实际进展准备给同一客户的反馈草稿" in prompt
+    payload = _review_payload(open_game_with_empty_candidates, "好，我帮你问问。")
+    contract = payload["customer_service_review_contract"]
+    assert contract["short_acknowledgement_is_not_future_notification"] is True
+    assert contract["open_game_is_not_durable_follow_up"] is True
+    assert contract["read_only_lookup_is_not_durable_follow_up"] is True
+    assert contract["proposal_scope_is_whole_utterance"] is True
+    assert contract["commitment_evidence_requires_accepted_responsibility"] is True
+    assert contract["commitment_requires_matching_mechanism_scope"] is True
+    assert "同目标复查任务" in contract["conversation_follow_up_capability"]
+    assert "给同一客户的反馈草稿" in contract["conversation_follow_up_capability"]
+    assert payload["active_follow_up_summaries"] == []

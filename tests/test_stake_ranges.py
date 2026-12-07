@@ -137,7 +137,7 @@ def test_game_bound_candidate_search_preserves_range(store):
 def test_pending_range_is_preserved_in_board_and_public_projection(store):
     game = create_game(store, {"stake_range": RANGE, "smoke_preference": "any"})
     rendered = BoardEngine._render_game(1, game, registration=board_registration_facts(game, at=now()))
-    assert "1～3元" in rendered
+    assert "1到3块" in rendered
     assert "档位待定" not in rendered
     assert public_group_game_summary(game)["public_requirement"]["stake_range"] == RANGE
     assert active_game_visible_summary(game)["public_requirement"]["stake_range"] == RANGE

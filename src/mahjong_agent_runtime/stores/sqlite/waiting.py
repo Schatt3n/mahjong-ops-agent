@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 import sqlite3
 
-from ...models import WaitingDemand, WaitingDemandStatus, now
+from ...models import ScheduledAgentTask, StateTransition, WaitingDemand, WaitingDemandStatus, now
 from .serialization import _dumps, _loads
 
 
@@ -116,10 +116,14 @@ class SQLiteWaitingDemandStoreMixin:
         game_id: str,
         *,
         at: datetime | None = None,
+        delivery_task: ScheduledAgentTask | None = None,
+        trace_id: str = "",
     ) -> WaitingDemand | None:
-        """原子领取候补需求match，防止并发消费者重复处理。"""
+        """同一事务认领候补和待发任务，成功重投不会产生第二份通知。"""
         stamp = at or now()
         with self._write_transaction():
+            if delivery_task is not None and delivery_task.task_id in self.scheduled_tasks:
+                return None
             cursor = self._connection.execute(
                 """
                 UPDATE waiting_demands
@@ -136,6 +140,10 @@ class SQLiteWaitingDemandStoreMixin:
             )
             if cursor.rowcount != 1:
                 return None
+            if delivery_task is not None:
+                self._save_scheduled_agent_task(delivery_task)
+                self._append_transition(StateTransition("scheduled_agent_task", delivery_task.task_id, None,
+                    delivery_task.status.value, "waiting_match_notice_queued", trace_id))
             row = self._connection.execute(
                 "SELECT * FROM waiting_demands WHERE id = ?",
                 (str(demand_id),),

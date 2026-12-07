@@ -8,9 +8,12 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 import hashlib
 import json
+from math import isfinite
 from typing import Any
 
-from ..domains.game_domain import START_KIND_ASAP_WHEN_FULL
+from ..domains.game_domain import START_KIND_ASAP_WHEN_FULL, canonical_game_type
+from ..domains.stake_values import format_number, parse_number, parse_stake_range
+from ..domains.value_utils import first_present_value
 from ..knowledge import default_terminology_repository
 from ..models import Game, GameStatus, MessageReference, ToolCall, new_id, now
 from ..stores import AgentStore
@@ -24,6 +27,7 @@ from .topic_models import PUBLIC_TOPIC_FIELDS, validate_public_topic_summary
 
 
 BOARD_TASK_TYPE = "publish_group_board"
+EMPTY_BOARD_TEXT = "目前没有缺人局"
 DEFAULT_MERGE_WINDOW_SECONDS = 30
 
 
@@ -310,7 +314,7 @@ class BoardEngine:
     ) -> BoardSnapshot | None:
         """按最新有效局生成看板；同一任务及相同内容的重试复用交付标识。
 
-        空板属于无需发布，允许完成任务；空回执或被阻断的外发不能与空板混同。
+        已发布的缺人局全部退出后送达一次空版，首版为空和后续仍为空时保持安静。
         publication_id来自持久刷新任务，不能使用每次重试都会改变的trace_id代替。
         内容变化会生成新版编号快照，旧锚点保留，避免把新内容冒充旧版消息。
         渠道可提供规范化会话，保证发布快照和传输引用使用同一个可解析的真实边界。
@@ -319,12 +323,10 @@ class BoardEngine:
             raise ValueError("publication_id must be a nonempty string")
 
         games = self.store.get_board_eligible_games(room_id)
-        if not games:
-            return None
         items: list[BoardSnapshotItem] = []
         lines = ["当前缺人局："]
         as_of = self.clock()
-        if publication_id is not None:
+        if games and publication_id is not None:
             # 在有租约的发布中先保留后继，避免中途审查或通道失败后漏掉开场边界。
             schedule_board_start_boundary(self.store, room_id, at=as_of, trace_id=trace_id)
         for item_no, game in enumerate(games, start=1):
@@ -332,7 +334,7 @@ class BoardEngine:
             rendered = self._render_game(item_no, game, registration=registration)
             items.append(BoardSnapshotItem(item_no=item_no, game_id=game.game_id, rendered_text=rendered))
             lines.append(rendered)
-        board_text = "\n".join(lines)
+        board_text = "\n".join(lines) if items else EMPTY_BOARD_TEXT
         snapshot_id = (
             "board_snapshot_" + hashlib.sha256(
                 json.dumps({"room_id": room_id, "publication_id": publication_id, "text": board_text,
@@ -349,6 +351,12 @@ class BoardEngine:
             # 发送成功后任务完成前崩溃时，已有快照足以证明交付；不重复发送。
             self._link_published_reference(previous, source_message_id, channel=channel)
             return previous
+        empty_transition = {}
+        if not items:
+            latest = self.store.get_latest_board_snapshot(room_id)
+            if latest is None or not latest.items or latest.conversation_id != conversation_id:
+                return None
+            empty_transition["clears_board_snapshot_id"] = latest.snapshot_id
         # 先登记业务锚点再调用通道；部分微信 Puppet 只有在后续
         # 自消息回显中才会暴露平台消息标识。
         self.store.register_message_reference(
@@ -363,6 +371,7 @@ class BoardEngine:
                 metadata={
                     "room_id": room_id,
                     "item_game_ids": [item.game_id for item in items],
+                    **empty_transition,
                     "board_projected_at": as_of.isoformat(),
                     "trace_id": trace_id,
                     "reference_role": "transport_source_anchor",
@@ -449,12 +458,6 @@ class BoardEngine:
         """渲染公开条件、空席和当前报名门槛；原定钟点不能证明已经开打。"""
         requirement = game.requirement
         start = public_game_start_display(game)
-        stake = str(
-            requirement.get("stake_label")
-            or requirement.get("stake")
-            or requirement.get("base_stake")
-            or "档位待定"
-        )
         smoke = {
             "no_smoking": "无烟",
             "smoking": "有烟",
@@ -467,7 +470,10 @@ class BoardEngine:
         fields = [f"{item_no}、{start}"]
         if game_name:
             fields.append(game_name)
-        fields.extend((stake, smoke, seat_code))
+        fields.extend((BoardEngine._display_stake(requirement), smoke, seat_code))
+        duration = parse_number(first_present_value(requirement, "duration_hours", "duration"))
+        if duration is not None and isfinite(duration) and duration > 0:
+            fields.append(f"{format_number(duration)}小时")
         if registration["planned_start_passed"]:
             fields.append("原定开场时间已过")
         if registration["registration_expired"]:
@@ -479,13 +485,34 @@ class BoardEngine:
         return " ".join(fields)
 
     @staticmethod
+    def _display_stake(requirement: dict[str, Any]) -> str:
+        """从已登记的金额条件写看板，整钱说几块，小数和封顶保留实际数值。"""
+        raw = str(requirement.get("stake_label") or "")
+        cap = parse_number(requirement.get("cap_score"))
+        cap_label = format_number(cap) if cap is not None and isfinite(cap) and cap > 0 else None
+        bounds = parse_stake_range(requirement.get("stake_range"))
+        if bounds:
+            lower, upper = map(format_number, bounds)
+            tail = f"，{cap_label}封顶" if cap_label else ""
+            spoken = f"{lower}到{upper}块{tail}"
+            # 只重排与数值事实一致的标准标签，其他原文仍走既有审查和末端过滤。
+            return spoken if raw in {"", f"{lower}～{upper}元{tail}", spoken} else raw
+        base = parse_number(requirement.get("base_stake", requirement.get("stake")))
+        if base is not None and isfinite(base) and base > 0:
+            label = format_number(base)
+            spoken = f"{label}-{cap_label}" if cap_label else (f"{label}块" if base.is_integer() else label)
+            if raw in {"", label, f"{label}元", f"{label}块", f"{label}块底", f"{label}档", spoken}:
+                return spoken
+        return raw or str(requirement.get("stake") or "档位待定")
+
+    @staticmethod
     def _display_game_name(requirement: dict[str, Any]) -> str:
         """按公开玩法允许列表显示；未知标识不原样外露，也不猜成已知玩法。"""
         # 私聊建局使用game_type；requested_game仍是当前群报局解析器的输出，二者冲突以主类型为准。
-        game_type = str(requirement.get("game_type") or requirement.get("requested_game") or "")
+        game_type = canonical_game_type(str(requirement.get("game_type") or requirement.get("requested_game") or ""))
         variant = str(requirement.get("game_variant") or "")
         if game_type == "hangzhou_mahjong" and variant == "caiqiao":
-            return "cq"
+            return "财敲"
         return {
             "hangzhou_mahjong": "杭麻",
             "sichuan_mahjong": "川麻",

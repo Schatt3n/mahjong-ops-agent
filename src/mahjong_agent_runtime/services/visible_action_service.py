@@ -9,17 +9,29 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..customer_visible_contract import (
-    CUSTOMER_EXECUTION_FAILURE_REPLY, customer_visible_duration_fit_violations, customer_visible_own_seat_violations,
-    customer_visible_seat_claim_violations, customer_visible_table_start_violations,
+    CUSTOMER_EXECUTION_FAILURE_REPLY, customer_visible_arrival_play_violations, customer_visible_current_recruiting_declaration,
+    customer_visible_duration_fit_violations, customer_visible_fixed_opening_mode_violations, customer_visible_own_seat_violations,
+    customer_visible_seat_claim_violations, customer_visible_waiting_match_seat_violations, customer_visible_table_smoke_violations, customer_visible_table_start_violations,
 )
 
 from ..copywriting import action_with_customer_visible_rewrites
-from ..domains.delivered_game_offer import (
-    DELIVERED_GAME_OFFER, game_offer_for_review, own_seat_fact_for_private_reply, seat_facts_for_private_reply,
-    table_duration_facts_for_private_reply,
+from ..domains.context_builders.game_context import build_game_context
+from ..domains.full_table_notice import (
+    DIRECT_FULL_TABLE_NOTICE, full_table_notice_creation_receipt, full_table_task_for_direct_reply,
 )
+from ..domains.invitation_policy import (
+    INVITE_DECLINE_NOT_WITHDRAWAL, invite_decline_claims_seat_release, invite_decline_without_seat_release,
+    invite_duration_terms,
+)
+from ..domains.delivered_game_offer import (
+    DELIVERED_GAME_OFFER, game_offer_for_review, latest_table_query_index, ordinary_private_message, own_seat_fact_for_private_reply,
+    seat_facts_for_reply,
+    table_duration_facts_for_reply, table_opening_fact_for_private_reply,
+)
+from ..domains.model_context import public_game_lookup_projection
+from ..group_chat.tool_scope import waiting_match_notice_game
 from ..hooks import HookManager
-from ..models import AgentAction, ToolResult, UserMessage
+from ..models import AgentAction, Game, ToolResult, UserMessage, now
 from ..runtime_components import ActionProcessingResult, TurnBudgets
 from ..stores import AgentStore
 from ..visibility import (
@@ -32,6 +44,36 @@ from .tool_service import ToolExecutionService, input_batch_run_is_stale
 
 
 _DRAFT_REVIEW_FIELDS = {"content_review_approved", "content_review_trace_id"}
+_PENDING_TABLE_SIGNUP = "pending_same_table_signup"
+_UNREGISTERED_RECRUITMENT = "table_recruitment.no_registered_table"
+
+
+def _private_reply_table_scope_is_empty(
+    store: AgentStore, message: UserMessage, context: dict[str, Any], tool_evidence: list[dict[str, Any]],
+) -> bool:
+    """在私聊无其他桌引用时复查库内相关桌，投影或查询的缺失本身不证明没有桌。"""
+    metadata = message.metadata or {}
+    if (not ordinary_private_message(message) or message.quoted_message is not None
+            or metadata.get("source") == "group_private_continuation" or metadata.get("group_topic_source")
+            or metadata.get("input_source") == "system_trigger"
+            or context.get("quoted_message_context") or context.get(DELIVERED_GAME_OFFER)
+            or any(context.get(key) != [] for key in (
+                "active_game_visible_summaries", "sender_active_game_memberships", "group_room_board_games",
+            ))):
+        return False
+    for entry in tool_evidence:
+        if entry.get("called") is True and entry.get("allowed") is True and not entry.get("error"):
+            result = entry.get("result")
+            # 完整空查没有提供另一张可指认的桌，仍以库内相关桌为准。缺回执、截断或查到桌时保持不确定。
+            if entry.get("name") == "search_current_games":
+                if (not isinstance(result, dict) or result.get("matches") != [] or result.get("selection_truncated")
+                        or result.get("match_count") not in (None, 0)
+                        or any(result.get(key) for key in ("alternatives", "nearby_options"))):
+                    return False
+            elif (entry.get("name") in {"create_game", "join_game", "record_candidate_reply"}
+                    or isinstance(result, dict) and (result.get("game_id") or result.get("game"))):
+                return False
+    return not build_game_context(store, conversation_id=message.conversation_id, sender_id=message.sender_id).games
 
 
 def _with_draft_review_proof(action: AgentAction, *, approved_trace_id: str | None = None) -> AgentAction:
@@ -80,6 +122,39 @@ def customer_visible_rewrites(result: ToolResult) -> dict[str, str]:
     }
 
 
+def _tool_visible_items(store: AgentStore, action: AgentAction, message: UserMessage) -> list[dict[str, Any]]:
+    """为每条邀约绑定原会话中的匿名桌况，原会话以外的牌局不提供事实。"""
+    items = customer_visible_items_for_action(action)
+    games: dict[str, Game | None] = {}
+    for item in items:
+        game_id = item.get("game_id")
+        if item.get("source") != "create_invite_drafts" or not isinstance(game_id, str):
+            continue
+        if game_id not in games:
+            try:
+                game = store.require_game(game_id)
+            except ValueError:
+                games[game_id] = None
+            else:
+                games[game_id] = game if game.conversation_id == message.conversation_id else None
+        game = games[game_id]
+        if game is None:
+            continue
+        public = public_game_lookup_projection(game.to_dict())
+        # 候选人只能看到做决定所需的桌况。公开看板上可看的席位，也不进入私邀。
+        table = {key: public[key] for key in ("game_id", "planned_start_at", "planned_end_at") if key in public}
+        terms = public["requirement"]
+        table["requirement"] = {key: terms[key] for key in (
+            "requested_game", "game_type", "game_variant", "variant", "ruleset", "stake",
+            "base_stake", "cap_score", "stake_label", "stake_range", "stakes", "smoke_preference",
+            "start_time_kind", "start_time", "duration_kind", "duration_hours", "duration",
+        ) if key in terms}
+        item["recipient_visible_table"] = table
+        if (duration := invite_duration_terms(game)["duration_hours"]) is not None:
+            item["invite_agreed_duration_hours"] = duration
+    return items
+
+
 @dataclass(slots=True)
 class CustomerVisibleActionService:
     """统一收口可能让客户看到的工具草稿和最终回复。
@@ -119,7 +194,7 @@ class CustomerVisibleActionService:
         stale = self._stop_superseded(action, message=message, trace_id=trace_id, run_id=run_id, run_version=run_version)
         if stale is not None:
             return stale
-        review_items = customer_visible_items_for_action(action)
+        review_items = _tool_visible_items(self.store, action, message)
         original_text = {
             str(item.get("item_id") or ""): str(item.get("text") or "") for item in review_items
         }
@@ -135,7 +210,7 @@ class CustomerVisibleActionService:
         if generation_result is not None:
             collected_results.append(generation_result)
             action = self.apply_customer_visible_rewrites(action, generation_result, trace_id=trace_id)
-            review_items = customer_visible_items_for_action(action)
+            review_items = _tool_visible_items(self.store, action, message)
         review_items = [
             {
                 **item,
@@ -222,6 +297,7 @@ class CustomerVisibleActionService:
         trace_id: str,
         context_payload: dict[str, Any],
         budgets: TurnBudgets,
+        step_index: int,
         run_id: str,
         run_version: int,
     ) -> ActionProcessingResult:
@@ -262,11 +338,46 @@ class CustomerVisibleActionService:
             return ActionProcessingResult(action=action, final_reply="", stop_loop=True)
 
         tool_evidence = list(context_payload.get("turn_tool_evidence") or context_payload.get("previous_tool_results") or [])
+        private = ordinary_private_message(message)
         offer = game_offer_for_review(self.store, message, action, tool_evidence)
-        seat_facts = seat_facts_for_private_reply(self.store, message, tool_evidence)
+        signup = self._pending_signup_feedback(action=action, message=message, offer=offer, context_payload=context_payload,
+                                               tool_evidence=tool_evidence, trace_id=trace_id, step_index=step_index)
+        if signup is not None:
+            stale = self._stop_superseded(action, message=message, trace_id=trace_id, run_id=run_id,
+                                          run_version=run_version)
+            if stale is not None:
+                return stale
+            self.trace_recorder.record(trace_id, "tool_result", signup.to_dict())
+            self.store.append_tool_turn(message.conversation_id, json.dumps([signup.to_dict()], ensure_ascii=False), trace_id)
+            return ActionProcessingResult(action=action, tool_results=[signup], pending_tool_results=[signup], continue_loop=True)
+        seat_facts = seat_facts_for_reply(self.store, message, tool_evidence, trace_id=trace_id)
         own_seat = own_seat_fact_for_private_reply(self.store, message,
             context_payload.get("active_game_visible_summaries") or [], tool_evidence, seat_facts)
-        table_duration = table_duration_facts_for_private_reply(self.store, seat_facts)
+        # 同一私聊可重新核对本人委托的原桌及渠道。只提供当前条件路径，不生成通知任务。
+        review_context = {**context_payload, "existing_own_full_table_notice": None}
+        if own_seat and own_seat.get("participation_already_recorded") is True:
+            game_id = own_seat["game_id"]
+            notice = full_table_notice_creation_receipt(
+                self.store, game_id, conversation_id=message.conversation_id, organizer_id=message.sender_id, at=now(),
+            )
+            if notice:
+                review_context["existing_own_full_table_notice"] = {"game_id": game_id, **notice}
+        table_duration = table_duration_facts_for_reply(self.store, seat_facts, own_seat)
+        lookup_index = latest_table_query_index(tool_evidence) if private and table_duration else None
+        opening_clarification = False
+        opening_bounds_supplied = False
+        if lookup_index is not None and table_duration["planned_start_at"] is None:
+            lookup = tool_evidence[lookup_index].get("result") or {}
+            availability = lookup.get("table_availability_evidence") or {}
+            question_game = availability.get("opening_clarification_game_id")
+            opening_clarification = question_game == table_duration["game_id"] and not any(
+                tool.get("name") in {"request_table_condition_negotiation", "request_late_arrival",
+                                     "join_game", "record_candidate_reply"}
+                and tool.get("called") is True and tool.get("allowed") is True and not tool.get("error")
+                for tool in tool_evidence[lookup_index + 1:]
+            )
+            opening_bounds_supplied = opening_clarification and availability.get("opening_bounds_supplied") is True
+        full_notice = full_table_task_for_direct_reply(self.store, message, tool_evidence, trace_id=trace_id) if private else None
         review_item = {
             "item_id": "reply_to_user",
             "source": "reply_to_user",
@@ -279,6 +390,9 @@ class CustomerVisibleActionService:
             **({"seat_claim_evidence": seat_facts} if seat_facts else {}),
             **({"same_table_membership_evidence": own_seat} if own_seat else {}),
             **({"table_duration_fit_evidence": table_duration} if table_duration else {}),
+            **({"opening_clarification": True} if opening_clarification else {}),
+            **({"opening_bounds_supplied": True} if opening_bounds_supplied else {}),
+            **({"full_table_notice_game_id": full_notice.aggregate_id} if full_notice else {}),
         }
         stale = self._stop_superseded(action, message=message, trace_id=trace_id, run_id=run_id, run_version=run_version,
                                       tool_results=collected_results)
@@ -289,7 +403,7 @@ class CustomerVisibleActionService:
             trace_id=trace_id,
             action=action,
             review_items=[review_item],
-            context_payload=context_payload,
+            context_payload=review_context,
             turn_budget=budgets.review,
             review_scope="reply_to_user",
             on_failure=lambda reason, retrying: self._notify_review_failure(
@@ -329,28 +443,63 @@ class CustomerVisibleActionService:
             )
 
         # 审查可能关闭，也可能在另一个会话补位或开打后才返回。发送前复核与本轮查询绑定的局况。
-        fresh_seat_facts = seat_facts_for_private_reply(self.store, message, tool_evidence)
-        fresh_duration = table_duration_facts_for_private_reply(self.store, fresh_seat_facts)
+        fresh_seat_facts = seat_facts_for_reply(self.store, message, tool_evidence, trace_id=trace_id)
         own_seat = own_seat_fact_for_private_reply(self.store, message,
             context_payload.get("active_game_visible_summaries") or [], tool_evidence, fresh_seat_facts)
+        fresh_duration = table_duration_facts_for_reply(self.store, fresh_seat_facts, own_seat)
         seat_violations = customer_visible_seat_claim_violations(proposed_reply, fresh_seat_facts)
+        if waiting_game := waiting_match_notice_game(message):
+            # 系统通知只谈一桌；独审即使漏过反写的缺口，也要回喂实际人数让模型重写。
+            seat_violations += customer_visible_waiting_match_seat_violations(
+                proposed_reply, waiting_game.get("remaining_seats"),
+            )
+            fresh_seat_facts = [waiting_game]
         membership_violations = customer_visible_own_seat_violations(proposed_reply, own_seat)
-        start_violations = customer_visible_table_start_violations(proposed_reply, fresh_seat_facts)
+        smoke_violations = customer_visible_table_smoke_violations(proposed_reply, own_seat)
+        start_violations = customer_visible_table_start_violations(proposed_reply, fresh_seat_facts) if private else []
+        opening_mode_violations = customer_visible_fixed_opening_mode_violations(
+            proposed_reply, table_opening_fact_for_private_reply(self.store, fresh_seat_facts, own_seat),
+        ) if private else []
         duration_violations = customer_visible_duration_fit_violations(proposed_reply, fresh_duration)
-        if violations := seat_violations + membership_violations + start_violations + duration_violations:
+        readiness_violations = customer_visible_arrival_play_violations(proposed_reply, own_seat)
+        recruitment_violations = (
+            [_UNREGISTERED_RECRUITMENT]
+            if customer_visible_current_recruiting_declaration(proposed_reply)
+            and _private_reply_table_scope_is_empty(self.store, message, context_payload, tool_evidence)
+            else []
+        )
+        decline_violations = (
+            [INVITE_DECLINE_NOT_WITHDRAWAL] if private and invite_decline_without_seat_release(tool_evidence)
+            and invite_decline_claims_seat_release(proposed_reply) else []
+        )
+        if violations := (seat_violations + membership_violations + smoke_violations + start_violations + opening_mode_violations
+                          + duration_violations + readiness_violations + recruitment_violations + decline_violations):
             rejection = ToolResult(name=CUSTOMER_VISIBLE_CONTENT_REVIEW_TOOL_NAME, called=True, allowed=True, result={
                 "approved": False, "review_scope": "reply_to_user",
                 "violations": [f"customer_visible_contract:{rule}" for rule in violations],
                 "seat_claim_evidence": fresh_seat_facts,
-                **({"same_table_membership_evidence": own_seat} if membership_violations else {}),
+                **({"same_table_membership_evidence": own_seat}
+                   if own_seat and (membership_violations or smoke_violations or readiness_violations or opening_mode_violations)
+                   else {}),
                 **({"table_duration_fit_evidence": fresh_duration} if duration_violations else {}),
+                **({"registered_table_in_private_scope": False} if recruitment_violations else {}),
                 "instruction": (
-                    ("按本轮真实核对的同桌余位重写回复，不能重复报名或用旧话术推断余位。" if seat_violations else "")
+                    ("按本轮真实核对的同桌余位重写。若同时说现在缺几位和顾客加入后缺几位，逐项按对应事实核对。"
+                     "不能重复报名或用旧话术推断余位。" if seat_violations else "")
                     + ("当前这桌没有确认顾客本人已占席。可以报已核实的匿名桌况，或者如实说明他的登记还没办好。"
                        if membership_violations else "")
+                    + ("当前原桌的烟况与待发稿不一致。顾客确认的是本桌条件且有权改变时，先更新原局再回；"
+                       "没更新就按原桌实际状态说，不能报成已生效。" if smoke_violations else "")
                     + ("这桌仍在凑人，还未实际开打。按当前局况重写，不把原定开场当成已开打。" if start_violations else "")
+                    + ("这桌已有原定开场。按实际原定时间和当前缺口答复。到点仍未齐可等人或与同桌协商；"
+                       "人数凑齐不改变原定开场。" if opening_mode_violations else "")
                     + ("这桌没约好打多久。可以承接顾客说的到店和可打时间，但不能保证这些时间与本桌相容。"
                        if duration_violations else "")
+                    + ("本人席位已登记，这桌仍缺人，还不能确认到店即可开打。请保留原席，说清还要等人。"
+                       if readiness_violations else "")
+                    + ("当前私聊没有已登记的相关牌桌。保留顾客已委托的目标；如仍缺开场条件，只问缺项，"
+                       "不能把尚未建局说成已经在凑人。" if recruitment_violations else "")
+                    + ("本次仅记下拒邀，未释放座位。请简短接住这次不参加。" if decline_violations else "")
                 ),
             })
             self.trace_recorder.record(trace_id, "tool_result", rejection.to_dict())
@@ -367,6 +516,11 @@ class CustomerVisibleActionService:
                     offer_receipt = {**offer, "recipient_id": message.sender_id}
                 elif reviews[0].get("reviewed_game_reference_id") == offer["game_id"]:
                     offer_receipt = {**offer, "recipient_id": message.sender_id, "game_reference_only": True}
+        full_notice_id = None
+        if full_notice and review_result is not None:
+            reviews = review_result.result.get("item_reviews") or []
+            if len(reviews) == 1 and reviews[0].get("full_table_notice_quote"):
+                full_notice_id = full_notice.task_id
         self.append_pending_assistant_turn(
             message.conversation_id,
             proposed_reply,
@@ -375,6 +529,7 @@ class CustomerVisibleActionService:
             run_version=run_version,
             source_message=message,
             game_offer=offer_receipt,
+            full_notice_id=full_notice_id,
         )
         self.trace_recorder.record(
             trace_id,
@@ -392,6 +547,43 @@ class CustomerVisibleActionService:
             final_reply=proposed_reply,
             stop_loop=True,
         )
+
+    def _pending_signup_feedback(
+        self, *, action: AgentAction, message: UserMessage, offer: dict[str, Any] | None, context_payload: dict[str, Any],
+        tool_evidence: list[dict[str, Any]], trace_id: str, step_index: int,
+    ) -> ToolResult | None:
+        """只接续上一轮确实送达过的原桌；初次咨询由主模型正常回答。"""
+        scope = action.objective_state.get("request_scope") or {}
+        prior_offer = context_payload.get(DELIVERED_GAME_OFFER) or {}
+        if (not offer or not isinstance(scope, dict) or scope.get("kind") != "specific_game_choice"
+                or prior_offer.get("game_id") != offer["game_id"] or prior_offer.get("terms") != offer["terms"]
+                or message.message_id not in (scope.get("source_message_ids") or [])
+                or self.tool_execution_service.participation_authorization_client is None
+                or not any(tool["name"] == "join_game" for tool in context_payload.get("available_tools") or [])):
+            return None
+        # 正常办理、未通过的占席尝试及已启动的同桌协商都有自己的回执，不在这里重复催办。
+        if any(tool.get("name") in {"join_game", "record_candidate_reply", "request_late_arrival",
+                                   "request_table_condition_negotiation"} for tool in tool_evidence):
+            return None
+        lookup_index = latest_table_query_index(tool_evidence)
+        lookup = tool_evidence[lookup_index] if lookup_index is not None else None
+        if (not lookup or (lookup.get("result") or {}).get("lookup_scope") != "specific_table"
+                or any(row.get("game_id") == offer["game_id"] and row.get("participation_already_recorded") is True
+                       for row in context_payload.get("sender_active_game_memberships") or [])):
+            return None
+        authorization, hard_deadline = self.tool_execution_service.review_table_participation(
+            offer["game_id"], message, trace_id=trace_id, step_index=step_index * 100,
+        )
+        if hard_deadline or not authorization or authorization.get("scope") not in {"direct_now", "accept_delivered_offer"}:
+            return None
+        return ToolResult(name=_PENDING_TABLE_SIGNUP, called=False, allowed=False, result={
+            "validation_error": {"code": _PENDING_TABLE_SIGNUP, "game_id": offer["game_id"]},
+            "instruction": (
+                "同轮实际查到了原桌，独立校验已确认顾客这一轮授权加入这张桌。"
+                "无需再问要不要报名。按原桌 ID 提交 join_game，先看执行回执再回复。"
+                "本人到店和大概能打到几点是个人安排，保留原话，不承诺整桌开散场或到店前已经开打。"
+            ),
+        }, error="本轮已核实的原桌报名还没办理。")
 
     def apply_customer_visible_rewrites(
         self, action: AgentAction, result: ToolResult, *, trace_id: str
@@ -447,8 +639,9 @@ class CustomerVisibleActionService:
         run_version: int,
         source_message: UserMessage,
         game_offer: dict[str, Any] | None = None,
+        full_notice_id: str | None = None,
     ) -> None:
-        """在当前输入版本下记录待发回复及可选的已审牌局引用；实际投递仍由渠道确认。"""
+        """在当前输入版本下保存已审回执凭据；满桌任务只有看到实际送达才可结算。"""
         from contextlib import nullcontext
         fence = self.tool_execution_service.input_receipt_lock
         with fence(conversation_id) if fence else nullcontext():
@@ -461,6 +654,8 @@ class CustomerVisibleActionService:
             metadata = {"delivery_status": "pending_operator_send", "run_id": run_id, "conversation_version": run_version}
             if game_offer is not None:
                 metadata[DELIVERED_GAME_OFFER] = game_offer
+            if full_notice_id is not None:
+                metadata[DIRECT_FULL_TABLE_NOTICE] = full_notice_id
             window = source_message.metadata.get("input_window")
             if isinstance(window, dict) and window.get("batch_id"):
                 if type(window.get("batch_version")) is not int:

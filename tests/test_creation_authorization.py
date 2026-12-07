@@ -245,6 +245,9 @@ def test_v6_ordinary_private_delegation_waits_for_gameplay_before_creating(tmp_p
 
 @pytest.mark.parametrize(("case", "expected_source"), [
     ("generic_offer", None),
+    ("generic_proposed_gameplay", None),
+    ("unconfirmed_gameplay_alias", None),
+    ("confirmed_gameplay_alias", "customer"),
     ("own_current_gameplay", "customer"),
     ("own_prior_gameplay", "customer"),
     ("unique_profile", "unique_customer_profile"),
@@ -270,7 +273,8 @@ def test_v9_direct_delegation_requires_gameplay_provenance(tmp_path, case, expec
         started_at=earlier, reason="回放", force_new=True, archive_previous=False)
     earlier_text = first["text"] + ("，红中麻将。" if case == "own_prior_gameplay" else "")
     modifiers = {
-        "own_current_gameplay": "打红中", "conflicting_current_gameplay": "打杭麻", "delegates_choice": "玩法你定",
+        "own_current_gameplay": "打红中", "confirmed_gameplay_alias": "打红中",
+        "conflicting_current_gameplay": "打杭麻", "delegates_choice": "玩法你定",
         "accepts_any_gameplay": "打什么都行", "clipped_negation": "别说玩法你定", "delegates_only_time": "开场时间你定",
     }
     body = current["text"] + (f"，{modifiers[case]}。" if case in modifiers else "")
@@ -283,6 +287,10 @@ def test_v9_direct_delegation_requires_gameplay_provenance(tmp_path, case, expec
     client = Client([decision])
     service = ToolExecutionService(store, ToolGateway(store, trace_recorder=trace), trace, creation_authorization_client=client)
     proposal = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", **archive["proposal"]})
+    if case == "generic_proposed_gameplay":
+        proposal.arguments["requirement"]["game_type"] = "麻将"
+    if case in {"unconfirmed_gameplay_alias", "confirmed_gameplay_alias"}:
+        proposal.arguments["requirement"]["game_type"] = "红中麻将"
     offer = ("要不要我帮你组一桌0.5块底红中麻将？" if case == "accepted_delivered_offer" else delivered["text"])
     with using_clock(lambda: earlier):
         store.append_user_turn(UserMessage("dm", "guest", "顾客", earlier_text, first["message_id"], earlier), "first")
@@ -310,7 +318,8 @@ def test_v9_direct_delegation_requires_gameplay_provenance(tmp_path, case, expec
     assert result.called is result.allowed is allowed, result.error
     authorization, = [event.content for event in trace.events if event.step == "creation_authorization_result"]
     assert authorization["decision"] == decision
-    assert len(client.calls) == 1 and "gameplay_choice" in client.calls[0][0]["content"]
+    assert len(client.calls) == 1
+    assert ("gameplay_choice" in client.calls[0][0]["content"]) is (case != "generic_proposed_gameplay")
     if allowed:
         game, = store.games.values()
         assert game.requirement["game_type"] == "red_center_mahjong" and game.remaining_seats() == 3
@@ -474,8 +483,14 @@ def test_creation_citation_repairs_visible_reversed_offer_once_without_serving_s
     tool = ToolCall(**_create())
     options = {"trace_id": "repair", "step_index": 101, "timeout_seconds": 45, "trace_recorder": trace}
     assert check_creation_authorization(store, client, tool, current, **options) == "create"
-    assert len(client.calls) == 2 and client.calls[0][-1] == client.calls[1][-1]
-    assert "current=true" in client.calls[1][0]["content"]
+    assert len(client.calls) == 2
+    first_input = json.loads(client.calls[0][-1]["content"])
+    repair_input = json.loads(client.calls[1][-1]["content"])
+    assert repair_input == {**first_input, "reference_repair": {
+        "rejected_customer_ref": 1, "rejected_shop_offer_ref": 2,
+        "customer_refs_after_rejected_shop_offer": [3],
+    }}
+    assert "不代表已经授权" in client.calls[1][0]["content"]
     assert [event.step for event in trace.events] == [
         "creation_authorization_prompt", "creation_authorization_invalid",
         "creation_authorization_prompt", "creation_authorization_result",
@@ -483,6 +498,25 @@ def test_creation_citation_repairs_visible_reversed_offer_once_without_serving_s
     assert not store.games
     assert check_creation_authorization(store, client, tool, current, **options) == "create"
     assert len(client.calls) == 2
+
+
+def test_creation_citation_repair_does_not_authorize_the_next_statement(store):
+    """提议后的可见问句只是顺序候选，重复错引两次仍未授权。"""
+    at = now()
+    with using_clock(lambda: at - timedelta(minutes=2)):
+        store.append_user_turn(UserMessage("dm", "guest", "顾客", "七点有人吗"), "earlier")
+    with using_clock(lambda: at - timedelta(minutes=1)):
+        store.append_assistant_turn("dm", "要帮你凑桌吗？", "offer", metadata={"delivery_status": "delivered"})
+    current = UserMessage("dm", "guest", "顾客", "这桌是有烟的吗", sent_at=at)
+    reversed_offer = {"scope": "create", "customer_ref": 1, "shop_offer_ref": 2}
+    client = Client([reversed_offer, reversed_offer])
+    trace = InMemoryTraceRecorder()
+    scope = check_creation_authorization(store, client, ToolCall(**_create()), current,
+        trace_id="repair-invalid", step_index=1, timeout_seconds=5, trace_recorder=trace)
+    assert scope == "unconfirmed"
+    assert len(client.calls) == 2
+    assert [event.step for event in trace.events][-1] == "creation_authorization_invalid"
+    assert not store.games
 
 
 @pytest.mark.parametrize("explicit_smoke,visible", [(None, True), ("smoking", False)])
@@ -541,7 +575,9 @@ def test_returning_personal_organization_uses_default_or_stated_party(store, mon
 
     planner = Planner([proposal, _action(tool=candidate_query, status="needs_tool"),
                        _action(reply="好，这桌先给你组着。")])
-    authorizer = Client([{"scope": "create", "customer_ref": 1, "shop_offer_ref": None}])
+    proof = ({"party_seat_evidence": {"seat_count": seats, "customer_ref": 1, "quote": text}}
+             if seats > 1 else {})
+    authorizer = Client([{"scope": "create", "customer_ref": 1, "shop_offer_ref": None, **proof}])
     runtime = AgentRuntime(llm_client=planner, creation_authorization_client=authorizer, store=store)
     result = runtime.handle_user_message(UserMessage("dm", "guest", "牌友甲", text, "opening"))
     confirmed, search = result.tool_results
@@ -551,3 +587,124 @@ def test_returning_personal_organization_uses_default_or_stated_party(store, mon
     assert game.remaining_seats() == 4 - seats
     assert game.participants[0].customer_id == "guest" and game.participants[0].seat_count == seats
     assert result.final_reply == "好，这桌先给你组着。"
+
+
+
+@pytest.mark.parametrize("claim", ["requesting_party", "known_players", "known_player_count"])
+def test_creation_permission_alone_cannot_write_multiple_seats(store, claim):
+    """覆盖三种实际写入表示，四人桌的规模和多人已报名由独立审查分别判断。"""
+    tool = _create()
+    if claim == "requesting_party":
+        tool["arguments"]["requesting_party"] = {"contact_id": "guest", "contact_name": "牌友甲", "seat_count": 4}
+    elif claim == "known_players":
+        tool["arguments"]["known_players"][0]["seat_count"] = 4
+    else:
+        tool["arguments"]["requirement"]["known_player_count"] = 4
+    authorizer = Client([{"scope": "create", "customer_ref": 1, "shop_offer_ref": None}])
+    planner = Client([_action(tool=tool, status="needs_tool"), _action(reply="你这边几个人？")])
+    trace = InMemoryTraceRecorder()
+    runtime = AgentRuntime(llm_client=planner, creation_authorization_client=authorizer, store=store,
+                           trace_recorder=trace)
+    result = runtime.handle_user_message(UserMessage("dm", "guest", "牌友甲",
+        "帮我凑张四人桌，杭麻一块，无烟。", message_id="create-a-four-seat-table"))
+    rejected, = result.tool_results
+    assert not rejected.called and not rejected.allowed and not rejected.state_transitions
+    assert rejected.result["validation_error"]["code"] == "create_game_party_seats_unconfirmed"
+    assert not store.games and not store.invite_drafts and not store.room_reservations
+    payload = json.loads(authorizer.calls[0][-1]["content"])
+    assert payload["proposed_initial_seats"] == {"occupied_seats": 4, "requester_seat_count": 4}
+    source_result, = [event for event in trace.events if event.step == "creation_authorization_result"]
+    assert source_result.content["party_seat_source"] is None
+
+
+@pytest.mark.parametrize(("proof", "permitted"), [
+    ({"seat_count": 2, "customer_ref": 1, "quote": "我带一个朋友，两个人"}, True),
+    ({"seat_count": 4, "customer_ref": 1, "quote": "我带一个朋友，两个人"}, False),
+    ({"seat_count": 2, "customer_ref": 2, "quote": "你们两个人"}, False),
+    ({"seat_count": 2, "customer_ref": 1, "quote": "我会带两个朋友"}, False),
+])
+def test_initial_party_seat_proof_must_bind_actual_count_and_prior_customer_text(store, proof, permitted):
+    """旧一点的同一委托原话可用。店家原话、杜撰引用或不同席数不能成为写入凭证。"""
+    tool = _create()
+    tool["arguments"]["known_players"].append({"customer_id": "friend", "display_name": "朋友"})
+    proposed = ToolCall(**tool)
+    authorizer = Client([{"scope": "create", "customer_ref": 3, "shop_offer_ref": 2,
+                          "party_seat_evidence": proof}])
+    runtime = AgentRuntime(llm_client=Client([]), store=store)
+    start = now() - timedelta(minutes=2)
+    prior = UserMessage("dm", "guest", "牌友甲", "我带一个朋友，两个人", message_id="same-goal", sent_at=start)
+    task = runtime.task_context_manager.prepare(prior, trace_id="prior").context
+    store.append_user_turn(prior, "prior")
+    with using_clock(lambda: start + timedelta(seconds=1)):
+        store.append_assistant_turn("dm", "你们两个人，打杭麻的话我帮你组一桌？", "offer",
+            metadata={"delivery_status": "delivered", "task_context_id": task.task_context_id})
+    current = UserMessage("dm", "guest", "牌友甲", "可以，杭麻无烟。", message_id="accept")
+    trace = InMemoryTraceRecorder()
+    outcome = check_creation_authorization(store, authorizer, proposed, current, trace_id="party",
+        step_index=1, timeout_seconds=1, trace_recorder=trace)
+    assert outcome == ("create" if permitted else "party_seats_unconfirmed")
+    payload = json.loads(authorizer.calls[0][-1]["content"])
+    assert payload["proposed_initial_seats"] == {"occupied_seats": 2, "requester_seat_count": 1}
+    assert "friend" not in authorizer.calls[0][-1]["content"]
+
+
+def test_creation_authorization_cache_cannot_reuse_one_seat_decision_for_four(store):
+    """同一来话从一席变为四席，必须核对改后的拟占席数。"""
+    tool = _create()
+    authorizer = Client([{"scope": "create", "customer_ref": 1, "shop_offer_ref": None}] * 2)
+    trace = InMemoryTraceRecorder()
+    current = UserMessage("dm", "guest", "牌友甲", "帮我凑张四人桌。", message_id="cache-scope")
+    seats = []
+    for count in (1, 4, 4):
+        tool["arguments"]["known_players"][0]["seat_count"] = count
+        seats.append(check_creation_authorization(store, authorizer, ToolCall(**tool), current,
+            trace_id=f"cache-{len(seats)}", step_index=1, timeout_seconds=1, trace_recorder=trace))
+    assert seats == ["create", "party_seats_unconfirmed", "party_seats_unconfirmed"]
+    assert len(authorizer.calls) == 2
+
+
+
+def test_private_create_cannot_write_multiple_seats_when_no_authorizer_is_configured(store):
+    """运行时应拦截未经核验的多人占席，即使当前主模型能提出合法参数。"""
+    tool = _create()
+    tool["arguments"]["known_players"][0]["seat_count"] = 2
+    planner = Client([_action(tool=tool, status="needs_tool"), _action(reply="你这边几个人？")])
+    result = AgentRuntime(llm_client=planner, store=store).handle_user_message(
+        UserMessage("dm", "guest", "牌友甲", "帮我凑一桌杭麻。", message_id="unavailable-authorizer"),
+    )
+    rejected, = result.tool_results
+    assert not rejected.called and not rejected.allowed and not rejected.state_transitions
+    assert rejected.result["validation_error"]["code"] == "create_game_party_seats_unconfirmed"
+    assert not store.games
+
+
+def test_creation_authorization_passes_custom_profile_game_type_and_cap_score(store):
+    """自定义非内置门店玩法的唯一画像和封顶字段也应透传给独立建局核验器。"""
+    store.upsert_customer(CustomerProfile(
+        customer_id="guest",
+        display_name="常客",
+        preferred_games=["club_custom_mahjong"],
+        preferred_stakes=["1", "2"],
+        smoke_preference="any",
+    ))
+    tool = _create()
+    tool["arguments"]["requirement"] = {
+        "game_type": "club_custom_mahjong",
+        "stake": "1",
+        "cap_score": 256,
+        "smoke_preference": "any",
+        "start_time_kind": "asap_when_full",
+    }
+    authorizer = Client([{"scope": "create", "customer_ref": 1, "shop_offer_ref": None}])
+    current = UserMessage("dm", "guest", "常客", "我一个人，人齐开，烟不限，1-256都行，帮我组一桌", message_id="custom-profile")
+    trace = InMemoryTraceRecorder()
+    outcome = check_creation_authorization(
+        store, authorizer, ToolCall(**tool), current,
+        trace_id="custom-profile-trace", step_index=1, timeout_seconds=1, trace_recorder=trace,
+        require_gameplay_evidence=True,
+    )
+    assert outcome == "create"
+    payload = json.loads(authorizer.calls[0][-1]["content"])
+    assert payload["profile_game_type"] == "club_custom_mahjong"
+    assert payload["proposed_table"]["cap_score"] == 256
+    assert "gameplay_evidence_required" not in payload

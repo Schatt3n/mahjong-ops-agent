@@ -29,6 +29,8 @@ from eval_product_contracts import (  # noqa: E402
 
 DEFAULT_DATASET_PATH = ROOT / "eval" / "golden" / "real_owner_chat_golden.jsonl"
 CALLBACK_DATASET_PATH = DEFAULT_DATASET_PATH.with_name("real_owner_chat_finite_callback_golden.jsonl")
+NOVEMBER_OWNER_DATASET_PATH = DEFAULT_DATASET_PATH.with_name("real_owner_chat_20261127_golden.jsonl")
+DURATION_PHASES_DATASET_PATH = DEFAULT_DATASET_PATH.with_name("real_owner_chat_duration_phases_20261206_golden.jsonl")
 LIVE_EVAL_SCRIPT = ROOT / "scripts" / "run_real_owner_chat_live_eval.py"
 DEFAULT_TIMELINE_PATH = ROOT / "eval" / "golden" / "real_owner_chat_timeline_20260705_20260718.json"
 DEFAULT_TIMELINE_PATHS = tuple(sorted((ROOT / "eval" / "golden").glob("real_owner_chat_timeline_*.json")))
@@ -74,6 +76,8 @@ def read_default_records() -> list[dict[str, Any]]:
     return [
         *read_jsonl(DEFAULT_DATASET_PATH),
         *read_jsonl(CALLBACK_DATASET_PATH),
+        *read_jsonl(NOVEMBER_OWNER_DATASET_PATH),
+        *read_jsonl(DURATION_PHASES_DATASET_PATH),
         *(read_json_document(path) for path in DEFAULT_TIMELINE_PATHS),
     ]
 
@@ -274,7 +278,15 @@ def resolve_hard_assertion_snapshots(records: list[dict[str, Any]], *, apply_cur
     if errors:
         raise ValueError("; ".join(errors))
     from eval_topic_policy import apply_topic_policy_to_hard_snapshot
-    return {key: apply_topic_policy_to_hard_snapshot(value, key[1]) for key, value in snapshots.items()} if apply_current_topic_policy else snapshots
+    from eval_refactor_20261206_policy import apply_refactor_20261206_to_hard_snapshot
+    return (
+        {
+            key: apply_refactor_20261206_to_hard_snapshot(apply_topic_policy_to_hard_snapshot(value, key[1]), key[1])
+            for key, value in snapshots.items()
+        }
+        if apply_current_topic_policy
+        else snapshots
+    )
 
 
 def _validate_current_hard_assertion_snapshots(snapshots: dict[tuple[str, str], dict[str, Any]]) -> list[str]:
@@ -880,7 +892,9 @@ def main(argv: list[str] | None = None) -> int:
         "dataset": (
             str(args.dataset)
             if args.dataset
-            else [str(DEFAULT_DATASET_PATH), str(CALLBACK_DATASET_PATH), *(str(path) for path in DEFAULT_TIMELINE_PATHS)]
+            else [str(DEFAULT_DATASET_PATH), str(CALLBACK_DATASET_PATH), str(NOVEMBER_OWNER_DATASET_PATH),
+                  str(DURATION_PHASES_DATASET_PATH),
+                  *(str(path) for path in DEFAULT_TIMELINE_PATHS)]
         ),
         "record_count": len(records),
         "error_count": len(errors),

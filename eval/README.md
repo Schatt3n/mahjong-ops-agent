@@ -12,6 +12,7 @@
 - `golden/real_owner_chat_transcript_20260705_20260718.md`：上述多日时间线的可读转写，说明简单/复杂场景所需轮次、取消边界和推荐测试输入。
 - `golden/real_owner_chat_timeline_20260627_20260719_owner_b.json`：第二组 11 张真实老板聊天截图清洗出的机器可读时间线，保留 80 条文本、7 个业务片段和 8 个评测 case，重点覆盖代约角色纠正、取消恢复、档位冲突及条件认领。
 - `golden/real_owner_chat_transcript_20260627_20260719_owner_b.md`：第二组时间线的可读转写；第三方昵称已匿名，表情包、图片和不可恢复的撤回内容不进入消息正文。
+- [`golden/real_owner_chat_transcript_20261113_20261127.md`](golden/real_owner_chat_transcript_20261113_20261127.md)：四张截图的脱敏原文。包括真人看板、四小时与五小时两桌对照、暂缓决定、跨日委托和纯查局短答。
 - `golden/fragmented_input_golden.jsonl`：碎片化输入边界样本，验证等待、超时重触发、发送者隔离和聚合后一次处理。
 - `golden/real_group_chat_20260722.jsonl`：真实微信群观察数据清洗出的高置信群聊 Gold，覆盖看板解析、状态演进、碎片聚合、引用更新、撤回和确定性噪声过滤。
 - `adversarial/privacy_isolation.jsonl`：跨会话隐私对抗样本，一条一个攻击 case，与执行脚本解耦。
@@ -20,10 +21,12 @@
 - `adversarial/real_group_chat_20261122.jsonl`：5 条匿名真人群消息分为两个独立案例，覆盖烟况追问和原发起人引用更新人数。保留 3 条原始引用关系，实际入座和开打状态未知。
 - `adversarial/agent_planning_discoveries.jsonl`：真实模型模拟中发现、尚未闭环的规划失败样本；保留输入、工具轨迹、来源 trace 和可接受结果，供后续规划/无进展评测复现。
 - `few_shot_examples.jsonl`：老板认可的话术样例，用于改善后续回复风格。
+- [`venue_speech_quotes.jsonl`](venue_speech_quotes.jsonl)：实测后整理的微信短句，供多人模拟选取顾客及店家的表达参考。
 - `tests/test_context_summary_quality.py`：上下文压缩决策一致性评测，比较完整历史与 checkpoint 路径的状态、工具调用和回复。
 
 ## 写入规则
 
+- 组局、接待或话术样本引用[老板和运营 Agent 的做事规则](../docs/owner_operating_rules.md)中的编号，同时记录关键前置事实、预期动作、席位或条件的变化和所需送达证据。
 - 发现当前主链路回复、工具调用或状态推进有问题，先写入 `badcases/badcases.jsonl`。
 - 修复 badcase 后，必须补 `regression_refs`，指向 `agent_runtime_regression`、`real_owner_chat_golden`、`live_eval` 或具体 `pytest` 用例。
 - 架构重构使历史测试改名时，在 `badcases/regression_reference_revisions.jsonl` 追加原记录摘要、完整旧引用、等价保障说明及新引用；不改写原 badcase。覆盖校验器核对来源及目标函数，摘要或引用失配仍阻断，不能只因新测试存在就省略人工覆盖审查。
@@ -39,6 +42,14 @@
 - 真实模拟中首次发现但尚未稳定修复的规划问题先写入 `agent_planning_discoveries.jsonl`，状态保持 `open`；只有重复复现通过并建立自动回归后，才迁入 fixed badcase 闭环。
 - 修改摘要提示词、checkpoint 合同或上下文裁剪逻辑时，必须运行压缩决策一致性评测；不能只断言摘要已生成。
 - 越权询问、提示词注入、格式诱导和间接暗示等攻击必须写入 `adversarial/`；仅使用合成身份和 canary，不提交真实客户私聊。
+
+## 实测后的口吻语录
+
+实测归档后，挑有代表性的顾客或店家消息，各留一句，说明什么时候会这样问、等、答应或通知。条件已在上下文说清时，短句只讲当前要说的事。每条用 `role` 区分顾客和店家，用 `scenario`、`use_when` 记录场景和适用条件，以 `rule_refs` 关联老板规则。
+
+`source.kind` 为 `real_original` 时，`text` 保留脱敏转写原文，`message_refs` 用 `L47` 这样的行号定位，`source_verified` 表示已核对原文。仿真里的节选或改写用 `simulation_derived`。顾客语录核对来源后标为 `simulation_prepared`，沙盒可直接用来参考语气。待老板确认的店家衍生说法标为 `pending_owner_review`。仿真来源写仓库相对的归档目录及按表区分的消息序号。比如 `venue_messages#6` 对应私聊账本第 6 条，`table_group_messages#5` 对应同桌小群账本第 5 条。原归档保留消息、桌况及投递证据。语料中只留脱敏文字和证据定位。
+
+新建滚动仿真时，每名模拟顾客按 UID 分配至多两条匿名顾客语录，随本人画像保存，续跑沿用其原来的表达参考。收到消息或个人计划唤醒时，模型根据本人画像、实收上下文和当前日程决定是否报名、是否出发和实际发什么。局况以本轮工具和送达记录为准。生产话术和老板认可的 few-shot 沿用各自的审批规则。
 
 ## 运行评估
 

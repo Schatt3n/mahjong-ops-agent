@@ -191,7 +191,9 @@ def test_empty_query_offer_review_receives_contextual_reporting_without_fixed_re
     assert payload['turn_tool_evidence'][0]['result']['customer_reply_contract']['evidence_scope']['supports_narrower_empty_claim'] is True
     effective_contract=json.dumps({'query':query.result['customer_reply_contract'],
         'fidelity':payload['semantic_fidelity_contract'],
-        'main_prompt':(root/'src/mahjong_agent_runtime/prompts/agent_runtime_system.md').read_text(),
+        'main_prompt':AgentContextBuilder(store, ToolGateway(store)).build(
+            message, trace_id="inspect-effective-inquiry-contract",
+        ).messages[0]["content"],
         'review_prompt':(root/'src/mahjong_agent_runtime/prompts/agent_runtime_reply_self_review.md').read_text()},ensure_ascii=False)
     for forced_order in ('First answer the current inquiry','仍先回答实际检索事实，再问','先如实回答真实查询已证明的事实，再问',
                          'do not omit the known query result merely because seat count or precise time'):

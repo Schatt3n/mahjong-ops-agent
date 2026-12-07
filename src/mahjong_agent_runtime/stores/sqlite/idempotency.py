@@ -89,16 +89,20 @@ class SQLiteIdempotencyStoreMixin:
         if not key:
             return
         with self._lock, self._connection:
-            self._connection.execute(
-                """
-                INSERT INTO runtime_idempotency_ledger(idempotency_key, payload, created_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(idempotency_key) DO UPDATE SET
-                    payload=excluded.payload,
-                    created_at=excluded.created_at
-                """,
-                (key, _dumps(result.to_dict()), _now_iso()),
-            )
+            self._remember_result_in_transaction(key, result)
+
+    def _remember_result_in_transaction(self, key: str, result: ToolResult) -> None:
+        """由持有外层写事务的领域操作保存回执，避免席位和幂等记录分开提交。"""
+        self._connection.execute(
+            """
+            INSERT INTO runtime_idempotency_ledger(idempotency_key, payload, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(idempotency_key) DO UPDATE SET
+                payload=excluded.payload,
+                created_at=excluded.created_at
+            """,
+            (key, _dumps(result.to_dict()), _now_iso()),
+        )
 
     def idempotent_message_result(self, message_id: str | None) -> AgentRuntimeResult | None:
         if not message_id:

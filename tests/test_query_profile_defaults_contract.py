@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
-from mahjong_agent_runtime import CustomerProfile, InMemoryAgentStore, ToolCall, ToolGateway
+from mahjong_agent_runtime import AgentContextBuilder, CustomerProfile, InMemoryAgentStore, ToolCall, ToolGateway, UserMessage
+from mahjong_agent_runtime.domains.context_builders.builder import read_main_agent_system_contract
 from mahjong_agent_runtime.domains.context_builders.contracts import planning_contract
 from mahjong_agent_runtime.domains.query_contract import game_query_strategy_contract
 from mahjong_agent_runtime.domains.tools.validation import validate_schema
-
-ROOT = Path(__file__).resolve().parents[1]
-
 
 def query_spec(gateway):
     return next(spec for spec in gateway.tool_specs_for_prompt() if spec["name"] == "search_current_games")
@@ -76,13 +72,21 @@ def test_query_parameter_guidance_separates_scope_defaults_time_kind_and_authori
 
 
 def test_system_reuses_query_defaults_without_promoting_them_to_user_confirmation():
-    prompt = (ROOT / "src/mahjong_agent_runtime/prompts/agent_runtime_system.md").read_text()
-    assert "须作为默认实际写入 requirement.game_type" in prompt
-    assert "不能只在已知事实或计划里参考而省参数" in prompt
-    assert "默认召回不冒充客户本轮明确确认" in prompt
-    assert "检索本身不授权写入" in prompt
-    assert "本次新改玩法优先于长期默认" in prompt
-    assert "浏览全店不追加个人画像过滤，定向盘点保留其显式限制" in prompt
-    assert "未实际提交的玩法过滤不能靠后续 known_facts 补成已查条件" in prompt
-    assert "画像单一可靠玩法可承接一般约局" not in prompt
-    assert "默认偏好与召回参考" not in prompt
+    store = InMemoryAgentStore()
+    store.upsert_customer(CustomerProfile(customer_id="customer", display_name="顾客",
+                                         preferred_games=["hangzhou_mahjong"]))
+    message = UserMessage(conversation_id="query-default", sender_id="customer", sender_name="顾客",
+                          text="帮我看有没有合适的局。", message_id="query-default-input")
+    built = AgentContextBuilder(store, ToolGateway(store)).build(message, trace_id="query-default")
+    contract = read_main_agent_system_contract(built.messages[0])
+    planning = contract["planning_contract"]
+    hints = planning["tool_selection_hints"]["known_fact_retention"]
+    assert "唯一可靠画像玩法默认须实际写入 requirement.game_type" in hints
+    assert "本次新改优先" in hints and "盘点按其显式范围" in hints
+    strategy = planning["game_query_strategy_contract"]
+    assert "不擅自追加个人过滤" in strategy["known_fact_reuse"]
+    assert "实际提交条件" in strategy["evidence_boundary"]
+    assert "不能声称已经适配" in strategy["evidence_boundary"]
+    assert "不授权建局、占座、招募或外发" in strategy["side_effect_boundary"]
+    assert built.payload["sender_profile"]["preferred_games"] == ["hangzhou_mahjong"]
+    assert not built.payload["explicit_task_facts"]["facts"]

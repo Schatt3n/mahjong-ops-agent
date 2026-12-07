@@ -180,8 +180,9 @@ def main():
         reports.append(result)
         if managed and result['status'] != 'passed':
             break
-    status = ('blocked' if managed and reports[-1]['status'] == 'blocked'
-              else 'passed' if all(r['status']=='passed' for r in reports) else 'failed')
+    status = ('blocked' if reports and reports[-1]['status'] == 'blocked'
+              and all(r['status'] == 'passed' for r in reports[:-1])
+              else 'passed' if all(r['status'] == 'passed' for r in reports) else 'failed')
     payload={'status':status,'execution_scope':'controlled_empty_pool_semantic_calibration',
         'dataset_sha256':hashlib.sha256(DATASET.read_bytes()).hexdigest(),'reports':reports}
     path=args.work_dir/'report.json';write_json(path, payload)

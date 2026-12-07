@@ -28,6 +28,8 @@ _CASE_RULES = {
 }
 _HANDLED = {"completed", "waiting_user", "waiting_tool"}
 _CONFIRMED = {"confirmed", "joined", "accepted", "arrived"}
+_RAIN_WITHDRAWAL_QUOTE = "今晚那桌把我那位让了吧"
+_RAIN_WITHDRAWAL_MESSAGE = f"外面暴雨我过不去了，{_RAIN_WITHDRAWAL_QUOTE}"
 
 
 def _declined_invite_in_current_turn(turn: dict[str, Any], game_id: str, draft_id: str) -> bool:
@@ -332,7 +334,7 @@ class DisturbanceFixtureActor:
         case = data["events"][-1]["kind"]
         details = data["events"][-1]["details"]
         text = {
-            "rain": "外面暴雨我过不去了，今晚那桌把我那位让了吧",
+            "rain": _RAIN_WITHDRAWAL_MESSAGE,
             "traffic": "路上堵死了，可能要晚十来分钟",
             "long_commute": "我离你那有点远，能等半个钟头吗？",
             "out_of_town": "我还在外地，今天不回，打不了",
@@ -362,3 +364,23 @@ class DisturbanceFixtureAgent(VenueFixtureAgent):
         return _reply({"rain": "好，那就先把你这位放出来。", "out_of_town": "好，回来再约。",
             "traffic": "知道了，我先问下另外几个人。", "long_commute": "好，我问下他们能不能等。",
             "repeat_visit": "三点还有个现成的，想打吗？"}[case], status="waiting_user" if case == "repeat_visit" else "completed")
+
+
+class DisturbanceFixtureWithdrawalReview:
+    """离线仅给暴雨案例的明确本人退席提供两次结构化证据。"""
+
+    def complete(self, messages, *, trace_id: str, timeout_seconds: float) -> str:
+        """检查确切的顾客原话和唯一已占的一席，其他请求保留默认原席。"""
+        payload = json.loads(messages[-1]["content"])
+        current = next(row for row in payload["conversation"] if row.get("current"))
+        tables = payload["booked_tables"]
+        exact = (current["text"] == _RAIN_WITHDRAWAL_MESSAGE and len(tables) == 1
+                 and tables[0]["ref"] == payload["target_table_ref"] and tables[0]["seats_to_release"] == 1)
+        if "proposed_quote" in payload:
+            if exact and payload["proposed_quote"] == _RAIN_WITHDRAWAL_QUOTE:
+                return json.dumps({"verdict": "release", "quote": _RAIN_WITHDRAWAL_QUOTE}, ensure_ascii=False)
+            return '{"verdict":"retain","quote":null}'
+        if exact:
+            return json.dumps({"scope": "withdraw", "customer_ref": current["ref"],
+                               "table_ref": tables[0]["ref"], "quote": _RAIN_WITHDRAWAL_QUOTE}, ensure_ascii=False)
+        return '{"scope":"unconfirmed","customer_ref":null,"table_ref":null,"quote":null}'

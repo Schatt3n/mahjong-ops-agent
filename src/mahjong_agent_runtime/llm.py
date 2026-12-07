@@ -675,10 +675,13 @@ class OpenAICompatibleAgentClient:
         fallback = fallback_client_from_env(config)
         return cls(config=config, fallback_client=fallback)
 
-    def complete(self, messages: list[dict[str, str]], *, trace_id: str, timeout_seconds: float) -> str:
-        """保持原调用、重试与返回文本语义，仅把允许列表诊断绑定到单次结果或异常。"""
+    def complete(
+        self, messages: list[dict[str, str]], *, trace_id: str, timeout_seconds: float,
+        reserve_retry_time: bool = True,
+    ) -> str:
+        """发起有界调用。由上游单独预留重投窗口时，HTTP 首请求可以使用整个当前时段。"""
         return self._complete(messages, trace_id=trace_id, timeout_seconds=timeout_seconds,
-                              attempts=max(1, self.config.retry_attempts))
+                              attempts=max(1, self.config.retry_attempts), reserve_retry_time=reserve_retry_time)
 
     def complete_once(self, messages: list[dict[str, str]], *, trace_id: str, timeout_seconds: float) -> str:
         """给已经预留时限的恢复调用一次完整的主路由网络尝试，共用并发和凭证约束。"""
@@ -687,7 +690,7 @@ class OpenAICompatibleAgentClient:
 
     def _complete(
         self, messages: list[dict[str, str]], *, trace_id: str, timeout_seconds: float, attempts: int,
-        use_fallback: bool = True,
+        use_fallback: bool = True, reserve_retry_time: bool = True,
     ) -> str:
         """在已选路由策略下保留相同的调用级预算、并发门禁和诊断合同。"""
         started = time.perf_counter()
@@ -731,6 +734,7 @@ class OpenAICompatibleAgentClient:
                 deadline=deadline,
                 diagnostics=diagnostics,
                 attempts=attempts,
+                reserve_retry_time=reserve_retry_time,
             )
             diagnostics["total_elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
             return LLMCompletionText(content, diagnostics)
@@ -771,6 +775,7 @@ class OpenAICompatibleAgentClient:
         deadline: float,
         diagnostics: dict[str, Any],
         attempts: int,
+        reserve_retry_time: bool,
     ) -> str:
         """在启动重试循环前应用提供方背压。
 
@@ -809,7 +814,8 @@ class OpenAICompatibleAgentClient:
                 diagnostics["failure_reason"] = "provider_slot_timeout"
                 raise RuntimeError("LLM request timed out while waiting for a provider slot")
             return self._complete_with_retry(messages, trace_id=trace_id, deadline=deadline,
-                                             diagnostics=diagnostics, attempts=attempts)
+                                             diagnostics=diagnostics, attempts=attempts,
+                                             reserve_retry_time=reserve_retry_time)
         finally:
             with self._concurrency_metrics_lock:
                 self._active_provider_requests -= 1
@@ -892,16 +898,17 @@ class OpenAICompatibleAgentClient:
         deadline: float,
         diagnostics: dict[str, Any],
         attempts: int,
+        reserve_retry_time: bool,
     ) -> str:
         """在同一总超时和次数预算内重试传输失败，完整返回后不替业务判断重跑模型。"""
         endpoint, payload = self.config._request_payload(messages)
         api_protocol = self.config.api_protocol
         diagnostics["request"] = self.config.request_diagnostics(payload)
         last_error: Exception | None = None
-        # 总期限先为重试预留空间；显式attempt_timeout是上限，不能覆盖该预留。
-        # 例如60秒配置遇到45秒调用仍最多给首轮22.5秒；显式10秒则保持10秒上限。
-        # 重试次数仍是上限，快速失败可继续尝试；单次模式无需预留，允许使用剩余额度。
-        attempt_cap = max(0.0, deadline - self.monotonic_fn()) / min(2, attempts)
+        # 常规调用给第二次尝试保留时间。上游已分配重投窗口时，首请求使用整个当前时段；
+        # 快速失败且仍有时间则按原配置重试，显式单次超时仍是上限。
+        attempt_time_divisor = min(2, attempts) if reserve_retry_time else 1
+        attempt_cap = max(0.0, deadline - self.monotonic_fn()) / attempt_time_divisor
         if self.config.attempt_timeout_seconds is not None:
             attempt_cap = min(attempt_cap, self.config.attempt_timeout_seconds)
         headers = {

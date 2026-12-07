@@ -363,7 +363,7 @@ def test_due_internal_event_reenters_main_agent_and_creates_candidate_draft(monk
                                 {
                                     "customer_id": "candidate_a",
                                     "display_name": "候选人A",
-                                    "message_text": "明天下午一点，0.5无烟，打吗？",
+                                    "message_text": "明天下午一点，0.5无烟，打4小时，来吗？",
                                 }
                             ],
                         },
@@ -404,7 +404,124 @@ def test_due_internal_event_reenters_main_agent_and_creates_candidate_draft(monk
     assert len(store.invite_drafts) == 1
     draft = next(iter(store.invite_drafts.values()))
     assert draft.customer_id == "candidate_a"
-    assert draft.message_text == "明天下午一点，0.5无烟，打吗？"
+    assert draft.message_text == "明天下午一点，0.5无烟，打4小时，来吗？"
     assistant_turn = store.recent_turns(game.conversation_id, 1)[0]
     assert assistant_turn.metadata["internal_event"] is True
     assert assistant_turn.metadata["delivery_mode"] == "internal_only"
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_scheduled_create_game_preserves_recruitment_policy_in_compacted_tool_feedback(kind: str, tmp_path) -> None:
+    """未来定时局建局回执经工具结果压缩后，仍须保留 recruitment_policy 及暂不找人指令。"""
+    from mahjong_agent_runtime import ToolCall, ToolGateway
+    from mahjong_agent_runtime.domains.context_builders.tool_results import compact_tool_result_dict
+
+    store = _store(kind, tmp_path)
+    start_at = now() + timedelta(hours=8)
+    gateway = ToolGateway(store)
+    result = gateway.execute(
+        ToolCall(
+            name="create_game",
+            arguments={
+                "organizer_id": "customer_a",
+                "organizer_name": "客户A",
+                "requirement": {
+                    "game_type": "national_standard_mahjong",
+                    "stake": "1",
+                    "smoke_preference": "no_smoking",
+                    "start_time_kind": "scheduled",
+                    "planned_start_at": start_at.isoformat(),
+                },
+                "known_players": [{"customer_id": "customer_a", "display_name": "客户A", "seat_count": 1}],
+            },
+        ),
+        trace_id="trace_sched_compact",
+        conversation_id="conv_sched_compact",
+        sender_id="customer_a",
+        sender_name="客户A",
+        step_index=1,
+    )
+    assert result.called and result.allowed, result.error
+    compacted = compact_tool_result_dict(result.to_dict())
+    assert compacted["result"]["recruitment_policy"]["status"] == "scheduled"
+    assert "Do not call search_customers" in compacted["result"]["continuation"]["instruction"]
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_update_game_requirement_accepts_structured_max_duration_hours(kind: str, tmp_path) -> None:
+    """更新组局条件工具应支持结构化 max_duration_hours 并持久化到牌局需求。"""
+    from mahjong_agent_runtime import ToolCall, ToolGateway
+
+    store = _store(kind, tmp_path)
+    game = _create_future_game(store, now() + timedelta(hours=8), conversation_id="conv_patch_dur")
+    gateway = ToolGateway(store)
+    result = gateway.execute(
+        ToolCall(
+            name="update_game_requirement",
+            arguments={
+                "game_id": game.game_id,
+                "requirement_patch": {"max_duration_hours": 4},
+                "reason": "客户补充本桌最多打四小时",
+            },
+        ),
+        trace_id="trace_patch_dur",
+        conversation_id="conv_patch_dur",
+        sender_id=game.organizer_id,
+        sender_name=game.organizer_name,
+        step_index=1,
+    )
+    assert result.called and result.allowed, result.error
+    assert store.require_game(game.game_id).requirement["max_duration_hours"] == 4
+
+
+def test_review_commitment_evidence_includes_scheduled_recruitment_task(tmp_path) -> None:
+    """create_game 落库的 scheduled_recruitment 持久任务应投影为审查依据，避免误拒“到时帮你凑”。"""
+    from mahjong_agent_runtime import ToolCall, ToolGateway
+    from mahjong_agent_runtime.customer_visible_review import (
+        _active_commitment_evidence,
+        _follow_up_commitment_violations,
+    )
+
+    store = _store("sqlite", tmp_path)
+    start_at = now() + timedelta(hours=24)
+    gateway = ToolGateway(store)
+    result = gateway.execute(
+        ToolCall(
+            name="create_game",
+            arguments={
+                "organizer_id": "requester",
+                "organizer_name": "周岚",
+                "requirement": {
+                    "game_type": "national_standard_mahjong",
+                    "stake": "1",
+                    "smoke_preference": "no_smoking",
+                    "start_time_kind": "scheduled",
+                    "planned_start_at": start_at.isoformat(),
+                },
+                "known_players": [{"customer_id": "requester", "display_name": "周岚", "seat_count": 1}],
+            },
+        ),
+        trace_id="trace_sched_review_ev",
+        conversation_id="conv_sched_review_ev",
+        sender_id="requester",
+        sender_name="周岚",
+        step_index=1,
+    )
+    assert result.called and result.allowed, result.error
+    game_id = result.result["game"]["game_id"]
+    msg = UserMessage(
+        conversation_id="conv_sched_review_ev",
+        sender_id="requester",
+        sender_name="周岚",
+        text="帮我找明天下午两点国标1块无烟的，我一个人。",
+        message_id="msg_sched_review_ev",
+    )
+    evidence = _active_commitment_evidence({}, msg, [], [result.to_dict()])
+    expected_ref = f"game:{game_id}:scheduled_recruitment"
+    assert any(item["ref"] == expected_ref and item["kind"] == "finite_recheck" for item in evidence)
+    violations = _follow_up_commitment_violations(
+        "没找到现成的，登记好了：明天下午两点国标1块无烟，还差3位，到时我帮你凑。",
+        [{"quote": "到时我帮你凑", "kind": "finite_recheck", "arrangement_ref": expected_ref}],
+        evidence,
+    )
+    assert violations == []

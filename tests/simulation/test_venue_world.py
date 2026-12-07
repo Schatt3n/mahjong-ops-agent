@@ -7,7 +7,7 @@ import pytest
 from mahjong_agent_runtime.models import DEFAULT_TZ
 
 from .venue_actors import ActorContext, generate_personas
-from .venue_world import VenueWorld
+from .venue_world import DayAvailability, VenueWorld
 
 
 def _at(day: int, hour: int, minute: int = 0) -> datetime:
@@ -84,6 +84,46 @@ def test_overtime_deadline_combines_with_traffic_and_never_reopens_a_blocked_jou
     blocked = world.apply_work_overtime(rain, busy_until=busy_until)
     assert not blocked["can_arrive"] and "earliest_arrival" not in blocked
 
+
+
+def test_confirmed_arrival_uses_actual_receipt_and_does_not_book_a_trip(monkeypatch):
+    """复现早收开场回执的19分钟通勤。普通聊天仍以当前时刻估计。"""
+    world = VenueWorld(17, _at(27, 17))
+    person = generate_personas(42, count=1)[0]
+    day = DayAvailability("rest_day", "near_store", 19, _at(27, 9), _at(27, 23, 30))
+    monkeypatch.setattr(VenueWorld, "availability", lambda self, actor, *, at: day)
+    check_in, received = _at(27, 18, 32), _at(27, 17, 34)
+    ordinary = world.role_event(person, "session_open", check_in)["details"]
+    assert ordinary["earliest_arrival"] == _at(27, 18, 51).isoformat()
+    planned = world.arrival_after_receipt(person, at=check_in, receipt_at=received, travel_change=None)
+    assert planned["earliest_arrival"] == _at(27, 17, 53).isoformat()
+    assert planned["participation_receipt_at"] == received.isoformat() and planned["can_arrive"]
+    assert set(planned) == set(ordinary) | {"participation_receipt_at"}
+    late = world.arrival_after_receipt(person, at=check_in, receipt_at=_at(27, 18, 30), travel_change=None)
+    assert late["can_arrive"] and late["earliest_arrival"] == _at(27, 18, 49).isoformat()
+    with pytest.raises(ValueError, match="未来收件"):
+        world.arrival_after_receipt(person, at=check_in, receipt_at=_at(27, 18, 33), travel_change=None)
+
+
+def test_confirmed_arrival_keeps_traffic_rain_and_overtime_limits(monkeypatch):
+    """真正的堵车、加班和停行都能使提前收到确认的人无法按时签到。"""
+    world = VenueWorld(17, _at(27, 17))
+    person = generate_personas(42, count=1)[0]
+    day = DayAvailability("day_shift", "near_store", 19, _at(27, 18, 20), _at(27, 23, 30))
+    monkeypatch.setattr(VenueWorld, "availability", lambda self, actor, *, at: day)
+    check_in, received = _at(27, 18, 32), _at(27, 17, 34)
+    ordinary = world.arrival_after_receipt(person, at=check_in, receipt_at=received, travel_change=None)
+    assert ordinary["earliest_arrival"] == _at(27, 18, 39).isoformat()
+    traffic = world.role_event(person, "traffic", _at(27, 18, 21), scheduled_start=_at(27, 18, 40))["details"]
+    delayed = world.arrival_after_receipt(person, at=check_in, receipt_at=received, travel_change=traffic)
+    assert delayed["earliest_arrival"] == traffic["earliest_arrival"]
+    assert "scheduled_start" not in delayed and "delay_minutes" not in delayed
+    overtime = world.apply_work_overtime(delayed, busy_until=_at(27, 19))
+    assert overtime["earliest_arrival"] == _at(27, 19, 19).isoformat()
+    for kind in ("rain", "out_of_town"):
+        change = world.role_event(person, kind, _at(27, 18, 21))["details"]
+        blocked = world.arrival_after_receipt(person, at=check_in, receipt_at=received, travel_change=change)
+        assert not blocked["can_arrive"] and "earliest_arrival" not in blocked
 
 def test_repeat_visit_only_includes_own_morning_history_and_visible_invite():
     """顾客可见自己的上午经历，仍由实际送达的邀请触发外地顾客。"""
