@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import base64
 import html
 import hashlib
 import hmac
@@ -201,6 +202,11 @@ WECHAT_DISPLAY_QUOTE_PATTERN = re.compile(
 )
 
 MAX_REQUEST_BYTES = 1024 * 1024
+# 图片以 Base64 随精确会话和回执锚点提交，余量只用于该发送入口的 JSON 封装。
+WECHAT_MANUAL_IMAGE_MAX_BYTES = 5 * 1024 * 1024
+WECHAT_MANUAL_IMAGE_MAX_BASE64 = 4 * ((WECHAT_MANUAL_IMAGE_MAX_BYTES + 2) // 3)
+WECHAT_MANUAL_IMAGE_REQUEST_BYTES = WECHAT_MANUAL_IMAGE_MAX_BASE64 + 8192
+WECHAT_MANUAL_IMAGE_SIGNATURES = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
 MAX_CONCURRENT_REQUESTS = 8
 REQUESTS_PER_MINUTE = 120
 REQUEST_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
@@ -4334,7 +4340,7 @@ def request_local_json(path: str, *, payload: dict | None = None, timeout_second
     bridge_token = "" if outbound_token or path == "/health" else bridge_control_token()
     if not use_bridge and not outbound_token and path.partition("?")[0] in (
         "/deliver-ingress-reply", "/contacts/refresh", "/contact-policy", "/contact-policy/refresh",
-        "/permission-roster", "/group-permission", "/console-conversations", "/console-conversation",
+        "/permission-roster", "/group-permission", "/console-conversations", "/console-conversation", "/send-image",
     ):
         outbound_token = runtime_api_token()
     if outbound_token:
@@ -4361,7 +4367,7 @@ WECHATY_CONTROL_ACTIONS = {f"{WECHATY_CONTROL_PATH}/{name}": f"/{name}"
 
 def wechat_console_bridge(path: str, *, payload: dict | None = None, timeout_seconds: float = 5.0) -> tuple[dict, int]:
     """复用 Runtime 配置与令牌，只把预定操作和适配器状态交给控制台。"""
-    sending = path == "/send"
+    sending = path in {"/send", "/send-image"}
     try:
         return request_local_json(path, payload=payload, timeout_seconds=timeout_seconds), 200
     except HTTPError as error:
@@ -4371,7 +4377,14 @@ def wechat_console_bridge(path: str, *, payload: dict | None = None, timeout_sec
             body = {}
         finally:
             error.close()
-        reason = body.get("error") if isinstance(body, dict) else None
+        details = body if isinstance(body, dict) else {}
+        reason = details.get("error")
+        if path == "/send-image" and (
+            (error.code == 404 and reason in (None, "not found"))
+            or (error.code == 501 and details.get("code") == "wechat_image_send_unsupported")
+        ):
+            return {"ok": False, "error": "wechat_image_send_unsupported",
+                    "message": "当前微信适配器不支持发送图片。"}, 501
         if sending and error.code == 409:
             if reason == "send channel is disabled":
                 return {"ok": False, "error": "wechat_send_channel_disabled",
@@ -4730,20 +4743,49 @@ def wechat_console_set_group_permission(selection: dict) -> tuple[dict, int]:
     return {"ok": True, "item": item}, 200
 
 
-def send_wechat_console_text(runtime: AgentRuntime, payload: dict) -> tuple[dict, int]:
-    """手动发送固定到已确认会话；只用适配器的成功回执记录私聊上下文。"""
+def send_wechat_console_message(runtime: AgentRuntime, payload: object) -> tuple[dict, int]:
+    """将已确认的文字或单张图片发往原会话；私聊只记录有平台消息标识的成功回执。"""
     if not isinstance(payload, dict):
         return {"ok": False, "error": "invalid_wechat_send", "message": "请选择收件人并填写消息。"}, 400
     recipient = payload.get("recipient_id")
     kind = payload.get("kind")
     text = payload.get("text")
     request_id = payload.get("request_id")
+    has_image = "image" in payload
     if (not isinstance(recipient, str) or not 0 < len(recipient) <= 256
             or re.search(r"[\s\x00-\x1f\x7f]", recipient) or kind not in ("direct", "group")
-            or not isinstance(text, str) or not text.strip()
+            or (not has_image and (not isinstance(text, str) or not text.strip()))
             or not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", request_id)):
         return {"ok": False, "error": "invalid_wechat_send", "message": "请选择收件人并填写消息。"}, 400
-    if customer_visible_text_contract_violations(text):
+
+    bridge_content = {"text": text}
+    content_intent = text
+    if has_image:
+        if not (valid_wechat_group_id(recipient) if kind == "group" else valid_wechat_contact_id(recipient)):
+            return {"ok": False, "error": "invalid_wechat_send", "message": "请选择有效的微信收件人。"}, 400
+        image = payload["image"]
+        if (set(payload) - {"recipient_id", "kind", "request_id", "image", *BRIDGE_BINDING_FIELDS}
+                or not isinstance(image, dict) or set(image) != {"content_type", "content_base64"}
+                or not isinstance(image["content_type"], str) or not isinstance(image["content_base64"], str)):
+            return {"ok": False, "error": "invalid_wechat_image", "message": "每次请单独发送一张图片。"}, 400
+        content_type, encoded = image["content_type"], image["content_base64"]
+        if len(encoded) > WECHAT_MANUAL_IMAGE_MAX_BASE64:
+            return {"ok": False, "error": "wechat_image_too_large", "message": "图片最大支持 5 MiB。"}, 413
+        try:
+            content = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            return {"ok": False, "error": "invalid_wechat_image", "message": "无法读取图片，请重新粘贴。"}, 400
+        if len(content) > WECHAT_MANUAL_IMAGE_MAX_BYTES:
+            return {"ok": False, "error": "wechat_image_too_large", "message": "图片最大支持 5 MiB。"}, 413
+        if base64.b64encode(content).decode("ascii") != encoded:
+            return {"ok": False, "error": "invalid_wechat_image", "message": "无法读取图片，请重新粘贴。"}, 400
+        signature = WECHAT_MANUAL_IMAGE_SIGNATURES.get(content_type)
+        if signature is None or not content.startswith(signature):
+            return {"ok": False, "error": "unsupported_wechat_image", "message": "请粘贴 PNG 或 JPEG 图片。"}, 415
+        bridge_content = {"image": image}
+        # 锚点只保存图片摘要。原始内容只随本次鉴权请求送给适配器，不进入上下文或追踪。
+        content_intent = {"content_type": content_type, "sha256": hashlib.sha256(content).hexdigest()}
+    elif customer_visible_text_contract_violations(text):
         return {"ok": False, "error": "blocked_wechat_text", "message": "消息包含不允许外发的内容。"}, 422
 
     binding = {key: payload.get(key) for key in BRIDGE_BINDING_FIELDS if key in payload}
@@ -4754,12 +4796,12 @@ def send_wechat_console_text(runtime: AgentRuntime, payload: dict) -> tuple[dict
     if binding and not primary:
         return {"ok": False, "error": "bridge_primary_account_mismatch",
                 "message": "Runtime 和微信桥接必须配置同一个 MAHJONG_AGENT_WECHAT_ACCOUNT"}, 409
-    # 把正文与会话纳入幂等锚点，避免改稿后复用旧回执并把新正文写入上下文。
-    send_intent = json.dumps([request_id, kind, recipient, text, *binding.values()], ensure_ascii=True).encode("ascii")
+    # 把消息内容与会话纳入幂等锚点，避免改稿后沿用旧的发送结果。
+    send_intent = json.dumps([request_id, kind, recipient, content_intent, *binding.values()], ensure_ascii=True).encode("ascii")
     trace_id = f"trace_manual_wechat_{hashlib.sha256(send_intent).hexdigest()[:32]}"
     runtime.trace_recorder.record(trace_id, "manual_wechat_send_requested", {"target_type": kind, "thread_id": recipient})
-    result, status = wechat_console_bridge("/send", payload={
-        "to": recipient, "target_type": kind, "exact_target": True, "text": text, "source_trace_id": trace_id, **binding,
+    result, status = wechat_console_bridge("/send-image" if has_image else "/send", payload={
+        "to": recipient, "target_type": kind, "exact_target": True, "source_trace_id": trace_id, **bridge_content, **binding,
         **({"agent_wechat_primary_account": primary} if binding else {}),
     }, timeout_seconds=max(10, env_float("MAHJONG_AGENT_WECHAT_SEND_WAIT_SECONDS", 60) + 5))
     raw_state = result.get("state")
@@ -4769,13 +4811,14 @@ def send_wechat_console_text(runtime: AgentRuntime, payload: dict) -> tuple[dict
     receipt_revision = result.get("agent_wechat_revision")
     bound_receipt = bool(binding) and (receipt_account, receipt_revision) == tuple(binding.values())
     receipt_matches = bound_receipt or (not binding and not receipt_account and not receipt_revision)
-    accepted = (status == 200 and result.get("ok") is True and not result.get("suppressed")
-                and receipt_matches and received_id == recipient and (not native or raw_state == "accepted"))
-    context_recorded = False
     source_id = result.get("local_message_id") if native else result.get("message_id")
     server_id = result.get("server_message_id") if native else None
     source_id = source_id if isinstance(source_id, str) else ""
     server_id = server_id if isinstance(server_id, str) else ""
+    accepted = (status == 200 and result.get("ok") is True and not result.get("suppressed")
+                and receipt_matches and received_id == recipient and (not native or raw_state == "accepted")
+                and (not has_image or (native and bool(source_id or server_id))))
+    context_recorded = False
     if accepted and kind == "direct" and (source_id or server_id):
         sent_at = datetime.now(DEFAULT_TZ)
         if isinstance(result.get("message_created_at"), str):
@@ -4785,11 +4828,12 @@ def send_wechat_console_text(runtime: AgentRuntime, payload: dict) -> tuple[dict
                 pass
             if sent_at.tzinfo is None:
                 sent_at = sent_at.replace(tzinfo=DEFAULT_TZ)
-        sent_text = result.get("text") if not native else text
+        reply_text = "" if has_image else text
+        sent_text = result.get("text") if not native else reply_text
         try:
             persist_wechat_owner_reply(
                 runtime, channel="agent-wechat" if native else "wechaty", thread_id=recipient, source_id=source_id,
-                text=sent_text if isinstance(sent_text, str) else text, occurred_at=sent_at,
+                text=sent_text if isinstance(sent_text, str) else reply_text, occurred_at=sent_at,
                 trace_id=trace_id, server_id=server_id,
                 bridge_account=receipt_account if bound_receipt else "",
             )
@@ -6609,9 +6653,12 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._json({"error": "invalid_content_length"}, status=400)
             return
-        if length < 0 or length > MAX_REQUEST_BYTES:
+        image_capable = (urlparse(self.path).path == "/api/wechat/send"
+                         and self.headers.get_content_type() == "application/json")
+        request_limit = max(MAX_REQUEST_BYTES, WECHAT_MANUAL_IMAGE_REQUEST_BYTES) if image_capable else MAX_REQUEST_BYTES
+        if length < 0 or length > request_limit:
             self._json(
-                {"error": "request_too_large", "max_request_bytes": MAX_REQUEST_BYTES},
+                {"error": "request_too_large", "max_request_bytes": request_limit},
                 status=413,
             )
             return
@@ -6708,8 +6755,18 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
                         "message": "发送或切换开关需要微信桥接控制密钥。"}, status=403)
             return
         if parsed.path == "/api/wechat/send":
-            data, status = send_wechat_console_text(get_runtime(), self._read_json())
-            self._json(data, status=status)
+            payload = self._read_json()
+            # 额外的请求体空间只供图片使用；文字仍受原有配置约束。
+            image_request = isinstance(payload, dict) and "image" in payload
+            if image_request and self.headers.get_content_type() != "application/json":
+                self._json({"error": "wechat_image_json_required", "message": "发送图片需要 JSON 请求。"}, status=415)
+                return
+            request_limit = WECHAT_MANUAL_IMAGE_REQUEST_BYTES if image_request else MAX_REQUEST_BYTES
+            if int(self.headers.get("Content-Length") or "0") > request_limit:
+                self._json({"error": "request_too_large", "max_request_bytes": request_limit}, status=413)
+                return
+            data, status = send_wechat_console_message(get_runtime(), payload)
+            self._json(data, status=status, no_store=True)
             return
         if parsed.path in {"/api/wechat/send-channel", "/api/wechat/auto-send"}:
             payload = self._read_json()

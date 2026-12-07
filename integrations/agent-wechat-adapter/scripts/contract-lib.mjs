@@ -27,6 +27,8 @@ export const CRITICAL_PATHS = {
   '/v1/accounts/{a}/sends': ['post'],
   '/v1/accounts/{a}/sends/{id}': ['get'],
   '/v1/accounts/{a}/sends/by-idempotency-key': ['get'],
+  '/v1/accounts/{a}/uploads': ['post'],
+  '/v1/accounts/{a}/uploads/{id}': ['delete'],
   '/v1/accounts/{a}/contacts': ['get'],
   '/v1/accounts/{a}/contacts/{id}': ['get'],
   '/v1/accounts/{a}/contacts/{id}/refresh': ['post'],
@@ -56,7 +58,9 @@ export const CRITICAL_SCHEMAS = {
   MediaAsset: ['id', 'accountId', 'messageId', 'kind', 'variant', 'actualVariant', 'state', 'contentType', 'byteLength', 'advertisedByteLength', 'sha256', 'jobId', 'preview'],
   MediaImagePreview: ['contentType', 'byteLength', 'sha256', 'sourceSha256'],
   MediaTransferRequest: ['messageId', 'assetId', 'quality'],
-  MediaJob: ['id', 'accountId', 'kind', 'state', 'assetId'],
+  MediaJob: ['id', 'accountId', 'kind', 'state', 'assetId', 'threadId', 'sourceId', 'serverMessageId', 'result'],
+  MediaSendRequest: ['kind', 'sourceId', 'threadId'],
+  OwnedMediaSource: ['id', 'byteLength', 'sha256'],
 }
 
 /** 从 state 描述里抽取发送状态集合，上游新增/删除状态都会被发现。 */

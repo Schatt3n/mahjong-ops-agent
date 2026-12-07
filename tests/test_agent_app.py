@@ -568,7 +568,7 @@ def test_bridge_group_identity_and_manual_receipt_share_account_context(local_ag
         return {"ok": True, "contact_id": "peer", "message_id": "receipt", **binding}, 200
 
     monkeypatch.setattr(app, "wechat_console_bridge", bridge)
-    result, status = app.send_wechat_console_text(context.runtime, {
+    result, status = app.send_wechat_console_message(context.runtime, {
         "recipient_id": "peer", "kind": "direct", "text": "手动发送", "request_id": "request001", **binding,
     })
     assert status == 200 and result["context_recorded"]
@@ -578,7 +578,7 @@ def test_bridge_group_identity_and_manual_receipt_share_account_context(local_ag
         "ok": True, "contact_id": "peer", "message_id": "unmatched",
         "agent_wechat_account": "primary", "agent_wechat_revision": "r2",
     }, 200))
-    result, status = app.send_wechat_console_text(context.runtime, {
+    result, status = app.send_wechat_console_message(context.runtime, {
         "recipient_id": "peer", "kind": "direct", "text": "测试错绑回执", "request_id": "request002", **binding,
     })
     assert status == 502 and result["delivery_uncertain"] and not result["context_recorded"]
@@ -704,6 +704,7 @@ def local_wechat_bridge(local_agent_http, monkeypatch):
 
     not_found = (404, {"error": "not found"})
     state = SimpleNamespace(calls=[], receipts={}, reject="", uncertain=False,
+                            image_rejection=None, receipt_override=None,
                             contact_refresh=not_found, contact_policy=not_found,
                             permission_roster=not_found, group_permission=not_found,
                             active_conversations=not_found, conversation=not_found)
@@ -750,7 +751,10 @@ def local_wechat_bridge(local_agent_http, monkeypatch):
             if self.path == "/group-permission":
                 self.reply(*state.group_permission)
                 return
-            if self.path != "/send":
+            if self.path == "/send-image" and state.image_rejection:
+                self.reply(*state.image_rejection)
+                return
+            if self.path not in {"/send", "/send-image"}:
                 self.reply(200, {"ok": True, "enabled": payload["enabled"]})
                 return
             if state.reject:
@@ -758,6 +762,9 @@ def local_wechat_bridge(local_agent_http, monkeypatch):
                 return
             if state.uncertain:
                 self.reply(200, {"ok": False, "state": "needs_review", "thread_id": payload["to"]})
+                return
+            if state.receipt_override is not None:
+                self.reply(200, {"ok": True, "state": "accepted", "thread_id": payload["to"], **state.receipt_override})
                 return
             anchor = payload["source_trace_id"]
             indexed = anchor in state.receipts
@@ -1227,6 +1234,140 @@ def test_wechat_console_records_only_accepted_direct_messages_and_deduplicates_r
     other_payload = builder.build(other, trace_id="other").payload
     assert not other_payload["recent_conversation"]
     assert "owner_conversation_context" not in other_payload
+    assert context.client.calls == []
+
+
+@pytest.fixture
+def owner_console_image_request(local_agent_http):
+    """使用真实工作台入口提交一张合成截图，所有回执均来自隔离适配器。"""
+    import json
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    context = local_agent_http
+    image = {"content_type": "image/png", "content_base64": (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR3QAAAAASUVORK5CYII="
+    )}
+    draft = {"recipient_id": "wxid_fixture", "kind": "direct", "request_id": "image-attempt", "image": image}
+
+    def send(payload, *, headers=context.headers):
+        request = Request(f"{context.base}/api/wechat/send", headers=headers,
+                          data=json.dumps(payload).encode())
+        try:
+            response = urlopen(request, timeout=5)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.code, json.load(response)
+
+    return draft, send
+
+
+def test_wechat_console_rejects_invalid_images_and_retains_the_text_body_limit(
+    local_agent_http, local_wechat_bridge, owner_console_image_request, monkeypatch,
+) -> None:
+    """格式、类型和大小校验在适配器调用前完成，图片余量不会放宽文字请求。"""
+    import base64
+
+    app = local_agent_http.app
+    draft, send = owner_console_image_request
+    image = draft["image"]
+    oversized = b"\x89PNG\r\n\x1a\n" + bytes(app.WECHAT_MANUAL_IMAGE_MAX_BYTES - 7)
+    invalid = {**draft, "image": {**image, "content_base64": "bad?base64"}}
+    assert send(draft, headers={})[0] == 401
+    assert send(draft, headers={**local_agent_http.headers, "Content-Type": "text/plain"})[0] == 415
+    with monkeypatch.context() as legacy:
+        legacy.setenv("MAHJONG_WECHATY_CONTROL_TRANSPORT", "bridge")
+        legacy.setenv("MAHJONG_WECHATY_CONTROL_TOKEN", "separate-control-token")
+        status, result = send(invalid)
+        assert (status, result["error"]) == (403, "bridge_control_token_required")
+    for payload, status, error in (
+        ({**draft, "text": "同时提交文字"}, 400, "invalid_wechat_image"),
+        ({**draft, "unused_body": " " * (app.MAX_REQUEST_BYTES + 1)}, 400, "invalid_wechat_image"),
+        ({**draft, "recipient_id": "unexpected@chatroom"}, 400, "invalid_wechat_send"),
+        (invalid, 400, "invalid_wechat_image"),
+        ({**draft, "image": {**image, "content_type": "image/jpeg"}}, 415, "unsupported_wechat_image"),
+        ({**draft, "image": {**image, "content_type": "image/svg+xml"}}, 415, "unsupported_wechat_image"),
+        ({**draft, "image": {**image, "content_base64": base64.b64encode(oversized).decode("ascii")}},
+         413, "wechat_image_too_large"),
+    ):
+        actual, result = send(payload)
+        assert (actual, result["error"]) == (status, error)
+    monkeypatch.setattr(app, "MAX_REQUEST_BYTES", 100)
+    status, result = send({key: value for key, value in {**draft, "text": "文字" * 40}.items() if key != "image"})
+    assert status == 413 and result["max_request_bytes"] == 100
+    assert local_wechat_bridge.calls == []
+
+
+def test_wechat_console_image_uses_exact_recipient_and_records_only_real_native_receipts(
+    local_agent_http, local_wechat_bridge, owner_console_image_request, monkeypatch,
+) -> None:
+    """校验图片外发总闸、兼容性、结果不明、真实回执、重试去重和本地同步。"""
+    context = local_agent_http
+    bridge = local_wechat_bridge
+    draft, send = owner_console_image_request
+    conversation_id = "wechaty:contact:wxid_fixture"
+    store = context.runtime.store
+
+    for rejection in (
+        (404, {"error": "not found"}),
+        (501, {"error": "当前 AgentWeChat 不支持手动发送图片。", "code": "wechat_image_send_unsupported"}),
+    ):
+        bridge.image_rejection = rejection
+        status, result = send(draft)
+        assert status == 501 and result["error"] == "wechat_image_send_unsupported"
+        assert "delivery_uncertain" not in result
+    bridge.image_rejection = None
+    bridge.reject = "send channel is disabled"
+    status, result = send(draft)
+    assert status == 409 and result["error"] == "wechat_send_channel_disabled"
+    bridge.reject = ""
+    bridge.uncertain = True
+    status, result = send(draft)
+    assert status == 502 and result["delivery_uncertain"]
+    bridge.uncertain = False
+
+    for wrong_receipt in ({}, {"thread_id": "another_peer", "server_message_id": "wrong-thread"}):
+        bridge.receipt_override = wrong_receipt
+        status, result = send(draft)
+        assert status == 502 and result["delivery_uncertain"] and not result["context_recorded"]
+    monkeypatch.setenv("MAHJONG_AGENT_WECHAT_ACCOUNT", "primary")
+    bridge.receipt_override = {"agent_wechat_account": "wrong-account", "agent_wechat_revision": "r2",
+                               "server_message_id": "wrong-account-message"}
+    status, result = send({**draft, "agent_wechat_account": "secondary", "agent_wechat_revision": "r2"})
+    assert status == 502 and result["delivery_uncertain"] and not result["context_recorded"]
+    assert store.recent_turns("wechaty:contact:secondary:wxid_fixture") == []
+    assert store.recent_turns("wechaty:contact:another_peer") == []
+    assert store.recent_turns(conversation_id) == []
+    bridge.receipt_override = None
+
+    status, result = send(draft)
+    assert status == 200 and result["sent"] and result["context_recorded"]
+    assert send(draft) == (status, result)
+    expected = {
+        "to": draft["recipient_id"], "target_type": "direct", "exact_target": True,
+        "image": draft["image"], "source_trace_id": result["trace_id"],
+    }
+    assert set(call[1] for call in bridge.calls) == {"/send-image"}
+    assert bridge.calls[-2:] == [("POST", "/send-image", "fixture-bridge-control-token", expected)] * 2
+    assert len(bridge.receipts) == 1
+    turns = store.recent_turns(conversation_id)
+    assert [turn.content for turn in turns] == ["[老板发送了一条非文字消息]"]
+    assert turns[0].metadata["reply_author"] == "owner"
+    assert turns[0].metadata["source_message_id"] == "agent-wechat:server:server-fixture-1"
+
+    synced = context.app.record_agent_wechat_self_message(context.runtime, {
+        "message_origin": "owner", "self_message": True, "message_id": "local-image", "source_message_id": "local-image",
+        "conversation_id": conversation_id,
+        "payload": {"direction": "outgoing", "threadId": draft["recipient_id"], "id": "local-image",
+                    "server_id": "server-fixture-1", "native_type": "3"},
+    }, trace_id="fixture_image_sync")
+    assert synced["audit"]["deduplicated"]
+    assert len(store.recent_turns(conversation_id)) == 1
+    status, group = send({**draft, "kind": "group", "recipient_id": "123@chatroom"})
+    assert status == 200 and group["trace_id"] != result["trace_id"] and not group["context_recorded"]
+    assert store.recent_turns("wechaty:room:123@chatroom") == []
+    assert draft["image"]["content_base64"] not in repr(context.runtime.trace_recorder.events)
     assert context.client.calls == []
 
 

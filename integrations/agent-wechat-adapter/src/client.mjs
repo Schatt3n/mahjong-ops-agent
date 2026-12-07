@@ -80,7 +80,9 @@ export class AgentWechatClient {
     const url = `${this.baseUrl}${pathSuffix}`
     const finalHeaders = { Accept: 'application/json', ...headers }
     if (this.token) finalHeaders.Authorization = `Bearer ${this.token}`
-    if (body !== undefined) finalHeaders['Content-Type'] = 'application/json; charset=utf-8'
+    // multipart 的边界由 fetch 生成，避免把二进制上传封装成 JSON。
+    const multipart = body instanceof FormData
+    if (body !== undefined && !multipart) finalHeaders['Content-Type'] = 'application/json; charset=utf-8'
 
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs ?? this.timeoutMs)
@@ -94,7 +96,7 @@ export class AgentWechatClient {
       const response = await this.fetchImpl(url, {
         method,
         headers: finalHeaders,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: multipart || body === undefined ? body : JSON.stringify(body),
         signal: controller.signal,
         redirect,
       })
@@ -326,16 +328,9 @@ export class AgentWechatClient {
     const body = { threadId, text }
     if (quote) body.quote = quote
     if (mentions) body.mentions = mentions
-    // 人工回执检查也可能耗时；提交前最后一次读取权限，避免撤销后继续提交外发。
-    const policy = await this.contactPolicy()
-    if (!permitsRecipientSend(policy, threadId, manual, {
+    await this.#checkSendPermission(threadId, manual, () => requireManualScope, {
       scopedGroupReply, incomingReply: incomingReply || Boolean(replySource), legacyManagedGroupReply,
-    })) {
-      throw new UpstreamError('recipient is outside the outbound allowlist', { status: 403, code: 'outbound_recipient_denied' })
-    }
-    if (requireManualScope && !hasManualRecipientScope(policy, threadId)) {
-      throw new UpstreamError('auto send switch is disabled', { status: 409, code: 'auto_send_required' })
-    }
+    })
     return this.request(`/v1/accounts/${encodeURIComponent(this.accountId)}/sends`, {
       method: 'POST',
       headers: { 'Idempotency-Key': idempotencyKey },
@@ -343,13 +338,131 @@ export class AgentWechatClient {
     })
   }
 
+  /** 在原生发送提交前最后读取当前权限，避免回执检查或暂存上传期间的撤销竞态。 */
+  async #checkSendPermission(threadId, manual, checkSwitches, options = {}) {
+    const policy = await this.contactPolicy()
+    if (!permitsRecipientSend(policy, threadId, manual, options)) {
+      throw new UpstreamError('recipient is outside the outbound allowlist', { status: 403, code: 'outbound_recipient_denied' })
+    }
+    if (checkSwitches() && !hasManualRecipientScope(policy, threadId)) {
+      throw new UpstreamError('auto send switch is disabled', { status: 409, code: 'auto_send_required' })
+    }
+  }
+
+  /** 暂存图片并提交原生媒体任务；同一幂等键重试只读取既有任务和回执。 */
+  async sendImage({ threadId, bytes, contentType, sha256, idempotencyKey, timeoutMs, checkSwitches }) {
+    const signal = AbortSignal.timeout(Math.max(1, timeoutMs))
+    const account = `/v1/accounts/${encodeURIComponent(this.accountId)}`
+    const options = { signal, redirect: 'error' }
+
+    // 按包含图片摘要的幂等键恢复，已提交任务无需再次上传或提交。
+    let existing
+    try {
+      existing = await this.getSendByKey(idempotencyKey, options)
+    } catch (error) {
+      if (error?.status !== 404) throw error
+    }
+    if (existing) return { ...await this.#imageReceipt(existing, threadId, signal), deduplicated: true }
+
+    await this.#checkSendPermission(threadId, true, checkSwitches)
+    const file = new Blob([bytes], { type: contentType })
+    const form = new FormData()
+    form.set('file', file, contentType === 'image/png' ? 'clipboard.png' : 'clipboard.jpg')
+    const upload = await this.request(`${account}/uploads`, { ...options, method: 'POST', body: form })
+    if (typeof upload?.id !== 'string' || !upload.id || upload.byteLength !== bytes.length || upload.sha256 !== sha256) {
+      throw new UpstreamError('image upload could not be verified', { status: 502, code: 'image_upload_unverified' })
+    }
+
+    let job
+    let submitted = false
+    try {
+      await this.#checkSendPermission(threadId, true, checkSwitches)
+      signal.throwIfAborted()
+      submitted = true
+      job = await this.request(`${account}/sends`, {
+        ...options, method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
+        body: { threadId, kind: 'image', sourceId: upload.id },
+      })
+    } catch (error) {
+      // 提交前中止或服务明确拒绝时可清理暂存。提交结果不明时保留原任务所需的源。
+      if (!submitted || error?.status >= 400 && error.status < 500) {
+        await this.request(`${account}/uploads/${encodeURIComponent(upload.id)}`, {
+          method: 'DELETE', redirect: 'error', timeoutMs: 1000,
+        }).catch(() => {})
+        throw error
+      }
+      return { state: 'needs_review' }
+    }
+
+    // 并发提交同键时上游可返回先前任务，单独清理此次未被引用的临时上传。
+    const deduplicated = typeof job?.sourceId === 'string' && job.sourceId !== upload.id
+    if (deduplicated) {
+      // 同一幂等键由 Hub 按媒体摘要核验。原任务使用其他暂存 ID 时，按键复核再采用结果。
+      try {
+        const prior = await this.getSendByKey(idempotencyKey, options)
+        if (prior?.id !== job.id || prior.sourceId !== job.sourceId ||
+            !this.#matchesImageJob(prior, threadId)) return { state: 'needs_review' }
+        job = prior
+      } catch {
+        return { state: 'needs_review' }
+      }
+      await this.request(`${account}/uploads/${encodeURIComponent(upload.id)}`, {
+        ...options, method: 'DELETE', timeoutMs: 1000,
+      }).catch(() => {})
+    }
+    return { ...await this.#imageReceipt(job, threadId, signal), deduplicated }
+  }
+
+  /** 媒体任务身份必须绑定当前微信账号、会话和已暂存的源。 */
+  #matchesImageJob(job, threadId) {
+    return typeof job?.id === 'string' && Boolean(job.id) &&
+      typeof job.sourceId === 'string' && Boolean(job.sourceId) &&
+      job.accountId === this.accountId && job.threadId === threadId && job.kind === 'send'
+  }
+
+  /** 核对任务归属及原生消息标识。提交后无法确认的状态始终进入人工核对。 */
+  async #imageReceipt(initial, threadId, signal) {
+    if (!this.#matchesImageJob(initial, threadId)) return { state: 'needs_review' }
+    const { id, sourceId } = initial
+    let job = initial
+    while (this.#matchesImageJob(job, threadId) && job.id === id && job.sourceId === sourceId) {
+      if (job.state === 'accepted') {
+        const localMessageId = Array.isArray(job.result?.messageIds) && job.result.messageIds.length === 1 &&
+          job.result.profileProjection !== 'unknown' ? job.result.messageIds[0] : ''
+        const serverId = typeof job.serverMessageId === 'string' && /^[1-9]\d{0,19}$/.test(job.serverMessageId)
+          ? job.serverMessageId : ''
+        const localId = typeof localMessageId === 'string' && /^[^\s\p{Cc}]{1,256}$/u.test(localMessageId)
+          ? localMessageId : ''
+        if (serverId || localId) {
+          return { id, state: 'accepted', accountId: this.accountId, destination: threadId,
+            serverId, localMessageId: localId }
+        }
+      } else if (['failed', 'cancelled', 'expired', 'unsupported'].includes(job.state)) {
+        return { id, state: job.state }
+      } else if (!['queued', 'running'].includes(job.state)) {
+        break
+      }
+      if (signal.aborted) break
+      await new Promise(resolve => setTimeout(resolve, 250))
+      if (signal.aborted) break
+      try {
+        job = await this.mediaJob(id, { signal })
+      } catch {
+        break
+      }
+    }
+    return { id, state: 'needs_review' }
+  }
+
   async getSend(sendId) {
     return this.request(`/v1/accounts/${encodeURIComponent(this.accountId)}/sends/${encodeURIComponent(sendId)}`)
   }
 
-  async getSendByKey(key) {
+  /** 按当前账号及幂等键读取原生文本回执或媒体任务。 */
+  async getSendByKey(key, options) {
     return this.request(
       `/v1/accounts/${encodeURIComponent(this.accountId)}/sends/by-idempotency-key${buildQuery({ key })}`,
+      options,
     )
   }
 

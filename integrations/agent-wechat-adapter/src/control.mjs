@@ -7,7 +7,7 @@
  * 必须经过鉴权，未配置控制 token 时使用共用的 Runtime token。
  */
 import http from 'node:http'
-import { timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { UpstreamError } from './client.mjs'
 import { readObservedMedia } from './media.mjs'
 import { displayNameOf, isChatroomId, isPersonalContact, sendIdempotencyKey } from './normalize.mjs'
@@ -18,6 +18,13 @@ import { consoleConversation, consoleConversations, consoleConversationScope } f
 import { recordConversationSend } from './conversation-sends.mjs'
 
 const MAX_TEXT_LENGTH = 10_000
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024
+const MAX_IMAGE_BASE64_LENGTH = 4 * Math.ceil(MAX_IMAGE_BYTES / 3)
+const IMAGE_BODY_LIMIT = MAX_IMAGE_BASE64_LENGTH + 8192
+const IMAGE_SIGNATURES = new Map([
+  ['image/png', Buffer.from('89504e470d0a1a0a', 'hex')],
+  ['image/jpeg', Buffer.from('ffd8ff', 'hex')],
+])
 
 class HttpError extends Error {
   constructor(status, message, details = {}) {
@@ -71,7 +78,10 @@ function sendMedia(response, media) {
 }
 
 /** 限长读取 JSON 请求体；超限直接断开，避免把内存打满。 */
-async function readJsonBody(request, limitBytes) {
+async function readJsonBody(request, limitBytes, { privateBody = false } = {}) {
+  if (Number(request.headers['content-length']) > limitBytes) {
+    throw new HttpError(413, `request body exceeds ${limitBytes} bytes`)
+  }
   const chunks = []
   let total = 0
   for await (const chunk of request) {
@@ -87,8 +97,28 @@ async function readJsonBody(request, limitBytes) {
     }
     return parsed
   } catch (error) {
-    throw new HttpError(400, `invalid JSON body: ${error?.message || error}`)
+    throw new HttpError(400, privateBody ? 'invalid JSON body' : `invalid JSON body: ${error?.message || error}`)
   }
+}
+
+/** 图片只接受固定 MIME 和标准 Base64，错误与回执均不回显剪贴板内容。 */
+function readImageSendBody(body) {
+  if ('text' in body || body.source != null || body.exact_target !== true ||
+      typeof body.source_trace_id !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(body.source_trace_id)) {
+    throw new HttpError(400, 'image sends require an exact, manually selected recipient and request identity')
+  }
+  const { content_type: contentType, content_base64: base64 } = body.image || {}
+  const signature = IMAGE_SIGNATURES.get(contentType)
+  if (!signature || typeof base64 !== 'string' || !base64) {
+    throw new HttpError(400, 'a PNG or JPEG image is required')
+  }
+  if (base64.length > MAX_IMAGE_BASE64_LENGTH) throw new HttpError(413, 'image exceeds 5 MiB')
+  const bytes = Buffer.from(base64, 'base64')
+  if (bytes.length > MAX_IMAGE_BYTES) throw new HttpError(413, 'image exceeds 5 MiB')
+  if (bytes.toString('base64') !== base64 || !bytes.subarray(0, signature.length).equals(signature)) {
+    throw new HttpError(400, 'invalid image data')
+  }
+  return { contentType, bytes, sha256: createHash('sha256').update(bytes).digest('hex') }
 }
 
 /** 运行时开关；只在内存中保存，进程重启回到配置里的安全默认。 */
@@ -674,9 +704,16 @@ export async function startControlServer({ config, client, directory, switches, 
         return
       }
 
-      if (pathname === '/send' && request.method === 'POST') {
-        const body = await readJsonBody(request, config.requestBodyLimitBytes)
-        const result = await handleSend({ body, config, client, directory, switches, logger })
+      if ((pathname === '/send' || pathname === '/send-image') && request.method === 'POST') {
+        const imageSend = pathname === '/send-image'
+        const token = config.controlToken || config.agentToken
+        if (imageSend && (!token || !tokenMatches(requestToken(request), token))) {
+          sendJson(response, 401, { ok: false, error: 'unauthorized' })
+          return
+        }
+        const body = await readJsonBody(request, imageSend ? IMAGE_BODY_LIMIT : config.requestBodyLimitBytes,
+          { privateBody: imageSend })
+        const result = await handleSend({ body, config, client, directory, switches, logger, imageSend })
         sendJson(response, 200, result)
         return
       }
@@ -762,7 +799,7 @@ async function deliverIngressReply(adapter, payload, result) {
 }
 
 /** 执行一次外发；仅在控制面调用，业务权限和内容审查已在 Runtime 完成。 */
-async function handleSend({ body, config, client, directory, switches, logger }) {
+async function handleSend({ body, config, client, directory, switches, logger, imageSend }) {
   // 备用桥接的账号及接入版本只在该桥接有效，延迟回复也不能跨传输外发。
   if ('agent_wechat_account' in body || 'agent_wechat_revision' in body) {
     throw new HttpError(409, 'WeChat transport changed; select the recipient again')
@@ -776,8 +813,9 @@ async function handleSend({ body, config, client, directory, switches, logger })
     // 定向模式只单独放开手动发送及人工审批；自动路径仍须经过自动回复开关。
     throw new HttpError(409, 'auto send switch is disabled')
   }
-  const text = String(body.text || '')
-  if (!text.trim()) throw new HttpError(400, 'text is required')
+  const image = imageSend ? readImageSendBody(body) : null
+  const text = image ? '' : String(body.text || '')
+  if (!image && !text.trim()) throw new HttpError(400, 'text is required')
   if (text.length > MAX_TEXT_LENGTH) throw new HttpError(413, `text exceeds ${MAX_TEXT_LENGTH} characters`)
 
   const targetType = String(body.target_type || body.targetType || '').toLowerCase()
@@ -814,12 +852,15 @@ async function handleSend({ body, config, client, directory, switches, logger })
   }
 
   const anchor = String(body.source_trace_id || body.sourceTraceId || body.trace_id || body.source_message_id || '').trim()
-  const idempotencyKey = sendIdempotencyKey({ sourceTraceId: anchor, target: resolved.threadId })
+  // 图片重试只认同一会话和同一份内容，不能与文字任务共用回执。
+  const idempotencyKey = sendIdempotencyKey({
+    sourceTraceId: image ? `image:${anchor}:${image.sha256}` : anchor, target: resolved.threadId,
+  })
   // 只有现有控制面明确知道来源的发送才标识为店主或 Agent，回执须经原生确认。
   const author = manual ? 'owner' : ['delayed_input_batch_reply', 'recovered_agent_run_reply', 'managed_group_domain']
     .includes(body.source) ? 'agent' : null
 
-  if (anchor) {
+  if (!image && anchor) {
     // 上游按幂等键保存发送意图；重试时直接复用已接受的结果。
     try {
       const existing = await client.getSendByKey(idempotencyKey)
@@ -848,16 +889,22 @@ async function handleSend({ body, config, client, directory, switches, logger })
     if (!room) throw new HttpError(409, '当前目录中找不到这个微信群，请重新选择。')
   }
   // 名单解析、群目录核对和回执查询期间开关可能已调整，提交新的外发前再核对。
-  if (!switches.sendChannelEnabled) throw new HttpError(409, 'send channel is disabled')
-  if (!switches.autoSendReply && !(manual && scoped)) throw new HttpError(409, 'auto send switch is disabled')
+  const checkSwitches = () => {
+    if (!switches.sendChannelEnabled) throw new HttpError(409, 'send channel is disabled')
+    if (!switches.autoSendReply && !(manual && scoped)) throw new HttpError(409, 'auto send switch is disabled')
+    return !switches.autoSendReply
+  }
+  const requireManualScope = checkSwitches()
   let intent
   try {
-    intent = await client.sendText({
-      threadId: resolved.threadId, text, idempotencyKey,
-      manual, requireManualScope: !switches.autoSendReply,
-      ...(incomingReply ? { incomingReply, legacyManagedGroupReply } : {}),
-      ...(!manual && body.native_reply_source ? { replySource: body.native_reply_source } : {}),
-    })
+    intent = image
+      ? await client.sendImage({ ...image, threadId: resolved.threadId, idempotencyKey,
+        timeoutMs: config.sendWaitTimeoutMs, checkSwitches })
+      : await client.sendText({
+        threadId: resolved.threadId, text, idempotencyKey, manual, requireManualScope,
+        ...(incomingReply ? { incomingReply, legacyManagedGroupReply } : {}),
+        ...(!manual && body.native_reply_source ? { replySource: body.native_reply_source } : {}),
+      })
   } catch (error) {
     if (error?.code === 'owner_already_replied') {
       // 抑制结果是正常终态，调用方不用重试，也不能把它记为已投递。
@@ -865,10 +912,14 @@ async function handleSend({ body, config, client, directory, switches, logger })
     }
     if (error?.code === 'outbound_recipient_denied') throw new HttpError(403, error.message)
     if (error?.code === 'auto_send_required') throw new HttpError(409, error.message)
+    if (image && error instanceof UpstreamError && error.status === 404) {
+      throw new HttpError(501, '当前 AgentWeChat 不支持手动发送图片。', { code: 'wechat_image_send_unsupported' })
+    }
+    if (image && error instanceof UpstreamError) throw new HttpError(502, '微信通道暂时无法处理这张图片。')
     throw error
   }
-  if (!intent?.id) throw new HttpError(502, 'upstream returned no send id', { send: intent })
-  const state = await client.waitForSend(intent.id, { timeoutMs: config.sendWaitTimeoutMs })
+  if (!image && !intent?.id) throw new HttpError(502, 'upstream returned no send id', { send: intent })
+  const state = image ? intent : await client.waitForSend(intent.id, { timeoutMs: config.sendWaitTimeoutMs })
   const payload = statePayload(state || intent)
   logger.info?.(
     `manual send target=${resolved.threadId} kind=${resolved.kind} state=${payload.state || '-'} send=${payload.send_id || '-'}`,
@@ -881,7 +932,7 @@ async function handleSend({ body, config, client, directory, switches, logger })
       to: target,
       target_type: resolved.kind,
       thread_id: resolved.threadId,
-      deduplicated: false,
+      deduplicated: image ? intent.deduplicated : false,
       ...payload,
       reference_pending: false,
     }
