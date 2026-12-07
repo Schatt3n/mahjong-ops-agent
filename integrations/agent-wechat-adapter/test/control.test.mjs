@@ -1395,3 +1395,212 @@ test('dry-run 下开关不能开启', async () => {
     },
   )
 })
+
+const CLIPBOARD_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR3QAAAAASUVORK5CYII='
+const IMAGE_HEADERS = { 'X-Mahjong-Agent-Token': 'runtime-fixture' }
+const IMAGE_REQUEST = {
+  to: 'wxid_li', target_type: 'direct', exact_target: true, source_trace_id: 'trace_image_fixture',
+  image: { content_type: 'image/png', content_base64: CLIPBOARD_PNG },
+}
+
+/** 将控制面连到假的 Hub，验证真实客户端组装的上传、外发及收据轮询。 */
+function imageClientOverrides(fetchImpl, readPolicy) {
+  const sdk = new AgentWechatClient({ baseUrl: 'http://stub', accountId: 'acc', token: 'hub-fixture', fetchImpl })
+  sdk.contactPolicy = readPolicy || (async () => ({
+    direct: true, group: true, observed: [], groupPermissions: [],
+    recipients: [IMAGE_REQUEST.to, '100@chatroom'].map(id => ({ thread_id: id, label: id })),
+  }))
+  return { contactPolicy: sdk.contactPolicy, sendImage: sdk.sendImage.bind(sdk) }
+}
+
+const postClipboardImage = (call, overrides = {}, headers = IMAGE_HEADERS) =>
+  call('/send-image', { method: 'POST', headers, body: JSON.stringify({ ...IMAGE_REQUEST, ...overrides }) })
+
+test('粘贴图片原件经账户绑定上传，私聊及已授权群只在原生接受后成功', async () => {
+  const sourceBytes = Buffer.from(CLIPBOARD_PNG, 'base64')
+  const sha256 = createHash('sha256').update(sourceBytes).digest('hex')
+  const jobs = new Map()
+  const calls = []
+  const clientOverrides = imageClientOverrides(async (url, init) => {
+    const { pathname, searchParams } = new URL(url)
+    calls.push([init.method, pathname])
+    assert.equal(init.headers.Authorization, 'Bearer hub-fixture')
+    assert.equal(init.redirect, 'error')
+    if (pathname.endsWith('/sends/by-idempotency-key')) {
+      const job = jobs.get(searchParams.get('key'))
+      return job ? Response.json(job) : Response.json({}, { status: 404 })
+    }
+    if (pathname.endsWith('/uploads')) {
+      const file = init.body.get('file')
+      assert.equal(file.name, 'clipboard.png')
+      assert.equal(file.type, 'image/png')
+      assert.deepEqual(Buffer.from(await file.arrayBuffer()), sourceBytes)
+      assert.equal(init.headers['Content-Type'], undefined)
+      return Response.json({ id: `src-${jobs.size + 1}`, byteLength: sourceBytes.length, sha256 })
+    }
+    if (pathname.endsWith('/sends')) {
+      const body = JSON.parse(init.body)
+      const job = { id: `job-${jobs.size + 1}`, accountId: 'acc', kind: 'send',
+        threadId: body.threadId, sourceId: body.sourceId, state: 'accepted', serverMessageId: '124',
+        result: { profileProjection: 'complete', messageIds: [`out-${jobs.size + 1}`] } }
+      assert.equal(body.kind, 'image')
+      assert.match(init.headers['Idempotency-Key'], /^mahjong-send:/)
+      jobs.set(init.headers['Idempotency-Key'], job)
+      return Response.json({ ...job, state: 'queued', serverMessageId: null, result: null })
+    }
+    const job = [...jobs.values()].find(item => pathname === `/v1/accounts/acc/jobs/${item.id}`)
+    assert.ok(job)
+    return Response.json(job)
+  })
+  await withServer({ configOverrides: { agentToken: 'runtime-fixture' }, autoSendReply: false, clientOverrides },
+    async ({ call }) => {
+      for (const target of [IMAGE_REQUEST, { to: '100@chatroom', target_type: 'group' }]) {
+        const sent = await postClipboardImage(call, target)
+        assert.equal(sent.status, 200)
+        assert.equal(sent.body.ok, true)
+        assert.equal(sent.body.deduplicated, false)
+        assert.equal(sent.body.thread_id, target.to)
+        assert.match(sent.body.local_message_id, /^out-/)
+        assert.equal(sent.body.server_message_id, '124')
+        const replayed = await postClipboardImage(call, target)
+        assert.equal(replayed.body.send_id, sent.body.send_id)
+        assert.equal(replayed.body.deduplicated, true)
+      }
+      assert.equal(calls.filter(([method]) => method === 'POST').length, 4)
+      assert.equal(jobs.size, 2)
+    })
+})
+
+test('图片路由阻止无凭证、非手动、错目标、坏图片以及暂停或撤销后的提交', async () => {
+  const bytes = Buffer.from(CLIPBOARD_PNG, 'base64')
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  const calls = []
+  let revokeAfterUpload = false
+  let granted = true
+  let pauseAfterUpload
+  let scoped = true
+  const clientOverrides = imageClientOverrides(async (url, init) => {
+    const { pathname } = new URL(url)
+    calls.push([init.method, pathname])
+    if (pathname.endsWith('by-idempotency-key')) return Response.json({}, { status: 404 })
+    if (init.method === 'DELETE') return Response.json({ released: true })
+    assert.equal(pathname, '/v1/accounts/acc/uploads')
+    if (revokeAfterUpload) granted = false
+    pauseAfterUpload?.()
+    return Response.json({ id: 'src-1', byteLength: bytes.length, sha256 })
+  }, async () => ({ direct: scoped, group: false, observed: [], groupPermissions: [],
+    recipients: scoped && granted ? [{ thread_id: IMAGE_REQUEST.to, label: '李姐' }] : [] }))
+  await withServer({ configOverrides: { agentToken: 'runtime-fixture' }, clientOverrides }, async ({ call, switches }) => {
+    assert.equal((await postClipboardImage(call, {}, {})).status, 401)
+    assert.equal((await postClipboardImage(call, { source: 'human_approved_invite' })).status, 400)
+    assert.equal((await postClipboardImage(call, { exact_target: false })).status, 400)
+    assert.equal((await postClipboardImage(call, { text: '另外一条消息' })).status, 400)
+    assert.equal((await postClipboardImage(call, { image: { content_type: 'image/jpeg',
+      content_base64: CLIPBOARD_PNG } })).status, 400)
+    assert.equal((await postClipboardImage(call, { to: 'wxid_other' })).status, 403)
+    switches.sendChannelEnabled = false
+    assert.equal((await postClipboardImage(call)).status, 409)
+    assert.deepEqual(calls, [])
+
+    switches.sendChannelEnabled = true
+    revokeAfterUpload = true
+    assert.equal((await postClipboardImage(call)).status, 403)
+    revokeAfterUpload = false
+    granted = true
+    pauseAfterUpload = () => { switches.sendChannelEnabled = false }
+    assert.equal((await postClipboardImage(call)).status, 409)
+    switches.sendChannelEnabled = true
+    pauseAfterUpload = () => {
+      scoped = false
+      switches.autoSendReply = false
+    }
+    assert.equal((await postClipboardImage(call)).status, 409)
+    assert.equal(calls.filter(([, route]) => route.endsWith('/sends')).length, 0)
+    assert.equal(calls.filter(([method]) => method === 'DELETE').length, 3)
+  })
+})
+
+test('图片投递回执不明时同键只追踪原任务，错误会话和上传无法被认作成功', async () => {
+  const bytes = Buffer.from(CLIPBOARD_PNG, 'base64')
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  const job = { id: 'job-1', accountId: 'acc', kind: 'send', threadId: IMAGE_REQUEST.to,
+    sourceId: 'src-1', state: 'accepted', serverMessageId: '42' }
+  const seen = []
+  const clientOverrides = imageClientOverrides(async (url, init) => {
+    const { pathname } = new URL(url)
+    seen.push(pathname)
+    if (pathname.endsWith('by-idempotency-key')) {
+      if (seen.length === 1) return Response.json({}, { status: 404 })
+      if (seen.length === 5) return Response.json({ ...job, threadId: 'wxid_other' })
+      return Response.json(job)
+    }
+    if (pathname.endsWith('/uploads')) return Response.json({ id: 'src-1', byteLength: bytes.length, sha256 })
+    if (pathname.endsWith('/sends')) return Response.json({ ...job, state: 'running', serverMessageId: null })
+    return Response.json({ ...job, sourceId: 'changed' })
+  })
+  await withServer({ configOverrides: { agentToken: 'runtime-fixture' }, clientOverrides }, async ({ call }) => {
+    const pending = await postClipboardImage(call)
+    assert.equal(pending.body.ok, false)
+    assert.equal(pending.body.state, 'needs_review')
+    const wrong = await postClipboardImage(call)
+    assert.equal(wrong.body.state, 'needs_review')
+    assert.equal(wrong.body.send_id, '')
+    assert.equal((await postClipboardImage(call)).body.state, 'accepted')
+    assert.equal(seen.filter(route => route.endsWith('/uploads')).length, 1)
+    assert.equal(seen.filter(route => route.endsWith('/sends')).length, 1)
+  })
+})
+
+test('并发图片回执仅采用同一幂等键查到的原任务，提交断线时留待核对', async () => {
+  const bytes = Buffer.from(CLIPBOARD_PNG, 'base64')
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  const job = { id: 'job-first', accountId: 'acc', kind: 'send', threadId: IMAGE_REQUEST.to,
+    sourceId: 'src-first', state: 'accepted', serverMessageId: '42' }
+  for (const mode of ['same-key', 'wrong-key', 'network-error']) {
+    const deleted = []
+    let key
+    const clientOverrides = imageClientOverrides(async (url, init) => {
+      const { pathname, searchParams } = new URL(url)
+      if (pathname.endsWith('by-idempotency-key')) {
+        if (!key) return Response.json({}, { status: 404 })
+        assert.equal(searchParams.get('key'), key)
+        return Response.json(mode === 'same-key' ? job : { ...job, id: 'job-other' })
+      }
+      if (pathname.endsWith('/uploads')) return Response.json({ id: 'src-second', byteLength: bytes.length, sha256 })
+      if (pathname.endsWith('/sends')) {
+        key = init.headers['Idempotency-Key']
+        if (mode === 'network-error') throw new TypeError('connection closed')
+        return Response.json(job)
+      }
+      assert.equal(init.method, 'DELETE')
+      deleted.push(pathname)
+      return Response.json({ released: true })
+    })
+    await withServer({ configOverrides: { agentToken: 'runtime-fixture' }, clientOverrides }, async ({ call }) => {
+      const { body } = await postClipboardImage(call)
+      if (mode === 'same-key') {
+        assert.equal(body.send_id, job.id)
+        assert.equal(body.deduplicated, true)
+        assert.deepEqual(deleted, ['/v1/accounts/acc/uploads/src-second'])
+      } else {
+        assert.equal(body.state, 'needs_review')
+        assert.deepEqual(deleted, [])
+      }
+    })
+  }
+})
+
+test('缺少原生图片上传接口时明确返回不支持，且不会提交发送任务', async () => {
+  const paths = []
+  const clientOverrides = imageClientOverrides(async url => {
+    paths.push(new URL(url).pathname)
+    return Response.json({}, { status: 404 })
+  })
+  await withServer({ configOverrides: { agentToken: 'runtime-fixture' }, clientOverrides }, async ({ call }) => {
+    const { status, body } = await postClipboardImage(call)
+    assert.equal(status, 501)
+    assert.equal(body.ok, false)
+    assert.equal(body.code, 'wechat_image_send_unsupported')
+    assert.deepEqual(paths, ['/v1/accounts/acc/sends/by-idempotency-key', '/v1/accounts/acc/uploads'])
+  })
+})

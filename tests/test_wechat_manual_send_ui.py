@@ -20,7 +20,7 @@ def test_wechat_sender_starts_empty_with_explicit_recipient_selection():
     assert 'href="/wechat-permissions"' in markup
     assert "saveWechatContactPolicy" not in script
     assert 'onclick="refreshWechatRecipient()" hidden disabled>刷新联系人资料' in markup
-    assert 'id="wechatSendButton" type="button" onclick="sendWechatText()" disabled' in markup
+    assert 'id="wechatSendButton" type="button" onclick="sendWechatMessage()" disabled' in markup
     assert "xml31323" not in markup
     assert "127.0.0.1:8791" not in script
 
@@ -60,6 +60,8 @@ class Element extends EventTarget {
 }
 const document = {createElement: () => new Element()};
 const wechatTarget = new Element(), wechatText = new Element(), wechatSendButton = new Element();
+const wechatImageDraft = new Element(), wechatImageDraftPreview = new Element();
+const wechatImageDraftRemove = new Element(), wechatImageDraftStatus = new Element();
 const wechatRecipientCandidates = new Element(), wechatRecipientStatus = new Element(), wechatSendOutput = new Element();
 const wechatRecipientRefreshButton = new Element(), wechatChannelStatus = new Element();
 const wechatConversationList = new Element(), wechatListStatus = new Element();
@@ -77,6 +79,7 @@ wechatRecipientCandidates.hidden = true;
 wechatRecipientRefreshButton.hidden = true;
 wechatRecipientRefreshButton.disabled = true;
 wechatSendButton.disabled = true;
+wechatImageDraft.hidden = true;
 function setTimeout(callback, ms){
   assert.equal(ms, 250);
   timers.set(++nextTimer, callback);
@@ -184,7 +187,7 @@ assert.equal(wechatText.value,'试运行建议回复');
 assert.equal(sessionStorage.getItem(key),null);
 assert.equal(selectedWechatRecipient,null);
 assert.equal(wechatSendButton.disabled,true);
-await sendWechatText();
+await sendWechatMessage();
 assert.deepEqual(requests,[]);
 assert.deepEqual(confirmations,[]);
 
@@ -302,7 +305,7 @@ respond(requests[0],history(first));
 await settle();
 wechatText.value = '只给第一位的正文';
 confirmed = true;
-const pending = sendWechatText();
+const pending = sendWechatMessage();
 assert.equal(requests[1].url,'/api/wechat/send');
 assert.equal(JSON.parse(requests[1].options.body).recipient_id,first.id);
 selectWechatRecipient(second);
@@ -447,7 +450,7 @@ updateWechatSendControl();
 assert.equal(wechatSendButton.disabled,false);
 typeWechatSearch('另一位');
 assert.equal(wechatSendButton.disabled,true);
-await sendWechatText();
+await sendWechatMessage();
 assert.deepEqual(confirmations,[]);
 assert.equal(requests.length,2);
 """)
@@ -457,17 +460,17 @@ def test_wechat_send_confirms_exact_recipient_and_reuses_unconfirmed_request():
     _run_console_case(r"""
 wechatText.value = '晚上好';
 updateWechatSendControl();
-await sendWechatText();
+await sendWechatMessage();
 assert.deepEqual(confirmations,[]);
 selectWechatRecipient(second);
-await sendWechatText();
+await sendWechatMessage();
 assert.match(confirmations[0],/小李.*wxid_friend_2/);
 assert.match(confirmations[0],/晚上好/);
 assert.equal(requests.length,0);
 confirmed = true;
-const pending = sendWechatText();
+const pending = sendWechatMessage();
 assert.equal(wechatSendButton.disabled,true);
-await sendWechatText();
+await sendWechatMessage();
 assert.equal(requests.length,1);
 assert.equal(requests[0].url,'/api/wechat/send');
 assert.equal(requests[0].options.method,'POST');
@@ -479,14 +482,14 @@ await pending;
 assert.match(wechatSendOutput.textContent,/未收到发送回执/);
 assert.equal(wechatSendButton.disabled,false);
 assert.equal(requests.length,1);
-const retry = sendWechatText();
+const retry = sendWechatMessage();
 assert.equal(JSON.parse(requests[1].options.body).request_id,body.request_id);
 respond(requests[1],{ok:false,sent:false,delivery_uncertain:true,message:'待核对'},504);
 await retry;
 assert.match(wechatSendOutput.textContent,/发送结果待核对/);
 wechatText.value = '改了正文';
 updateWechatSendControl();
-const edit = sendWechatText();
+const edit = sendWechatMessage();
 assert.notEqual(JSON.parse(requests[2].options.body).request_id,body.request_id);
 respond(requests[2],{ok:true,sent:true,context_recorded:true});
 await edit;
@@ -494,6 +497,98 @@ assert.match(wechatSendOutput.textContent,/已发送给.*会话上下文/);
 wechatText.value = '';
 updateWechatSendControl();
 assert.equal(wechatSendButton.disabled,true);
+""")
+
+
+def test_wechat_image_paste_previews_isolated_draft_and_reuses_request_on_retry():
+    """覆盖真实粘贴监听、收件人隔离、显式确认、失败保留和文字草稿。"""
+    _run_console_case(r"""
+const {resolveObjectURL} = require('node:buffer');
+let reads = 0;
+globalThis.FileReader = class {
+  async readAsDataURL(file){
+    reads++;
+    const bytes = Buffer.from(await file.arrayBuffer());
+    this.result = `data:${file.type};base64,${bytes.toString('base64')}`;
+    this.onload();
+  }
+};
+const blob = new Blob(['fixture'],{type:'image/png'});
+function paste(files,items=[]){
+  return wechatText.dispatchEvent(Object.assign(new Event('paste',{cancelable:true}),{
+    clipboardData:{files,items}
+  }));
+}
+assert.equal(paste([],[{kind:'string',type:'text/plain'}]),true);
+assert.equal(paste([blob]),false);
+assert.match(wechatImageDraftStatus.textContent,/先选择收件人/);
+assert.equal(wechatImageDraft.hidden,true);
+selectWechatRecipient(first);
+assert.equal(paste([blob,blob]),false);
+assert.match(wechatImageDraftStatus.textContent,/每次发送一张/);
+assert.equal(wechatImageDraft.hidden,true);
+assert.equal(paste([new Blob(['fixture'],{type:'image/gif'})]),false);
+assert.equal(paste([new Blob([new Uint8Array(5 * 1024 * 1024 + 1)],{type:'image/png'})]),false);
+assert.match(wechatImageDraftStatus.textContent,/5 MiB/);
+assert.equal(wechatSendButton.disabled,true);
+assert.equal(paste([],[{kind:'file',type:blob.type,getAsFile:()=>blob}]),false);
+assert.equal(wechatImageDraft.hidden,false);
+assert.equal(wechatSendButton.textContent,'确认发送图片');
+assert.equal(wechatSendButton.disabled,false);
+const preview = wechatImageDraftPreview.src;
+assert.match(preview,/^blob:/);
+assert.equal(paste([blob]),false);
+assert.equal(wechatImageDraftPreview.src,preview);
+assert.equal(requests.length,0);
+assert.equal(reads,0);
+selectWechatRecipient(second);
+assert.equal(wechatImageDraft.hidden,true);
+assert.equal(wechatImageDraftPreview.src,undefined);
+assert.equal(paste([blob]),false);
+const secondPreview = wechatImageDraftPreview.src;
+assert.notEqual(secondPreview,preview);
+removeCurrentWechatImageDraft();
+assert.equal(wechatImageDraft.hidden,true);
+assert.equal(wechatSendButton.disabled,true);
+assert.equal(focused,wechatText);
+assert.equal(resolveObjectURL(secondPreview),undefined);
+selectWechatRecipient(first);
+assert.equal(wechatImageDraftPreview.src,preview);
+wechatText.value = '图片分开发送，正文还在';
+await sendWechatMessage();
+assert.match(confirmations[0],/wxid_friend_1.*[\s\S]*发送这张图片/);
+assert.equal(requests.length,0);
+assert.equal(reads,0);
+confirmed = true;
+const send = sendWechatMessage();
+await settle();
+assert.equal(wechatSendButton.disabled,true);
+assert.equal(requests[0].url,'/api/wechat/send');
+const body = JSON.parse(requests[0].options.body);
+assert.deepEqual(body,{
+  recipient_id:first.id,kind:'direct',request_id:body.request_id,
+  image:{content_type:'image/png',content_base64:'Zml4dHVyZQ=='}
+});
+respond(requests[0],{ok:false,sent:false,delivery_uncertain:true,message:'待核对'},504);
+await send;
+assert.match(wechatSendOutput.textContent,/发送结果待核对/);
+assert.equal(wechatImageDraftPreview.src,preview);
+const retry = sendWechatMessage();
+await settle();
+assert.deepEqual(JSON.parse(requests[1].options.body),body);
+selectWechatRecipient(second);
+respond(requests[1],{ok:true,sent:true,context_recorded:true});
+await retry;
+assert.equal(wechatImageDraft.hidden,true);
+assert.equal(wechatSendOutput.textContent,'');
+assert.equal(wechatText.value,'');
+assert.equal(resolveObjectURL(preview),undefined);
+selectWechatRecipient(first);
+assert.equal(wechatImageDraft.hidden,true);
+assert.equal(wechatSendButton.textContent,'确认发送');
+assert.equal(wechatSendButton.disabled,false);
+assert.match(wechatSendOutput.textContent,/已发送给/);
+assert.equal(wechatText.value,'图片分开发送，正文还在');
 """)
 
 
@@ -578,7 +673,7 @@ def test_wechat_send_disabled_explains_manual_switch_without_losing_draft():
 selectWechatRecipient(first);
 wechatText.value = '晚上好';
 confirmed = true;
-const rejected = sendWechatText();
+const rejected = sendWechatMessage();
 respond(requests[0],{
   ok:false, sent:false, error:'wechat_send_channel_disabled',
   message:'微信发送总闸已关闭。请先点击「开启微信发送总闸」，然后重新确认发送。'

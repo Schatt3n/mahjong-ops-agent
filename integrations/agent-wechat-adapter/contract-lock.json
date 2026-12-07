@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-19T12:15:41.552Z",
+  "generated_at": "2026-12-07T08:58:14.217Z",
   "source": "thisnick/agent-wechat@v2.5.0 (ce5c068) interfaces/http/openapi.json",
   "upstream_version": "v2.5.0",
   "upstream_commit": "ce5c0687c0e99e3f93fd85266baa3fad26d63a11",
@@ -77,6 +77,18 @@
     "/v1/accounts/{a}/sends/by-idempotency-key": {
       "get": {
         "operationId": "getSendByKey",
+        "idempotencyHeader": false
+      }
+    },
+    "/v1/accounts/{a}/uploads": {
+      "post": {
+        "operationId": "uploadSource",
+        "idempotencyHeader": false
+      }
+    },
+    "/v1/accounts/{a}/uploads/{id}": {
+      "delete": {
+        "operationId": "releaseUpload",
         "idempotencyHeader": false
       }
     },
@@ -591,7 +603,11 @@
         "accountId",
         "kind",
         "state",
-        "assetId"
+        "assetId",
+        "threadId",
+        "sourceId",
+        "serverMessageId",
+        "result"
       ],
       "required": [
         "accountId",
@@ -632,6 +648,52 @@
         "threadId",
         "totalBytes",
         "updatedAt"
+      ]
+    },
+    "MediaSendRequest": {
+      "fields": [
+        "kind",
+        "sourceId",
+        "threadId"
+      ],
+      "required": [
+        "kind",
+        "sourceId",
+        "threadId"
+      ],
+      "properties": [
+        "durationMs",
+        "imageQuality",
+        "kind",
+        "playSeconds",
+        "sourceId",
+        "standardSourceId",
+        "threadId",
+        "thumbnailSourceId",
+        "videoQuality"
+      ]
+    },
+    "OwnedMediaSource": {
+      "fields": [
+        "id",
+        "byteLength",
+        "sha256"
+      ],
+      "required": [
+        "byteLength",
+        "createdAt",
+        "id",
+        "mediaType",
+        "name",
+        "sha256"
+      ],
+      "properties": [
+        "byteLength",
+        "createdAt",
+        "id",
+        "mediaType",
+        "name",
+        "sha256"
       ]
     }
   },

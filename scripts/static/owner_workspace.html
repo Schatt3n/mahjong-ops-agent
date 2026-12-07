@@ -93,6 +93,10 @@
   .wechat-recipient-status:empty{display:none}
   .owner-message{margin:0 0 10px}
   #wechatText{min-height:112px;resize:vertical}
+  .wechat-image-draft{display:flex;align-items:center;gap:12px;margin:0 0 10px}
+  .wechat-image-draft[hidden],.wechat-image-draft-status:empty{display:none}
+  .wechat-image-draft img{display:block;max-width:min(180px,60%);max-height:120px;object-fit:contain;border-radius:6px}
+  .wechat-image-draft-status{margin:0 0 10px}
   .owner-channel{margin-top:18px;padding-top:14px;border-top:1px solid var(--console-border)}
   .owner-channel h3{margin:0;font-size:15px}
   .owner-channel p{margin:7px 0 10px;overflow-wrap:anywhere}
@@ -187,8 +191,13 @@
             <button id="wechatRecipientRefreshButton" class="secondary" type="button" onclick="refreshWechatRecipient()" hidden disabled>刷新联系人资料</button>
           </div>
           <p class="owner-message"><label class="wechat-label" for="wechatText">消息正文</label>
-            <textarea id="wechatText" placeholder="输入消息" oninput="updateWechatSendControl()"></textarea></p>
-          <button id="wechatSendButton" type="button" onclick="sendWechatText()" disabled>确认发送</button>
+            <textarea id="wechatText" placeholder="输入消息或粘贴图片" oninput="updateWechatSendControl()"></textarea></p>
+          <div id="wechatImageDraft" class="wechat-image-draft" hidden>
+            <img id="wechatImageDraftPreview" alt="待发送图片预览">
+            <button id="wechatImageDraftRemove" class="secondary" type="button" onclick="removeCurrentWechatImageDraft()">移除图片</button>
+          </div>
+          <p id="wechatImageDraftStatus" class="status wechat-image-draft-status" role="status"></p>
+          <button id="wechatSendButton" type="button" onclick="sendWechatMessage()" disabled>确认发送</button>
           <pre id="wechatSendOutput" class="owner-receipt" role="status"></pre>
         </div>
       </div>

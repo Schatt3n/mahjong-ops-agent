@@ -603,6 +603,8 @@ Group message labels in the owner workspace prefer your WeChat contact remark, t
 
 In the owner workspace’s manual WeChat sender, search by WeChat ID, contact remark, or nickname. Select a recipient, then confirm the message before sending. The Runtime uses the configured adapter. A configured outbound allowlist limits recipients, and the existing outbound switches govern sending. When the adapter confirms a direct message and supplies a message ID, the Runtime records it as an owner reply in that conversation.
 
+With this repository’s `agent-wechat` adapter, select a conversation and paste a screenshot or image into the message box. You can send one PNG or JPEG up to 5 MiB at a time. Remove the preview to discard the image, or choose Confirm Image Send and confirm the recipient. The text draft remains available to send separately.
+
 Contact search uses the latest remark returned by `agent-wechat`. If a remark from your phone has yet to sync, select the direct contact and click **刷新联系人资料** (Refresh contact details). `agent-wechat` fetches details for that contact ID, saves them to its local contact cache, and updates the remark shown in the console. Refresh works with the send channel disabled.
 
 On the dedicated **微信权限管理** (WeChat permissions) page, search and browse existing permissions, contacts, and groups. Direct contacts support three modes: allowlisted, managed with no outbound access, and observe-only. After the first direct permission is saved, contacts without an assigned mode default to observe-only. The allowlist and conversation permissions come from the active WeChat account's configuration on the machine running the service. They take effect on save. Configure permissions on each machine where you run the service.
