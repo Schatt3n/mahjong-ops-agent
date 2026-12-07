@@ -54,14 +54,13 @@ class Element extends EventTarget {
   }
   focus(){focused = this;}
   setAttribute(name,value){this.attributes[name] = value;}
-  getAttribute(name){return this.attributes[name] ?? null;}
   removeAttribute(name){delete this.attributes[name];delete this[name];}
   showModal(){this.open = true;}
   close(){this.open = false;this.dispatchEvent(new Event('close'));}
 }
 const document = {createElement: () => new Element()};
 const wechatTarget = new Element(), wechatText = new Element(), wechatSendButton = new Element();
-const wechatImageDraft = new Element(), wechatImageDraftPreview = new Element(), wechatImageDraftToggle = new Element();
+const wechatImageDraft = new Element(), wechatImageDraftPreview = new Element();
 const wechatImageDraftRemove = new Element(), wechatImageDraftStatus = new Element();
 const wechatRecipientCandidates = new Element(), wechatRecipientStatus = new Element(), wechatSendOutput = new Element();
 const wechatRecipientRefreshButton = new Element(), wechatChannelStatus = new Element();
@@ -141,8 +140,8 @@ loadWechatChannelStatus = productionLoadChannel;
 
 
 
-def test_media_expands_inline_and_opens_the_exact_original_without_sending():
-    """历史缩略图在气泡内切换，单独的原件回读关闭后释放浏览器 URL。"""
+def test_media_opens_preview_and_exact_original_without_sending():
+    """缩略图弹窗沿用预览资源，单独的原件回读关闭后释放浏览器 URL。"""
     _run_console_case(r"""
 const message = {id:'sticker-message',media:{kind:'sticker',vision:{description:'一只白猫'}}};
 const attachment = renderWechatMedia(first,message);
@@ -153,20 +152,18 @@ assert.equal(preview.searchParams.get('thread_id'),first.id);
 assert.equal(preview.searchParams.get('message_id'),message.id);
 assert.equal(preview.searchParams.get('variant'),'preview');
 assert.match(attachment.children[2].textContent,/一只白猫/);
-assert.equal(thumbnail.attributes['aria-pressed'],'false');
-assert.match(thumbnail.attributes['aria-label'],/放大表情包预览/);
+assert.equal(thumbnail.attributes['aria-haspopup'],'dialog');
+assert.equal(thumbnail.attributes['aria-label'],'查看表情包预览');
 thumbnail.onclick();
-assert.equal(thumbnail.attributes['aria-pressed'],'true');
-assert.equal(wechatMediaViewer.open,undefined);
+assert.equal(wechatMediaViewer.open,true);
+assert.equal(wechatMediaTitle.textContent,'表情包预览');
+assert.equal(wechatMediaImage.src,thumbnail.children[0].src);
+assert.equal(wechatMediaImage.hidden,false);
+assert.equal(wechatMediaDownload.hidden,true);
 assert.equal(requests.length,0);
-const refreshed = renderWechatMedia(first,message).children[0];
-assert.equal(refreshed.attributes['aria-pressed'],'true');
-refreshed.onclick();
-assert.equal(refreshed.attributes['aria-pressed'],'false');
-refreshed.onclick();
-clearWechatHistory();
-assert.equal(renderWechatMedia(second,message).children[0].attributes['aria-pressed'],'false');
-assert.equal(requests.length,0);
+wechatMediaViewer.close();
+assert.equal(wechatMediaImage.hidden,true);
+assert.equal(wechatMediaImage.src,undefined);
 const opening = attachment.children[1].onclick();
 const original = new URL(requests[0].url,'http://localhost');
 assert.equal(original.searchParams.get('thread_id'),first.id);
@@ -588,12 +585,15 @@ assert.equal(wechatSendButton.textContent,'确认发送图片');
 assert.equal(wechatSendButton.disabled,false);
 const preview = wechatImageDraftPreview.src;
 assert.match(preview,/^blob:/);
-assert.equal(wechatImageDraftToggle.getAttribute('aria-pressed'),'false');
-toggleWechatImageDraft();
-assert.equal(wechatImageDraftToggle.getAttribute('aria-pressed'),'true');
-toggleWechatImageDraft();
-assert.equal(wechatImageDraftToggle.getAttribute('aria-pressed'),'false');
-toggleWechatImageDraft();
+openWechatImageDraft();
+assert.equal(wechatMediaViewer.open,true);
+assert.equal(wechatMediaTitle.textContent,'待发送图片预览');
+assert.equal(wechatMediaImage.src,preview);
+assert.equal(wechatMediaDownload.hidden,true);
+wechatMediaViewer.close();
+assert.equal(wechatMediaImage.hidden,true);
+assert.equal(wechatImageDraftPreview.src,preview);
+assert.equal(resolveObjectURL(preview).size,blob.size);
 assert.equal(paste([blob]),false);
 assert.equal(wechatImageDraftPreview.src,preview);
 assert.equal(requests.length,0);
@@ -611,7 +611,6 @@ assert.equal(focused,wechatText);
 assert.equal(resolveObjectURL(secondPreview),undefined);
 selectWechatRecipient(first);
 assert.equal(wechatImageDraftPreview.src,preview);
-assert.equal(wechatImageDraftToggle.getAttribute('aria-pressed'),'false');
 wechatText.value = '图片分开发送，正文还在';
 await sendWechatMessage();
 assert.match(confirmations[0],/wxid_friend_1.*[\s\S]*发送这张图片/);

@@ -17,7 +17,6 @@ const wechatImageTypes = new Set(['image/png','image/jpeg']);
 let unboundWechatDraft = '';
 let recentWechatRequest = null, recentWechatSignature = null;
 let wechatHistoryRequest = null, wechatHistoryItems = [], wechatHistoryCursor = null, wechatHistoryExpanded = false;
-const expandedWechatMedia = new Set();
 let wechatMediaRequest = null, wechatMediaObjectUrl = null;
 let handoffRefreshGeneration = 0, handoffSignature = '';
 const pendingHandoffClaims = new Set();
@@ -87,7 +86,6 @@ function clearWechatHistory(){
   wechatHistoryItems = [];
   wechatHistoryCursor = null;
   wechatHistoryExpanded = false;
-  expandedWechatMedia.clear();
   wechatHistoryList.replaceChildren();
   wechatHistoryTitle.textContent = '聊天记录';
   wechatHistoryRefresh.hidden = true;
@@ -130,6 +128,22 @@ function clearWechatMedia(){
   if(wechatMediaObjectUrl) URL.revokeObjectURL(wechatMediaObjectUrl);
   wechatMediaObjectUrl = null;
 }
+
+// 预览复用现有图片地址。关闭弹窗只清理弹窗引用，草稿图片由输入框管理。
+function showWechatImagePreview(src,title){
+  clearWechatMedia();
+  wechatMediaTitle.textContent = title;
+  wechatMediaStatus.textContent = '';
+  wechatMediaImage.alt = title;
+  wechatMediaImage.onerror = () => {
+    wechatMediaImage.hidden = true;
+    wechatMediaStatus.textContent = '图片暂时无法预览。';
+  };
+  wechatMediaImage.src = src;
+  wechatMediaImage.hidden = false;
+  if(!wechatMediaViewer.open) wechatMediaViewer.showModal();
+}
+
 async function openWechatMedia(conversation,message,label){
   clearWechatMedia();
   const request = new AbortController();
@@ -177,9 +191,11 @@ async function openWechatMedia(conversation,message,label){
     if(wechatMediaRequest === request) wechatMediaStatus.textContent = '读取原件失败，请稍后重试。';
   }
 }
-wechatMediaViewer.addEventListener('close',clearWechatMedia);
+wechatMediaViewer.addEventListener('close',() => {
+  if(!wechatMediaViewer.open) clearWechatMedia();
+});
 
-// 历史缩略图在当前气泡里展开，沿用预览资源；原件仍由单独按钮获取。
+// 点击缩略图时在预览窗口沿用同一资源。查看原件的按钮会单独请求原始文件。
 function renderWechatMedia(conversation,message){
   const label = {image:'图片',sticker:'表情包'}[message.media?.kind];
   if(!conversation || !label) return null;
@@ -188,19 +204,14 @@ function renderWechatMedia(conversation,message){
   const preview = document.createElement('button');
   preview.type = 'button';
   preview.className = 'wechat-attachment-preview';
-  preview.setAttribute('aria-label',`放大${label}预览`);
-  preview.setAttribute('aria-pressed',String(expandedWechatMedia.has(message.id)));
-  preview.onclick = () => {
-    const expanded = expandedWechatMedia.has(message.id);
-    if(expanded) expandedWechatMedia.delete(message.id);
-    else expandedWechatMedia.add(message.id);
-    preview.setAttribute('aria-pressed',String(!expanded));
-  };
+  preview.setAttribute('aria-label',`查看${label}预览`);
+  preview.setAttribute('aria-haspopup','dialog');
   const image = document.createElement('img');
   image.loading = 'lazy';
   image.alt = '';
   image.onerror = () => { preview.hidden = true; };
   image.src = wechatMediaUrl(conversation,message,'preview');
+  preview.onclick = () => showWechatImagePreview(image.src,label + '预览');
   preview.append(image);
   const open = document.createElement('button');
   open.type = 'button';
@@ -266,7 +277,6 @@ async function loadWechatConversation({older = false,quiet = false} = {}){
       wechatHistoryItems = [];
       wechatHistoryCursor = null;
       wechatHistoryExpanded = false;
-      expandedWechatMedia.clear();
       wechatHistoryList.replaceChildren();
       wechatHistoryOlder.hidden = true;
       wechatHistoryStatus.textContent = '当前没有可查看的聊天记录。';
@@ -865,22 +875,18 @@ function handleWechatComposerKeydown(event){
   if(!event.repeat) void sendWechatMessage();
 }
 
-// 草稿随会话切换。换图时恢复缩略图，避免沿用上一个会话的展开状态。
+// 输入框只显示选中会话的图片草稿。切换会话时复用该会话自己的文件地址。
 function renderWechatImageDraft(){
   const draft = wechatImageDrafts.get(wechatRecipientKey(selectedWechatRecipient));
   wechatImageDraft.hidden = !draft;
-  const url = draft?.url || '';
-  if(wechatImageDraftPreview.src === url) return;
-  wechatImageDraftToggle.setAttribute('aria-pressed','false');
-  if(url) wechatImageDraftPreview.src = url;
-  else wechatImageDraftPreview.removeAttribute('src');
+  if(!draft) wechatImageDraftPreview.removeAttribute('src');
+  else if(wechatImageDraftPreview.src !== draft.url) wechatImageDraftPreview.src = draft.url;
 }
 
-// 点击缩略图只调整输入框里的预览尺寸，发送仍需从独立按钮或输入框确认。
-function toggleWechatImageDraft(){
-  if(wechatImageDraft.hidden) return;
-  const expanded = wechatImageDraftToggle.getAttribute('aria-pressed') === 'true';
-  wechatImageDraftToggle.setAttribute('aria-pressed',String(!expanded));
+// 预览草稿只读取本地图片，沿用绑定到当前收件人的草稿。
+function openWechatImageDraft(){
+  const draft = wechatImageDrafts.get(wechatRecipientKey(selectedWechatRecipient));
+  if(draft) showWechatImagePreview(draft.url,'待发送图片预览');
 }
 
 // 只接管剪贴板里的图片文件，纯文本仍由浏览器按光标位置粘贴。
