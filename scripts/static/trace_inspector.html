@@ -1,0 +1,1538 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mahjong Ops Agent · Trace 人工排查与多 AI 独立分析工作台</title>
+  <style>
+    :root {
+      --bg: #f5f7fb;
+      --surface: #ffffff;
+      --surface-soft: #f8fafc;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-subtle: #64748b;
+      --blue: #2563eb;
+      --blue-soft: #eff6ff;
+      --purple: #7c3aed;
+      --purple-soft: #f5f3ff;
+      --teal: #0f766e;
+      --teal-soft: #f0fdfa;
+      --green: #15803d;
+      --green-soft: #f0fdf4;
+      --red: #dc2626;
+      --red-soft: #fef2f2;
+      --amber: #b45309;
+      --amber-soft: #fffbeb;
+      --radius: 10px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.55;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* 顶栏 */
+    header {
+      height: 54px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+      flex-shrink: 0;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+    }
+    .brand-badge {
+      background: var(--blue-soft);
+      color: var(--blue);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .adhoc-box {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .adhoc-box input {
+      width: 260px;
+      padding: 5px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      font-size: 12px;
+      font-family: var(--mono);
+    }
+
+    /* 通用按钮与标签 */
+    button, .btn {
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 5px 11px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.12s ease;
+    }
+    button:hover:not(:disabled) {
+      background: var(--surface-soft);
+      border-color: #94a3b8;
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.primary {
+      background: var(--blue);
+      color: #fff;
+      border-color: var(--blue);
+    }
+    button.primary:hover:not(:disabled) { background: #1d4ed8; }
+    button.purple {
+      background: var(--purple);
+      color: #fff;
+      border-color: var(--purple);
+    }
+    button.purple:hover:not(:disabled) { background: #6d28d9; }
+    button.teal {
+      background: var(--teal);
+      color: #fff;
+      border-color: var(--teal);
+    }
+    button.teal:hover:not(:disabled) { background: #115e59; }
+    button.ghost {
+      border-color: transparent;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 3px 7px;
+    }
+    button.ghost:hover { background: var(--surface-soft); color: var(--text); }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .pill.red { background: var(--red-soft); color: var(--red); border: 1px solid #fecaca; }
+    .pill.green { background: var(--green-soft); color: var(--green); border: 1px solid #bbf7d0; }
+    .pill.blue { background: var(--blue-soft); color: var(--blue); border: 1px solid #bfdbfe; }
+    .pill.purple { background: var(--purple-soft); color: var(--purple); border: 1px solid #ddd6fe; }
+    .pill.amber { background: var(--amber-soft); color: var(--amber); border: 1px solid #fde68a; }
+    .pill.gray { background: #f1f5f9; color: var(--text-muted); border: 1px solid var(--border); }
+
+    /* 主三栏布局 */
+    .workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 300px minmax(0, 1fr) 430px;
+      min-height: 0;
+    }
+    .workspace.compare-mode {
+      grid-template-columns: 260px minmax(0, 1fr) 680px;
+    }
+    .workspace.hide-ai {
+      grid-template-columns: 300px minmax(0, 1fr) 0px;
+    }
+    @media (max-width: 1280px) {
+      .workspace { grid-template-columns: 260px minmax(0, 1fr) 360px; }
+    }
+
+    /* 左侧案例列 */
+    aside.sidebar {
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .sidebar-controls {
+      padding: 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .sidebar-controls input[type="search"] {
+      width: 100%;
+      padding: 7px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      font-size: 13px;
+    }
+    .filter-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .filter-row label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+    .case-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .case-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      cursor: pointer;
+      background: var(--surface);
+      transition: all 0.12s ease;
+    }
+    .case-item:hover { border-color: #94a3b8; background: var(--surface-soft); }
+    .case-item.active {
+      border-color: var(--blue);
+      background: var(--blue-soft);
+      box-shadow: 0 0 0 1px var(--blue);
+    }
+    .case-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+    .case-name {
+      font-weight: 600;
+      font-size: 13px;
+      word-break: break-word;
+    }
+    .case-snippet {
+      font-size: 12px;
+      color: var(--text-muted);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      margin-bottom: 6px;
+    }
+    .case-meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: center;
+      font-size: 11px;
+      color: var(--text-subtle);
+    }
+
+    /* 中间 Trace 主区 */
+    main.trace-pane {
+      overflow-y: auto;
+      padding: 18px 20px 60px;
+      min-width: 0;
+    }
+    .empty-state {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-subtle);
+      text-align: center;
+      gap: 8px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      margin-bottom: 16px;
+    }
+    .overview-card { padding: 16px 18px; }
+    .overview-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .overview-title {
+      font-size: 17px;
+      font-weight: 700;
+      margin: 0 0 4px 0;
+      word-break: break-word;
+    }
+    .overview-sub {
+      font-size: 12px;
+      color: var(--text-subtle);
+      font-family: var(--mono);
+      word-break: break-all;
+    }
+    .dialogue-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin: 12px 0;
+    }
+    .bubble {
+      border-radius: 8px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      background: var(--surface-soft);
+    }
+    .bubble.user { background: #f8fafc; border-left: 3px solid var(--blue); }
+    .bubble.agent { background: #f0fdf4; border-left: 3px solid var(--green); }
+    .bubble-label {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-subtle);
+      margin-bottom: 4px;
+      text-transform: uppercase;
+    }
+    .bubble-text {
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 13.5px;
+    }
+
+    .failure-box {
+      background: var(--red-soft);
+      border: 1px solid #fecaca;
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-top: 10px;
+    }
+    .failure-box-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--red);
+      margin-bottom: 6px;
+    }
+    .failure-item {
+      font-size: 12.5px;
+      margin-bottom: 4px;
+      color: #7f1d1d;
+    }
+    .failure-item code {
+      background: rgba(220, 38, 38, 0.1);
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+    .stats-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px dashed var(--border);
+    }
+
+    /* 轮次卡片 */
+    .step-card {
+      overflow: hidden;
+    }
+    .step-header {
+      background: var(--surface-soft);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .step-title {
+      font-weight: 700;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .step-num {
+      background: var(--text);
+      color: #fff;
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+    .step-quadrants {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1px;
+      background: var(--border);
+    }
+    @media (max-width: 1100px) {
+      .step-quadrants { grid-template-columns: 1fr; }
+    }
+    .quad {
+      background: var(--surface);
+      padding: 14px 16px;
+      min-width: 0;
+    }
+    .quad-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .quad-title {
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .quad-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+    .quad.ctx .quad-dot { background: var(--blue); }
+    .quad.dec .quad-dot { background: var(--purple); }
+    .quad.rea .quad-dot { background: var(--teal); }
+    .quad.rev .quad-dot { background: var(--amber); }
+
+    .fact-item {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      margin-bottom: 7px;
+      background: var(--surface-soft);
+    }
+    .fact-item.highlight {
+      border-color: #bfdbfe;
+      background: var(--blue-soft);
+    }
+    .fact-item summary {
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .fact-item summary::-webkit-details-marker { display: none; }
+    .fact-k {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .fact-v {
+      font-size: 12.5px;
+      color: var(--text);
+      word-break: break-word;
+    }
+    pre.json-block {
+      margin: 8px 0 0;
+      padding: 8px 10px;
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.45;
+      overflow-x: auto;
+      max-height: 360px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .reasoning-highlight {
+      background: var(--teal-soft);
+      border: 1px solid #99f6e4;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 13.5px;
+      color: #134e4a;
+      margin-bottom: 10px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .tool-card {
+      border: 1px solid #ddd6fe;
+      background: var(--purple-soft);
+      border-radius: 8px;
+      padding: 9px 11px;
+      margin-bottom: 8px;
+    }
+    .tool-card.error {
+      border-color: #fecaca;
+      background: var(--red-soft);
+    }
+    .tool-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-weight: 700;
+      font-size: 12.5px;
+      font-family: var(--mono);
+    }
+    .alert-banner {
+      background: var(--red-soft);
+      border: 1px solid #fca5a5;
+      color: #991b1b;
+      border-radius: 7px;
+      padding: 8px 10px;
+      margin-bottom: 8px;
+      font-size: 12px;
+    }
+    .review-card {
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      border: 1px solid var(--border);
+    }
+    .review-card.approved { background: var(--green-soft); border-color: #bbf7d0; }
+    .review-card.rejected { background: var(--red-soft); border-color: #fecaca; }
+    .review-item-row {
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px dashed rgba(15, 23, 42, 0.12);
+      font-size: 12px;
+    }
+
+    /* 右侧 AI 独立分析栏 */
+    aside.ai-pane {
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .ai-header {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ai-header-title { font-weight: 700; font-size: 14px; }
+    .ai-tabs {
+      display: flex;
+      border-bottom: 1px solid var(--border);
+      padding: 0 10px;
+      gap: 4px;
+      background: var(--surface-soft);
+    }
+    .ai-tab {
+      border: none;
+      background: transparent;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      padding: 9px 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+    .ai-tab.active {
+      color: var(--blue);
+      border-bottom-color: var(--blue);
+    }
+    .ai-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+    }
+    .ai-compare-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px;
+    }
+    .ai-compare-col {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      background: var(--surface-soft);
+    }
+    .ai-action-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .ai-meta {
+      font-size: 11.5px;
+      color: var(--text-subtle);
+      margin-bottom: 10px;
+    }
+    .md-content {
+      font-size: 13px;
+      line-height: 1.65;
+      color: var(--text);
+      word-break: break-word;
+    }
+    .md-content h3, .md-content h4 {
+      margin: 14px 0 6px;
+      font-size: 13.5px;
+      color: var(--text);
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 3px;
+    }
+    .md-content ul, .md-content ol { padding-left: 18px; margin: 6px 0; }
+    .md-content li { margin-bottom: 4px; }
+    .md-content code {
+      font-family: var(--mono);
+      background: #f1f5f9;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 12px;
+    }
+    .md-content p { margin: 6px 0; }
+
+    .import-box {
+      margin-top: 14px;
+      border-top: 1px dashed var(--border);
+      padding-top: 10px;
+    }
+    .import-box textarea {
+      width: 100%;
+      min-height: 110px;
+      padding: 8px;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      font-family: var(--sans);
+      font-size: 12.5px;
+      resize: vertical;
+    }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      background: #0f172a;
+      color: #fff;
+      padding: 9px 14px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.2);
+      z-index: 999;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <a id="backToDevLink" class="btn" href="/developer" style="display:none;text-decoration:none;">← 开发者工具</a>
+      <span>麻将馆 Agent · Trace 排查工作台</span>
+      <span class="brand-badge">四栏因果视图 + 多 AI 独立分析</span>
+    </div>
+    <div class="header-actions">
+      <div class="adhoc-box">
+        <input id="adhocPathInput" type="text" placeholder="或直接填本地 trace 路径，如 runtime_data/.../xxx.trace.json" />
+        <button id="loadAdhocBtn">加载文件</button>
+      </div>
+      <button id="toggleCompareBtn">多视角并排对比</button>
+      <button id="refreshBtn">刷新列表</button>
+    </div>
+  </header>
+
+  <div id="workspace" class="workspace">
+    <!-- 左侧：案例列表 -->
+    <aside class="sidebar">
+      <div class="sidebar-controls">
+        <input id="searchInput" type="search" placeholder="搜索场景名、用户输入、失败断言..." />
+        <div class="filter-row">
+          <label><input id="onlyFailedCheckbox" type="checkbox" checked /> 只看失败案例</label>
+          <span id="caseCountLabel">0 条</span>
+        </div>
+      </div>
+      <div id="caseList" class="case-list"></div>
+    </aside>
+
+    <!-- 中间：Trace 四栏逐轮视图 -->
+    <main id="tracePane" class="trace-pane">
+      <div class="empty-state">
+        <div style="font-size: 16px; font-weight: 600; color: var(--text);">从左侧选择一个失败案例开始排查</div>
+        <div>每一轮自动拆解为：给模型看了什么 · 模型做了什么决策 · 模型为什么这么做 · 审查依据是什么</div>
+      </div>
+    </main>
+
+    <!-- 右侧：DS / Antigravity / Codex 独立分析面板 -->
+    <aside class="ai-pane">
+      <div class="ai-header">
+        <span class="ai-header-title">AI 独立辅助分析</span>
+        <button id="copyBundleBtn" title="复制浓缩后的标准诊断包，可直接粘给 Antigravity 或 Codex">复制诊断包</button>
+      </div>
+      <div id="aiTabs" class="ai-tabs">
+        <button class="ai-tab active" data-provider="configured_llm">配置模型 (API)</button>
+        <button class="ai-tab" data-provider="antigravity">Antigravity</button>
+        <button class="ai-tab" data-provider="codex">Codex</button>
+        <button class="ai-tab" data-provider="external">其他 AI / CLI</button>
+      </div>
+      <div id="aiBody" class="ai-body">
+        <div class="empty-state" style="font-size: 13px;">选定案例后，可用你自己在 .env 中配置的模型一键分析，或接入 Antigravity / Codex / 其他自定义 CLI 独立分析并排对比。</div>
+      </div>
+    </aside>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <!-- __BOOTSTRAP_DATA__ -->
+
+  <script>
+    const BOOTSTRAP = window.__TRACE_INSPECTOR_BOOTSTRAP__ || null;
+    const INSPECTOR_CONFIG = window.__TRACE_INSPECTOR_CONFIG__ || {};
+    const API_PREFIX = (typeof INSPECTOR_CONFIG.api_prefix === "string" && INSPECTOR_CONFIG.api_prefix)
+      ? INSPECTOR_CONFIG.api_prefix.replace(/\/+$/, "")
+      : "/api";
+    const STATIC_MODE = Boolean(BOOTSTRAP && BOOTSTRAP.static_mode);
+
+    function apiUrl(subpath) {
+      return `${API_PREFIX}${subpath}`;
+    }
+
+    const state = {
+      capabilities: (BOOTSTRAP && BOOTSTRAP.capabilities) || {},
+      cases: [],
+      selectedCaseId: null,
+      selectedAdhocPath: null,
+      detail: null,
+      activeProvider: "configured_llm",
+      compareMode: false,
+      loadingProvider: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function prettyJson(obj) {
+      try {
+        return JSON.stringify(obj, null, 2);
+      } catch {
+        return String(obj);
+      }
+    }
+
+    // 轻量安全 Markdown 渲染器（纯本地零外部依赖）
+    function renderMarkdown(md) {
+      if (!md) return "";
+      const escaped = escapeHtml(md);
+      const lines = escaped.split(/\r?\n/);
+      const out = [];
+      let inList = false;
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) {
+          if (inList) { out.push("</ul>"); inList = false; }
+          continue;
+        }
+        const fmt = (s) => s
+          .replace(/`([^`]+)`/g, "<code>$1</code>")
+          .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+        if (line.startsWith("### ")) {
+          if (inList) { out.push("</ul>"); inList = false; }
+          out.push(`<h3>${fmt(line.slice(4))}</h3>`);
+        } else if (line.startsWith("## ")) {
+          if (inList) { out.push("</ul>"); inList = false; }
+          out.push(`<h3>${fmt(line.slice(3))}</h3>`);
+        } else if (line.startsWith("- ") || line.startsWith("* ")) {
+          if (!inList) { out.push("<ul>"); inList = true; }
+          out.push(`<li>${fmt(line.slice(2))}</li>`);
+        } else if (/^\d+\.\s+/.test(line)) {
+          if (!inList) { out.push("<ul>"); inList = true; }
+          out.push(`<li>${fmt(line.replace(/^\d+\.\s+/, ""))}</li>`);
+        } else {
+          if (inList) { out.push("</ul>"); inList = false; }
+          out.push(`<p>${fmt(line)}</p>`);
+        }
+      }
+      if (inList) out.push("</ul>");
+      return out.join("");
+    }
+
+    async function apiGet(url) {
+      const resp = await fetch(url);
+      const data = await resp.json();
+      if (!resp.ok || data.ok === false) {
+        throw new Error(data.error || `请求失败 (${resp.status})`);
+      }
+      return data;
+    }
+
+    async function apiPost(url, payload) {
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok || data.ok === false) {
+        throw new Error(data.error || `请求失败 (${resp.status})`);
+      }
+      return data;
+    }
+
+    async function loadCapabilities() {
+      if (STATIC_MODE) return;
+      try {
+        const res = await apiGet(apiUrl("/capabilities"));
+        state.capabilities = res.capabilities || {};
+      } catch (e) {
+        console.warn("capabilities error", e);
+      }
+    }
+
+    async function loadCases() {
+      const onlyFailed = $("onlyFailedCheckbox").checked;
+      if (STATIC_MODE) {
+        state.cases = (BOOTSTRAP.cases || []).filter((c) => !onlyFailed || c.is_failed);
+        renderCaseList();
+        if (!state.selectedCaseId && state.cases.length) {
+          selectCase(state.cases[0].id);
+        }
+        return;
+      }
+      try {
+        const res = await apiGet(apiUrl(`/cases?only_failed=${onlyFailed ? "true" : "false"}&limit=200`));
+        state.cases = res.cases || [];
+        renderCaseList();
+        if (!state.selectedCaseId && !state.selectedAdhocPath && state.cases.length) {
+          const firstWithTrace = state.cases.find((c) => c.has_trace) || state.cases[0];
+          selectCase(firstWithTrace.id);
+        }
+      } catch (e) {
+        showToast("加载案例列表失败：" + e.message);
+      }
+    }
+
+    function renderCaseList() {
+      const q = $("searchInput").value.trim().toLowerCase();
+      const filtered = state.cases.filter((c) => {
+        if (!q) return true;
+        const hay = [
+          c.scenario_id, c.group, c.user_input, c.final_reply,
+          ...(c.failed_check_names || []),
+        ].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+      $("caseCountLabel").textContent = `${filtered.length} 条`;
+
+      const container = $("caseList");
+      if (!filtered.length) {
+        container.innerHTML = `<div class="empty-state" style="padding:24px;font-size:12.5px;text-align:left;align-items:flex-start;">
+          <div style="font-weight:700;color:var(--text);">当前筛选下暂无评测报告</div>
+          <div>1. 可取消勾选「只看失败案例」查看已通过的回放；</div>
+          <div>2. 或在顶部输入框直接填写任意 <code>runtime_data/.../*.trace.json</code> 路径加载单条 Trace；</div>
+          <div>3. 刚拉取仓库的新环境可先运行一条回放或测试生成 <code>runtime_data/</code> 报告。</div>
+        </div>`;
+        return;
+      }
+
+      container.innerHTML = filtered.map((c) => {
+        const active = c.id === state.selectedCaseId ? "active" : "";
+        const statusPill = c.is_failed
+          ? `<span class="pill red">失败</span>`
+          : `<span class="pill green">${escapeHtml(c.status)}</span>`;
+        const traceTag = c.has_trace
+          ? ""
+          : `<span class="pill amber">无原始trace</span>`;
+        const aiBadges = (c.analyses_present || []).map((p) => {
+          const label = p === "configured_llm" || p === "deepseek"
+            ? "API"
+            : (p === "antigravity" ? "AGY" : (p === "codex" ? "Codex" : "EXT"));
+          return `<span class="pill blue">${label}</span>`;
+        }).join("");
+        const failCount = (c.failed_check_names || []).length;
+        const failTag = failCount ? `<span class="pill red">${failCount} 项断言失败</span>` : "";
+        return `
+          <div class="case-item ${active}" data-id="${escapeHtml(c.id)}">
+            <div class="case-title-row">
+              <div class="case-name">${escapeHtml(c.scenario_id)}</div>
+              ${statusPill}
+            </div>
+            <div class="case-snippet">${escapeHtml(c.user_input || "（无客户原话摘要）")}</div>
+            <div class="case-meta-row">
+              <span>${escapeHtml(c.group)}</span>
+              <span>· ${escapeHtml(c.updated_at || "")}</span>
+              ${traceTag}${failTag}${aiBadges}
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      container.querySelectorAll(".case-item").forEach((el) => {
+        el.addEventListener("click", () => selectCase(el.dataset.id));
+      });
+    }
+
+    async function selectCase(caseId) {
+      state.selectedCaseId = caseId;
+      state.selectedAdhocPath = null;
+      renderCaseList();
+      $("tracePane").innerHTML = `<div class="empty-state">正在解析 Trace 四栏视图...</div>`;
+      if (STATIC_MODE) {
+        state.detail = (BOOTSTRAP.details || {})[caseId] || null;
+        renderDetail();
+        renderAiPane();
+        return;
+      }
+      try {
+        const res = await apiGet(apiUrl(`/case?id=${encodeURIComponent(caseId)}`));
+        state.detail = res;
+        renderDetail();
+        renderAiPane();
+      } catch (e) {
+        $("tracePane").innerHTML = `<div class="empty-state">加载失败：${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function loadAdhocTrace(overridePath, overrideTraceId) {
+      const path = (overridePath ?? $("adhocPathInput").value).trim();
+      if (!path) return;
+      if (overridePath) {
+        $("adhocPathInput").value = path;
+      }
+      if (STATIC_MODE) {
+        showToast("离线快照模式不支持动态加载新路径，请启动本地服务。");
+        return;
+      }
+      try {
+        const qs = new URLSearchParams({ path });
+        if (overrideTraceId) qs.set("trace_id", overrideTraceId);
+        const res = await apiGet(apiUrl(`/adhoc?${qs.toString()}`));
+        state.selectedCaseId = null;
+        state.selectedAdhocPath = path;
+        state.detail = res;
+        renderCaseList();
+        renderDetail();
+        renderAiPane();
+        showToast("已加载指定 Trace 文件");
+      } catch (e) {
+        showToast("加载失败：" + e.message);
+      }
+    }
+
+    function renderDetail() {
+      const pane = $("tracePane");
+      if (!state.detail || !state.detail.trace) {
+        pane.innerHTML = `<div class="empty-state">未找到该案例的详细 Trace 数据。</div>`;
+        return;
+      }
+      const { case: meta, trace } = state.detail;
+      const ov = trace.overview || {};
+      const steps = trace.steps || [];
+
+      const failedChecksHtml = (ov.failed_checks && ov.failed_checks.length)
+        ? `
+          <div class="failure-box">
+            <div class="failure-box-title">为什么被判失败（${ov.failed_checks.length} 项）</div>
+            ${ov.failed_checks.map((chk) => `
+              <div class="failure-item">
+                <code>${escapeHtml(chk.name)}</code> — ${escapeHtml(chk.reason)}
+              </div>
+            `).join("")}
+            ${ov.semantic_summary ? `
+              <details style="margin-top:6px;">
+                <summary style="cursor:pointer;font-size:12px;color:#991b1b;font-weight:600;">展开独立语义判定详情</summary>
+                <pre class="json-block">${escapeHtml(prettyJson(ov.semantic_summary))}</pre>
+              </details>
+            ` : ""}
+          </div>
+        `
+        : (ov.semantic_summary ? `
+          <div class="fact-item" style="margin-top:10px;">
+            <details>
+              <summary><span class="fact-k">独立语义判定结果</span><span class="fact-v">${escapeHtml(prettyJson(ov.semantic_summary).slice(0, 220))}</span></summary>
+              <pre class="json-block">${escapeHtml(prettyJson(ov.semantic_summary))}</pre>
+            </details>
+          </div>
+        ` : "");
+
+      const contractStatPill = ov.contract_alert_count > 0
+        ? `<span class="pill red">工具/契约告警 ${ov.contract_alert_count} 条（建议重点排查工具/Schema）</span>`
+        : `<span class="pill green">无工具/契约异常</span>`;
+
+      const reviewStatPill = ov.review_rejection_count > 0
+        ? `<span class="pill amber">审查打回 ${ov.review_rejection_count} 次</span>`
+        : `<span class="pill gray">审查打回 0 次</span>`;
+
+      const overviewHtml = `
+        <section class="card overview-card">
+          <div class="overview-head">
+            <div>
+              <h2 class="overview-title">${escapeHtml(meta.scenario_id || "Trace 详情")}</h2>
+              <div class="overview-sub">trace: ${escapeHtml(meta.trace_path || "无原始 trace 文件")} ${meta.report_path ? `| report: ${escapeHtml(meta.report_path)}` : ""}</div>
+            </div>
+            <div>
+              ${meta.is_failed ? `<span class="pill red">FAILED</span>` : `<span class="pill green">${escapeHtml(meta.status)}</span>`}
+            </div>
+          </div>
+
+          <div class="dialogue-grid">
+            <div class="bubble user">
+              <div class="bubble-label">客户原话（${escapeHtml(ov.sender_name || "客户")}）</div>
+              <div class="bubble-text">${escapeHtml(ov.user_input || "（空）")}</div>
+            </div>
+            <div class="bubble agent">
+              <div class="bubble-label">Agent 最终回复（${escapeHtml(ov.objective_status || "终态")}）</div>
+              <div class="bubble-text">${escapeHtml(ov.final_reply || "（无外发文本）")}</div>
+            </div>
+          </div>
+
+          ${failedChecksHtml}
+
+          <div class="stats-strip">
+            <span class="pill blue">共 ${ov.step_count || 0} 轮主模型决策</span>
+            <span class="pill gray">原始事件 ${ov.raw_event_count || 0} 条</span>
+            ${reviewStatPill}
+            ${contractStatPill}
+          </div>
+        </section>
+      `;
+
+      const stepsHtml = steps.length
+        ? steps.map(renderStepCard).join("")
+        : `<div class="card overview-card" style="color:var(--text-muted);">该案例未包含逐轮 <code>context_built</code> 原始 trace 事件（可能是早期报告或前置阶段报错，可查看上方失败原因）。</div>`;
+
+      pane.innerHTML = overviewHtml + stepsHtml;
+    }
+
+    function renderStepCard(st) {
+      const ctx = st.context_view || {};
+      const dec = st.decision_view || {};
+      const rea = st.reasoning_view || {};
+      const rev = st.review_view || {};
+      const ps = ctx.prompt_stats || {};
+      const llmMeta = rea.llm_meta || {};
+
+      // ① 给模型看了什么
+      const ctxCards = (ctx.summary_cards || []).map((card) => `
+        <details class="fact-item ${card.highlight ? "highlight" : ""}">
+          <summary>
+            <span class="fact-k"><span>${escapeHtml(card.title)}</span><span style="font-weight:400;color:var(--text-subtle);">点开看原文</span></span>
+            <span class="fact-v">${escapeHtml(card.summary)}</span>
+          </summary>
+          <pre class="json-block">${escapeHtml(prettyJson(card.data))}</pre>
+        </details>
+      `).join("");
+
+      const promptInfo = ps.system_chars
+        ? `<span class="pill gray">Sys ${(ps.system_chars / 1000).toFixed(1)}k字 · User ${(ps.user_chars / 1000).toFixed(1)}k字${ps.estimated_tokens ? ` · ~${ps.estimated_tokens} tok` : ""}</span>`
+        : "";
+
+      const promptDetails = (ctx.prompt_messages && ctx.prompt_messages.length)
+        ? `
+          <details class="fact-item" style="margin-top:8px;">
+            <summary><span class="fact-k">查看发给模型的完整 Messages（${ctx.prompt_messages.length} 条）</span><span class="fact-v">System Prompt 默认折叠，防止刷屏</span></summary>
+            ${ctx.prompt_messages.map((m) => `
+              <details style="margin-top:6px;">
+                <summary style="cursor:pointer;font-size:12px;font-weight:600;">[${escapeHtml(m.role)}] ${m.char_count} 字符${m.is_large_system ? "（巨型系统提示词）" : ""}</summary>
+                <pre class="json-block">${escapeHtml(m.content)}</pre>
+              </details>
+            `).join("")}
+          </details>
+        ` : "";
+
+      const toolsListHint = (ctx.available_tool_names && ctx.available_tool_names.length)
+        ? `<div style="font-size:11.5px;color:var(--text-subtle);margin-top:6px;">本轮开放工具（${ctx.available_tool_names.length}）：<code>${escapeHtml(ctx.available_tool_names.join(", "))}</code></div>`
+        : "";
+
+      // ② 模型做了什么决策
+      const alertsHtml = (dec.contract_alerts || []).map((al) => `
+        <div class="alert-banner">
+          <strong>工具 / 合同契约告警：</strong>${escapeHtml(al.message)}
+          <details style="margin-top:4px;">
+            <summary style="cursor:pointer;font-size:11.5px;">展开告警详情</summary>
+            <pre class="json-block">${escapeHtml(prettyJson(al.detail))}</pre>
+          </details>
+        </div>
+      `).join("");
+
+      const pairedToolsHtml = (dec.paired_tools || []).map((pt) => {
+        const res = pt.result || {};
+        const isErr = res.allowed === false || Boolean(res.error);
+        return `
+          <div class="tool-card ${isErr ? "error" : ""}">
+            <div class="tool-head">
+              <span>#${pt.index} ${escapeHtml(pt.name)}</span>
+              ${isErr ? `<span class="pill red">失败/拒绝</span>` : `<span class="pill green">已执行</span>`}
+            </div>
+            <div style="font-size:12px;margin-top:4px;color:var(--text-muted);">
+              <strong>结果摘要：</strong>${escapeHtml(res.result_preview || "（无返回值）")}
+            </div>
+            <details style="margin-top:5px;">
+              <summary style="cursor:pointer;font-size:11.5px;color:var(--text-subtle);">展开参数与完整返回</summary>
+              <div style="font-size:11px;font-weight:700;margin-top:4px;">入参 arguments:</div>
+              <pre class="json-block">${escapeHtml(prettyJson(pt.arguments))}</pre>
+              <div style="font-size:11px;font-weight:700;margin-top:6px;">返回 result / error:</div>
+              <pre class="json-block">${escapeHtml(prettyJson(res))}</pre>
+            </details>
+          </div>
+        `;
+      }).join("");
+
+      const replyDraftHtml = dec.reply_to_user
+        ? `
+          <div class="bubble agent" style="margin-top:8px;">
+            <div class="bubble-label">本轮拟发回复（reply_to_user）</div>
+            <div class="bubble-text">${escapeHtml(dec.reply_to_user)}</div>
+          </div>
+        ` : "";
+
+      // ③ 模型为什么这么做
+      const llmBadge = llmMeta.elapsed_ms
+        ? `<span class="pill gray">${(llmMeta.elapsed_ms / 1000).toFixed(1)}s${llmMeta.reasoning_chars ? ` · 思考 ${llmMeta.reasoning_chars} 字` : ""}</span>`
+        : "";
+
+      const objectiveStateHtml = (rea.objective_state && Object.keys(rea.objective_state).length)
+        ? `
+          <details class="fact-item" open>
+            <summary><span class="fact-k">目标状态（objective_state）</span><span class="fact-v">阶段：${escapeHtml(rea.objective_state.current_phase || "-")} · 活跃局：${escapeHtml(rea.objective_state.active_game_id || "-")}</span></summary>
+            <pre class="json-block">${escapeHtml(prettyJson(rea.objective_state))}</pre>
+          </details>
+        ` : "";
+
+      const planHtml = rea.objective_plan
+        ? `
+          <details class="fact-item">
+            <summary><span class="fact-k">行动计划（objective_plan）</span><span class="fact-v">${escapeHtml(rea.plan_revision_reason || "点开查看计划步骤")}</span></summary>
+            <pre class="json-block">${escapeHtml(prettyJson(rea.objective_plan))}</pre>
+          </details>
+        ` : "";
+
+      // ④ 审查依据是什么
+      const reviewsHtml = (rev.reviews || []).map((r) => {
+        const cls = r.approved ? "approved" : "rejected";
+        const badge = r.approved ? `<span class="pill green">审查通过</span>` : `<span class="pill red">审查打回</span>`;
+        const violations = (r.violations && r.violations.length)
+          ? `<div style="margin-top:5px;">${r.violations.map((v) => `<span class="pill red" style="margin-right:4px;">${escapeHtml(v)}</span>`).join("")}</div>`
+          : "";
+        const itemsHtml = (r.item_reviews || []).map((ir) => `
+          <div class="review-item-row">
+            <div><strong>${escapeHtml(ir.item_id || "item")}</strong> · ${ir.approved ? "通过" : "打回"}</div>
+            ${ir.reasoning_summary ? `<div>理由：${escapeHtml(ir.reasoning_summary)}</div>` : ""}
+            ${ir.suggested_safe_text ? `<div style="color:var(--teal);">建议改写：${escapeHtml(ir.suggested_safe_text)}</div>` : ""}
+            ${ir.violations && ir.violations.length ? `<div style="color:var(--red);">违规：${escapeHtml(ir.violations.join("；"))}</div>` : ""}
+          </div>
+        `).join("");
+        const promptPeek = (r.review_prompt && r.review_prompt.messages)
+          ? `
+            <details style="margin-top:8px;">
+              <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:var(--text-muted);">查看审查模型当时看到了什么输入</summary>
+              ${r.review_prompt.messages.map((m) => `
+                <details style="margin-top:4px;">
+                  <summary style="cursor:pointer;font-size:11.5px;">[${escapeHtml(m.role)}] ${m.char_count} 字符</summary>
+                  <pre class="json-block">${escapeHtml(m.content)}</pre>
+                </details>
+              `).join("")}
+            </details>
+          ` : "";
+
+        return `
+          <div class="review-card ${cls}">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:5px;">
+              <strong>审查范围：${escapeHtml(r.review_scope || r.kind)}</strong>
+              ${badge}
+            </div>
+            <div style="font-size:12.5px;"><strong>审查依据：</strong>${escapeHtml(r.reasoning_summary || "（无摘要）")}</div>
+            ${violations}
+            ${itemsHtml}
+            ${promptPeek}
+          </div>
+        `;
+      }).join("");
+
+      const moneyHtml = (rev.money_checks || []).map((mc) => `
+        <div class="fact-item">
+          <details>
+            <summary>
+              <span class="fact-k">金额事实核验（reply_money_fact_check）</span>
+              <span class="fact-v">status=${escapeHtml(mc.status)} · blocks=${(mc.blocks || []).length}</span>
+            </summary>
+            <pre class="json-block">${escapeHtml(prettyJson(mc))}</pre>
+          </details>
+        </div>
+      `).join("");
+
+      const reviewEmpty = (!reviewsHtml && !moneyHtml)
+        ? `<div style="font-size:12.5px;color:var(--text-subtle);">本轮未触发客户可见审查（通常因为本轮仅执行内部查询/写工具，尚未外发文本）。</div>`
+        : "";
+
+      return `
+        <section class="card step-card">
+          <div class="step-header">
+            <div class="step-title">
+              <span class="step-num">第 ${st.step_number} 轮</span>
+              <span>${escapeHtml(dec.goal || "主模型推理")}</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              ${dec.objective_status ? `<span class="pill purple">${escapeHtml(dec.objective_status)}</span>` : ""}
+              ${rev.has_rejection ? `<span class="pill red">本轮触发审查打回</span>` : ""}
+              ${(dec.contract_alerts || []).length ? `<span class="pill red">工具/契约告警</span>` : ""}
+              ${llmBadge}
+              <span style="font-size:11.5px;color:var(--text-subtle);font-family:var(--mono);">${escapeHtml(st.started_at || "")}</span>
+            </div>
+          </div>
+
+          <div class="step-quadrants">
+            <!-- ① 给模型看了什么 -->
+            <div class="quad ctx">
+              <div class="quad-head">
+                <div class="quad-title"><span class="quad-dot"></span>① 给模型看了什么（Context）</div>
+                ${promptInfo}
+              </div>
+              ${ctxCards || `<div style="color:var(--text-subtle);font-size:12.5px;">无上下文摘要</div>`}
+              ${promptDetails}
+              ${toolsListHint}
+            </div>
+
+            <!-- ② 模型做了什么决策 -->
+            <div class="quad dec">
+              <div class="quad-head">
+                <div class="quad-title"><span class="quad-dot"></span>② 模型做了什么决策（Decision & Tools）</div>
+                <span class="pill gray">工具 ${(dec.paired_tools || []).length} 次</span>
+              </div>
+              ${alertsHtml}
+              ${pairedToolsHtml || `<div style="font-size:12.5px;color:var(--text-subtle);margin-bottom:6px;">本轮未调用业务工具。</div>`}
+              ${replyDraftHtml}
+            </div>
+
+            <!-- ③ 模型为什么这么做 -->
+            <div class="quad rea">
+              <div class="quad-head">
+                <div class="quad-title"><span class="quad-dot"></span>③ 模型为什么这么做（Reasoning）</div>
+              </div>
+              <div class="reasoning-highlight">${escapeHtml(rea.reasoning_summary || "（模型未输出 reasoning_summary，可展开原始响应查看）")}</div>
+              ${rea.plan_revision_reason ? `<div class="fact-item"><span class="fact-k">计划修正原因</span><span class="fact-v">${escapeHtml(rea.plan_revision_reason)}</span></div>` : ""}
+              ${objectiveStateHtml}
+              ${planHtml}
+              ${rea.raw_llm_content ? `
+                <details class="fact-item">
+                  <summary><span class="fact-k">模型原始输出（raw llm_response）</span><span class="fact-v">点击展开</span></summary>
+                  <pre class="json-block">${escapeHtml(rea.raw_llm_content)}</pre>
+                </details>
+              ` : ""}
+            </div>
+
+            <!-- ④ 审查的时候依据是什么 -->
+            <div class="quad rev">
+              <div class="quad-head">
+                <div class="quad-title"><span class="quad-dot"></span>④ 审查依据与结论（Review）</div>
+              </div>
+              ${reviewsHtml}
+              ${moneyHtml}
+              ${reviewEmpty}
+            </div>
+          </div>
+        </section>
+      `;
+    }
+
+    // -----------------------------------------------------------------------
+    // 右侧多 AI 独立分析栏渲染与交互（模型完全由开发者自行配置）
+    // -----------------------------------------------------------------------
+    const PROVIDER_ORDER = ["configured_llm", "antigravity", "codex", "external"];
+    const PROVIDER_META = {
+      configured_llm: { name: "配置模型 (API)", btnClass: "primary", runText: "用当前配置模型分析" },
+      antigravity: { name: "Antigravity", btnClass: "purple", runText: "调用本地 Antigravity 分析" },
+      codex: { name: "Codex", btnClass: "teal", runText: "调用本地 Codex 分析" },
+      external: { name: "其他 AI / 自定义 CLI", btnClass: "primary", runText: "运行自定义 CLI 分析" },
+    };
+
+    function renderAiPane() {
+      const body = $("aiBody");
+      const tabsEl = $("aiTabs");
+      tabsEl.style.display = state.compareMode ? "none" : "flex";
+
+      if (!state.detail) {
+        body.innerHTML = `<div class="empty-state" style="font-size:13px;">请先选择一条案例。</div>`;
+        return;
+      }
+
+      const analyses = state.detail.analyses || {};
+
+      if (state.compareMode) {
+        const visibleProviders = PROVIDER_ORDER.filter((p) => p !== "external" || analyses.external || (state.capabilities.external && state.capabilities.external.available));
+        body.innerHTML = `
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
+            将不同独立模型的尸检结论并排对比，快速识别单一模型的盲区（具体调用模型完全取决于开发者自身的 .env 与本机 CLI 配置）。
+          </div>
+          <div class="ai-compare-grid">
+            ${visibleProviders.map((p) => {
+              const entry = analyses[p];
+              const pm = PROVIDER_META[p];
+              return `
+                <div class="ai-compare-col">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                    <strong>${pm.name}</strong>
+                    ${entry ? `<span class="pill green">已有结论</span>` : `<span class="pill gray">未分析</span>`}
+                  </div>
+                  ${entry ? `
+                    <div class="ai-meta">${escapeHtml(entry.model_label || "")}</div>
+                    <div class="md-content">${renderMarkdown(entry.markdown)}</div>
+                  ` : `
+                    <div style="font-size:12px;color:var(--text-subtle);margin-bottom:8px;">尚无该视角的独立分析。</div>
+                    <button class="${pm.btnClass}" data-quick-tab="${p}">切到 ${pm.name} 生成/导入</button>
+                  `}
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `;
+        body.querySelectorAll("[data-quick-tab]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.compareMode = false;
+            state.activeProvider = btn.dataset.quickTab;
+            syncWorkspaceClass();
+            syncTabs();
+            renderAiPane();
+          });
+        });
+        return;
+      }
+
+      const provider = state.activeProvider;
+      const pm = PROVIDER_META[provider];
+      const cap = state.capabilities[provider] || {};
+      const entry = analyses[provider];
+      const isRunning = state.loadingProvider === provider;
+
+      const capHint = cap.hint || (
+        provider === "configured_llm"
+          ? (cap.available ? `当前生效：${cap.provider}:${cap.model}（${cap.source}）` : "未检测到 .env 模型配置")
+          : (cap.available ? `检测到本地 CLI：${cap.cli_path || cap.cli_cmd}` : "未检测到本地 CLI，可使用“复制诊断包 + 粘贴导入”")
+      );
+
+      const dynamicRunText = (provider === "configured_llm" && cap.available && cap.model)
+        ? `用 ${cap.model} 分析`
+        : pm.runText;
+
+      const canDirectRun = !STATIC_MODE && Boolean(cap.available);
+
+      body.innerHTML = `
+        <div class="ai-action-bar">
+          ${canDirectRun ? `
+            <button id="runAiBtn" class="${pm.btnClass}" ${isRunning ? "disabled" : ""}>
+              ${isRunning ? "正在独立分析中（约 15~60s）..." : escapeHtml(dynamicRunText)}
+            </button>
+          ` : `
+            <button id="runAiBtn" class="${pm.btnClass}" disabled title="${escapeHtml(capHint)}">
+              ${STATIC_MODE ? "离线快照不支持直接调用" : `${pm.name} 未配置（请先配置或手动导入）`}
+            </button>
+          `}
+          <button id="copyBundleInlineBtn">复制标准诊断包</button>
+        </div>
+        <div class="ai-meta">${escapeHtml(capHint)}</div>
+
+        ${entry ? `
+          <div style="background:var(--surface-soft);border:1px solid var(--border);border-radius:8px;padding:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <span class="pill blue">${escapeHtml(entry.model_label || pm.name)}</span>
+              <span style="font-size:11px;color:var(--text-subtle);">
+                ${entry.elapsed_ms ? `${(entry.elapsed_ms / 1000).toFixed(1)}s · ` : ""}${escapeHtml((entry.updated_at || "").slice(0, 19).replace("T", " "))}
+              </span>
+            </div>
+            <div class="md-content">${renderMarkdown(entry.markdown)}</div>
+          </div>
+        ` : `
+          <div style="padding:18px;border:1px dashed var(--border-strong);border-radius:8px;color:var(--text-muted);font-size:12.5px;">
+            尚未生成 <strong>${pm.name}</strong> 的独立分析。<br/>
+            你可以直接点击上方按钮触发分析，或者点击「复制标准诊断包」粘贴到 ${pm.name} 对话窗口，再把结果粘到下方保存以便三方对比。
+          </div>
+        `}
+
+        ${!STATIC_MODE ? `
+          <div class="import-box">
+            <div style="font-size:12px;font-weight:700;margin-bottom:6px;">手动粘贴 / 保存 ${pm.name} 独立分析结论</div>
+            <textarea id="manualAnalysisInput" placeholder="把你在 ${pm.name} 对话框里得到的 Markdown 分析粘贴到这里，点击保存即可持久化并参与多视角对比..."></textarea>
+            <div style="margin-top:6px;display:flex;justify-content:flex-end;">
+              <button id="saveManualBtn">保存到本案例（${pm.name}）</button>
+            </div>
+          </div>
+        ` : ""}
+      `;
+
+      const runBtn = $("runAiBtn");
+      if (runBtn && !runBtn.disabled) {
+        runBtn.addEventListener("click", () => triggerAiAnalysis(provider));
+      }
+      const copyInline = $("copyBundleInlineBtn");
+      if (copyInline) {
+        copyInline.addEventListener("click", copyDiagnosticBundle);
+      }
+      const saveManual = $("saveManualBtn");
+      if (saveManual) {
+        saveManual.addEventListener("click", () => saveManualAnalysis(provider));
+      }
+    }
+
+    async function triggerAiAnalysis(provider) {
+      if (!state.detail) return;
+      state.loadingProvider = provider;
+      renderAiPane();
+      try {
+        const payload = state.selectedAdhocPath
+          ? { provider, adhoc_path: state.selectedAdhocPath }
+          : { provider, case_id: state.detail.case.id };
+        const res = await apiPost(apiUrl("/analyze"), payload);
+        state.detail.analyses = state.detail.analyses || {};
+        state.detail.analyses[provider] = res.analysis;
+        // 同步更新左侧案例的徽标
+        const target = state.cases.find((c) => c.id === state.detail.case.id);
+        if (target && !target.analyses_present.includes(provider)) {
+          target.analyses_present.push(provider);
+          renderCaseList();
+        }
+        showToast(`${PROVIDER_META[provider].name} 分析完成并已保存`);
+      } catch (e) {
+        showToast("分析失败：" + e.message);
+      } finally {
+        state.loadingProvider = null;
+        renderAiPane();
+      }
+    }
+
+    async function saveManualAnalysis(provider) {
+      if (!state.detail) return;
+      const text = ($("manualAnalysisInput").value || "").trim();
+      if (!text) {
+        showToast("请先粘贴分析内容");
+        return;
+      }
+      try {
+        const res = await apiPost(apiUrl("/analyses/save"), {
+          case_id: state.detail.case.id,
+          provider,
+          markdown: text,
+          model_label: `${PROVIDER_META[provider].name} (外部独立分析)`,
+        });
+        state.detail.analyses = state.detail.analyses || {};
+        state.detail.analyses[provider] = res.analysis;
+        const target = state.cases.find((c) => c.id === state.detail.case.id);
+        if (target && !target.analyses_present.includes(provider)) {
+          target.analyses_present.push(provider);
+          renderCaseList();
+        }
+        renderAiPane();
+        showToast(`已保存 ${PROVIDER_META[provider].name} 分析结论`);
+      } catch (e) {
+        showToast("保存失败：" + e.message);
+      }
+    }
+
+    async function copyDiagnosticBundle() {
+      if (!state.detail || !state.detail.external_prompt_bundle) {
+        showToast("请先选择案例");
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(state.detail.external_prompt_bundle);
+        showToast("已复制标准诊断包，可直接粘贴给 Antigravity 或 Codex");
+      } catch {
+        // 兼容非 https 剪贴板回退
+        const ta = document.createElement("textarea");
+        ta.value = state.detail.external_prompt_bundle;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        showToast("已复制标准诊断包");
+      }
+    }
+
+    function syncWorkspaceClass() {
+      $("workspace").classList.toggle("compare-mode", state.compareMode);
+      $("toggleCompareBtn").textContent = state.compareMode ? "返回单视角" : "多视角并排对比";
+    }
+
+    function syncTabs() {
+      $("aiTabs").querySelectorAll(".ai-tab").forEach((t) => {
+        t.classList.toggle("active", t.dataset.provider === state.activeProvider);
+      });
+    }
+
+    // 绑定事件
+    $("searchInput").addEventListener("input", renderCaseList);
+    $("onlyFailedCheckbox").addEventListener("change", loadCases);
+    $("refreshBtn").addEventListener("click", loadCases);
+    $("loadAdhocBtn").addEventListener("click", () => loadAdhocTrace());
+    $("copyBundleBtn").addEventListener("click", copyDiagnosticBundle);
+    $("toggleCompareBtn").addEventListener("click", () => {
+      state.compareMode = !state.compareMode;
+      syncWorkspaceClass();
+      renderAiPane();
+    });
+    $("aiTabs").querySelectorAll(".ai-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.activeProvider = btn.dataset.provider;
+        syncTabs();
+        renderAiPane();
+      });
+    });
+
+    (async function init() {
+      if (INSPECTOR_CONFIG.back_url) {
+        const link = $("backToDevLink");
+        link.href = INSPECTOR_CONFIG.back_url;
+        link.style.display = "inline-flex";
+      }
+      await loadCapabilities();
+      const params = new URLSearchParams(window.location.search);
+      const queryPath = (params.get("path") || "").trim();
+      const queryTraceId = (params.get("trace_id") || "").trim();
+      await loadCases();
+      if (queryPath) {
+        await loadAdhocTrace(queryPath, queryTraceId || undefined);
+      }
+    })();
+  </script>
+</body>
+</html>
