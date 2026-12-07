@@ -17,6 +17,7 @@ const wechatImageTypes = new Set(['image/png','image/jpeg']);
 let unboundWechatDraft = '';
 let recentWechatRequest = null, recentWechatSignature = null;
 let wechatHistoryRequest = null, wechatHistoryItems = [], wechatHistoryCursor = null, wechatHistoryExpanded = false;
+const expandedWechatMedia = new Set();
 let wechatMediaRequest = null, wechatMediaObjectUrl = null;
 let handoffRefreshGeneration = 0, handoffSignature = '';
 const pendingHandoffClaims = new Set();
@@ -86,6 +87,7 @@ function clearWechatHistory(){
   wechatHistoryItems = [];
   wechatHistoryCursor = null;
   wechatHistoryExpanded = false;
+  expandedWechatMedia.clear();
   wechatHistoryList.replaceChildren();
   wechatHistoryTitle.textContent = '聊天记录';
   wechatHistoryRefresh.hidden = true;
@@ -176,22 +178,36 @@ async function openWechatMedia(conversation,message,label){
   }
 }
 wechatMediaViewer.addEventListener('close',clearWechatMedia);
+
+// 历史缩略图在当前气泡里展开，沿用预览资源；原件仍由单独按钮获取。
 function renderWechatMedia(conversation,message){
   const label = {image:'图片',sticker:'表情包'}[message.media?.kind];
   if(!conversation || !label) return null;
   const attachment = document.createElement('div');
   attachment.className = 'wechat-attachment';
+  const preview = document.createElement('button');
+  preview.type = 'button';
+  preview.className = 'wechat-attachment-preview';
+  preview.setAttribute('aria-label',`放大${label}预览`);
+  preview.setAttribute('aria-pressed',String(expandedWechatMedia.has(message.id)));
+  preview.onclick = () => {
+    const expanded = expandedWechatMedia.has(message.id);
+    if(expanded) expandedWechatMedia.delete(message.id);
+    else expandedWechatMedia.add(message.id);
+    preview.setAttribute('aria-pressed',String(!expanded));
+  };
   const image = document.createElement('img');
   image.loading = 'lazy';
-  image.alt = label + '预览';
-  image.onerror = () => { image.hidden = true; };
+  image.alt = '';
+  image.onerror = () => { preview.hidden = true; };
   image.src = wechatMediaUrl(conversation,message,'preview');
+  preview.append(image);
   const open = document.createElement('button');
   open.type = 'button';
   open.className = 'secondary';
   open.textContent = '查看原件';
   open.onclick = () => openWechatMedia(conversation,message,label);
-  attachment.append(image,open);
+  attachment.append(preview,open);
   const vision = message.media.vision;
   if(vision?.description || vision?.visible_text){
     const note = document.createElement('p');
@@ -250,6 +266,7 @@ async function loadWechatConversation({older = false,quiet = false} = {}){
       wechatHistoryItems = [];
       wechatHistoryCursor = null;
       wechatHistoryExpanded = false;
+      expandedWechatMedia.clear();
       wechatHistoryList.replaceChildren();
       wechatHistoryOlder.hidden = true;
       wechatHistoryStatus.textContent = '当前没有可查看的聊天记录。';
@@ -848,12 +865,22 @@ function handleWechatComposerKeydown(event){
   if(!event.repeat) void sendWechatMessage();
 }
 
-// 每个图片草稿只绑定粘贴时已确认的会话，切换会话只切换可见的预览。
+// 草稿随会话切换。换图时恢复缩略图，避免沿用上一个会话的展开状态。
 function renderWechatImageDraft(){
   const draft = wechatImageDrafts.get(wechatRecipientKey(selectedWechatRecipient));
   wechatImageDraft.hidden = !draft;
-  if(!draft) wechatImageDraftPreview.removeAttribute('src');
-  else if(wechatImageDraftPreview.src !== draft.url) wechatImageDraftPreview.src = draft.url;
+  const url = draft?.url || '';
+  if(wechatImageDraftPreview.src === url) return;
+  wechatImageDraftToggle.setAttribute('aria-pressed','false');
+  if(url) wechatImageDraftPreview.src = url;
+  else wechatImageDraftPreview.removeAttribute('src');
+}
+
+// 点击缩略图只调整输入框里的预览尺寸，发送仍需从独立按钮或输入框确认。
+function toggleWechatImageDraft(){
+  if(wechatImageDraft.hidden) return;
+  const expanded = wechatImageDraftToggle.getAttribute('aria-pressed') === 'true';
+  wechatImageDraftToggle.setAttribute('aria-pressed',String(!expanded));
 }
 
 // 只接管剪贴板里的图片文件，纯文本仍由浏览器按光标位置粘贴。
