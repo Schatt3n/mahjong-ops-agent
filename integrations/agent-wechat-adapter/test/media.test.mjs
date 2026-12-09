@@ -91,3 +91,26 @@ test('rejects digest mismatches and oversized streams', async () => {
     status: 413, code: 'media_too_large',
   })
 })
+
+test('video messages serve thumbnail previews and normal mp4 originals', async () => {
+  const videoScope = { accountId: 'acc', threadId: 'wxid_test', messageId: 'video-1' }
+  const videoMsg = { accountId: 'acc', threadId: 'wxid_test', id: 'video-1', type: 43 }
+  const mp4Bytes = Buffer.from('00000018667479706d703432', 'hex')
+  const mp4Hash = createHash('sha256').update(mp4Bytes).digest('hex')
+  const assets = [
+    { id: 'asset-video', messageId: 'video-1', accountId: 'acc', kind: 'video', variant: 'normal',
+      actualVariant: 'normal', state: 'available', contentType: 'video/mp4', sha256: mp4Hash, byteLength: mp4Bytes.length },
+    { id: 'asset-thumb', messageId: 'video-1', accountId: 'acc', kind: 'video', variant: 'thumbnail',
+      actualVariant: 'thumbnail', state: 'available', contentType: 'image/jpeg', sha256: hash, byteLength: bytes.length },
+  ]
+  const client = {
+    accountId: 'acc',
+    getMessage: async () => videoMsg,
+    mediaAssets: async () => ({ items: assets }),
+    mediaContent: async (id) => (id === 'asset-video' ? mp4Bytes : bytes),
+  }
+  const preview = await readObservedMedia(client, { ...videoScope, representation: 'preview' })
+  assert.deepEqual(preview, { bytes, contentType: 'image/jpeg', variant: 'thumbnail', representation: 'original' })
+  const originalVideo = await readObservedMedia(client, { ...videoScope, representation: 'original' })
+  assert.deepEqual(originalVideo, { bytes: mp4Bytes, contentType: 'video/mp4', variant: 'normal', representation: 'original' })
+})

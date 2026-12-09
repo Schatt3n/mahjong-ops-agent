@@ -3,7 +3,9 @@ import { setTimeout as pause } from 'node:timers/promises'
 import { UpstreamError } from './client.mjs'
 
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp'])
+const VIDEO_TYPES = new Set(['video/mp4', 'video/quicktime', 'video/webm'])
 const PREVIEW_VARIANTS = ['standard', 'original', 'thumbnail']
+const VIDEO_ORIGINAL_VARIANTS = ['original', 'normal', 'standard']
 const TERMINAL_MEDIA_STATES = new Set(['recalled', 'expired', 'unsupported'])
 const ACTIVE_JOB_STATES = new Set(['queued', 'running'])
 const MAX_ORIGINAL_BYTES = 32 * 1024 * 1024
@@ -15,10 +17,11 @@ function validId(value) {
     value === value.trim() && value !== '.' && value !== '..' && !/\p{Cc}/u.test(value)
 }
 
-/** 从 Hub 消息类型识别支持的图片或表情包，只投影类别用于历史展示及下载。 */
+/** 从 Hub 消息类型识别支持的图片、表情包或视频，只投影类别用于历史展示及下载。 */
 export function mediaKindOf(message) {
   if (!message || message.recall) return null
   if (message.type === 3) return 'image'
+  if (message.type === 43) return 'video'
   if (message.type === 47 || (message.type === 49 && message.appMessageType === 8)) return 'sticker'
   return null
 }
@@ -37,8 +40,18 @@ async function requireMessage(client, accountId, threadId, messageId, signal) {
   throw new UpstreamError('message does not contain supported visual media', { status: 404, code: 'unsupported_media' })
 }
 
-/** 预览按 Hub 实际清晰度选择可展示的附件，原件入口只接受已就绪的原始附件。 */
-function selectAvailable(assets, representation, maxBytes) {
+/** 预览按 Hub 实际清晰度选择可展示的附件；图片原件只接受 original，视频原件按清晰度优先选择可用正片。 */
+function selectAvailable(assets, representation, maxBytes, kind) {
+  if (kind === 'video') {
+    if (representation === 'original') {
+      const ready = VIDEO_ORIGINAL_VARIANTS.flatMap(variant => assets.filter(asset => asset.state === 'available' &&
+        (asset.actualVariant === variant || asset.variant === variant) && VIDEO_TYPES.has(asset.contentType)))
+      return ready.find(asset => asset.byteLength <= maxBytes) ?? ready[0]
+    }
+    const thumbs = assets.filter(asset => asset.state === 'available' &&
+      (asset.actualVariant === 'thumbnail' || asset.variant === 'thumbnail') && IMAGE_TYPES.has(asset.contentType))
+    return thumbs.find(asset => asset.byteLength <= maxBytes) ?? thumbs[0]
+  }
   if (representation === 'original') {
     return assets.find(asset => asset.state === 'available' && asset.actualVariant === 'original')
   }
@@ -87,8 +100,8 @@ export async function readObservedMedia(client, { accountId, threadId, messageId
   const timeout = AbortSignal.timeout(15_000)
   const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout
   const scoped = { signal: deadline }
-  const maxBytes = representation === 'original' ? MAX_ORIGINAL_BYTES : MAX_PREVIEW_BYTES
   const kind = await requireMessage(client, accountId, threadId, messageId, deadline)
+  const maxBytes = representation === 'original' ? MAX_ORIGINAL_BYTES : MAX_PREVIEW_BYTES
 
   /** 每次读取附件列表后先验证其账号、消息和附件标识，再按媒体类型选择。 */
   const list = async () => {
@@ -101,9 +114,11 @@ export async function readObservedMedia(client, { accountId, threadId, messageId
   }
 
   let assets = await list()
-  let available = selectAvailable(assets, representation, maxBytes)
+  let available = selectAvailable(assets, representation, maxBytes, kind)
   if (!available) {
-    const variants = representation === 'original' ? ['original'] : PREVIEW_VARIANTS
+    const variants = kind === 'video'
+      ? (representation === 'original' ? VIDEO_ORIGINAL_VARIANTS : ['thumbnail'])
+      : (representation === 'original' ? ['original'] : PREVIEW_VARIANTS)
     const candidates = variants.flatMap(variant => assets.filter(asset => asset.variant === variant &&
       !TERMINAL_MEDIA_STATES.has(asset.state) && asset.state !== 'available'))
     const candidate = candidates.find(asset => !(asset.advertisedByteLength > maxBytes))
@@ -121,14 +136,16 @@ export async function readObservedMedia(client, { accountId, threadId, messageId
       throw error
     }
     assets = await list()
-    available = selectAvailable(assets, representation, maxBytes)
+    available = selectAvailable(assets, representation, maxBytes, kind)
     if (!available) throw unavailable(assets.filter(asset => variants.includes(asset.variant)), representation)
   }
 
-  // WXGF 预览需核对原件摘要，下载时仍返回微信原始格式。
+  // WXGF 预览需核对原件摘要，下载时仍返回微信原始格式；视频正片按视频 MIME 核验。
   const derived = representation === 'preview' && available.contentType === 'image/x-wxgf'
   const expected = derived ? available.preview : available
-  const supported = IMAGE_TYPES.has(expected?.contentType) || (!derived && expected?.contentType === 'image/x-wxgf')
+  const supported = kind === 'video' && representation === 'original'
+    ? VIDEO_TYPES.has(expected?.contentType)
+    : (IMAGE_TYPES.has(expected?.contentType) || (!derived && expected?.contentType === 'image/x-wxgf'))
   if (!supported) {
     throw new UpstreamError('media has no supported representation', { status: 404, code: 'media_preview_unavailable' })
   }

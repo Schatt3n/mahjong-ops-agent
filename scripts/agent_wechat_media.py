@@ -21,6 +21,8 @@ from mahjong_agent_runtime.llm import (
 
 
 IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
+VIDEO_MIME_TYPES = frozenset({"video/mp4", "video/quicktime", "video/webm"})
+VIDEO_ORIGINAL_VARIANTS = frozenset({"original", "normal", "standard"})
 VISION_MAX_BYTES = 5 * 1024 * 1024
 DISPLAY_MAX_BYTES = 32 * 1024 * 1024
 
@@ -121,9 +123,16 @@ def fetch_wechat_image(ref: WeChatImageRef, representation: str, *, token: str, 
             actual = response.headers.get("X-Mahjong-Media-Representation", "")
             if representation == "preview" and mime not in IMAGE_MIME_TYPES:
                 raise WeChatMediaError(415)
-            if representation == "original" and (mime not in IMAGE_MIME_TYPES | {"image/x-wxgf", "application/octet-stream"}
-                    or variant != "original" or actual != "original"):
-                raise WeChatMediaError(404)
+            if representation == "original":
+                if mime in VIDEO_MIME_TYPES:
+                    if variant not in VIDEO_ORIGINAL_VARIANTS or actual != "original":
+                        raise WeChatMediaError(404)
+                elif (
+                    mime not in IMAGE_MIME_TYPES | {"image/x-wxgf", "application/octet-stream"}
+                    or variant != "original"
+                    or actual != "original"
+                ):
+                    raise WeChatMediaError(404)
             content = response.read(max_bytes + 1)
     except HTTPError as exc:
         status = exc.code

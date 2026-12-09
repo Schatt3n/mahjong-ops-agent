@@ -149,12 +149,24 @@ function wechatMediaUrl(conversation, message, variant){
   });
   return `/api/wechat/media?${params}`;
 }
+function wechatMediaVideoElement(){
+  if(typeof wechatMediaVideo !== 'undefined') return wechatMediaVideo;
+  return typeof document?.getElementById === 'function' ? document.getElementById('wechatMediaVideo') : null;
+}
 function clearWechatMedia(){
   wechatMediaRequest?.abort();
   wechatMediaRequest = null;
   wechatMediaImage.hidden = true;
   wechatMediaImage.onerror = null;
   wechatMediaImage.removeAttribute('src');
+  const videoEl = wechatMediaVideoElement();
+  if(videoEl){
+    try { videoEl.pause(); } catch {}
+    videoEl.hidden = true;
+    videoEl.onerror = null;
+    videoEl.removeAttribute('src');
+    if(typeof videoEl.load === 'function') videoEl.load();
+  }
   wechatMediaDownload.hidden = true;
   wechatMediaDownload.removeAttribute('href');
   if(wechatMediaObjectUrl) URL.revokeObjectURL(wechatMediaObjectUrl);
@@ -196,9 +208,13 @@ async function openWechatMedia(conversation,message,label){
     const blob = await response.blob();
     if(wechatMediaRequest !== request) return;
     const extensions = {'image/png':'png','image/jpeg':'jpg','image/gif':'gif','image/webp':'webp',
-      'image/x-wxgf':'wxgf','application/octet-stream':'bin'};
+      'image/x-wxgf':'wxgf','application/octet-stream':'bin',
+      'video/mp4':'mp4','video/quicktime':'mov','video/webm':'webm'};
     const extension = extensions[blob.type];
-    if(!extension || response.headers.get('X-Mahjong-Media-Variant') !== 'original'){
+    const isVideo = blob.type.startsWith('video/');
+    const mediaVariant = response.headers.get('X-Mahjong-Media-Variant');
+    const validVariant = isVideo ? ['original','normal','standard'].includes(mediaVariant) : mediaVariant === 'original';
+    if(!extension || !validVariant){
       wechatMediaStatus.textContent = '微信没有提供可验证的原件。';
       return;
     }
@@ -206,7 +222,21 @@ async function openWechatMedia(conversation,message,label){
     wechatMediaDownload.href = wechatMediaObjectUrl;
     wechatMediaDownload.download = `wechat-original.${extension}`;
     wechatMediaDownload.hidden = false;
-    if(!['wxgf','bin'].includes(extension)){
+    if(isVideo){
+      const videoEl = wechatMediaVideoElement();
+      if(videoEl){
+        wechatMediaStatus.textContent = '';
+        videoEl.onerror = () => {
+          if(wechatMediaRequest !== request) return;
+          videoEl.hidden = true;
+          wechatMediaStatus.textContent = '浏览器无法直接播放此视频，可以下载查看。';
+        };
+        videoEl.src = wechatMediaObjectUrl;
+        videoEl.hidden = false;
+      }else{
+        wechatMediaStatus.textContent = '视频已就绪，可点击下载查看。';
+      }
+    }else if(!['wxgf','bin'].includes(extension)){
       wechatMediaStatus.textContent = '';
       wechatMediaImage.alt = label + '原件';
       wechatMediaImage.onerror = () => {
@@ -227,28 +257,31 @@ wechatMediaViewer.addEventListener('close',() => {
   if(!wechatMediaViewer.open) clearWechatMedia();
 });
 
-// 点击缩略图时在预览窗口沿用同一资源。查看原件的按钮会单独请求原始文件。
+// 点击缩略图时图片直接放大预览，视频直接打开原件播放与下载。查看原件按钮单独请求原始文件。
 function renderWechatMedia(conversation,message){
-  const label = {image:'图片',sticker:'表情包'}[message.media?.kind];
+  const kind = message.media?.kind;
+  const label = {image:'图片',sticker:'表情包',video:'视频'}[kind];
   if(!conversation || !label) return null;
   const attachment = document.createElement('div');
   attachment.className = 'wechat-attachment';
   const preview = document.createElement('button');
   preview.type = 'button';
   preview.className = 'wechat-attachment-preview';
-  preview.setAttribute('aria-label',`查看${label}预览`);
+  preview.setAttribute('aria-label',kind === 'video' ? '播放视频' : `查看${label}预览`);
   preview.setAttribute('aria-haspopup','dialog');
   const image = document.createElement('img');
   image.loading = 'lazy';
   image.alt = '';
   image.onerror = () => { preview.hidden = true; };
   image.src = wechatMediaUrl(conversation,message,'preview');
-  preview.onclick = () => showWechatImagePreview(image.src,label + '预览');
+  preview.onclick = () => kind === 'video'
+    ? openWechatMedia(conversation,message,label)
+    : showWechatImagePreview(image.src,label + '预览');
   preview.append(image);
   const open = document.createElement('button');
   open.type = 'button';
   open.className = 'secondary';
-  open.textContent = '查看原件';
+  open.textContent = kind === 'video' ? '播放 / 下载视频' : '查看原件';
   open.onclick = () => openWechatMedia(conversation,message,label);
   attachment.append(preview,open);
   const vision = message.media.vision;
