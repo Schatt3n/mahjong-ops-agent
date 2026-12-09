@@ -31,10 +31,18 @@ from .customer_visible_review import (
     normalize_item_reviews,
     normalize_review_item_contract,
     parse_reply_self_review,
+    reply_review_system_messages,
+    reply_review_user_message,
 )
 from .domains.invitation_policy import INVITE_AGREED_DURATION_REQUIRED
 from .group_chat.tool_scope import is_full_table_notice_trigger
-from .llm import AgentLLMClient, OpenAICompatibleAgentClient, completion_diagnostics, is_completion_transport_timeout
+from .llm import (
+    AgentLLMClient,
+    OpenAICompatibleAgentClient,
+    completion_diagnostics,
+    is_completion_transport_timeout,
+    should_escalate_thinking_for_client,
+)
 from .models import AgentAction, ToolResult, UserMessage
 from .review_config import reply_review_runtime_config
 
@@ -184,9 +192,10 @@ class CustomerVisibleProcessor:
             context_payload=context_payload,
             review_scope=review_scope,
         )
+        review_prompt = self.review_prompt_path.read_text(encoding="utf-8")
         messages = [
-            {"role": "system", "content": self.review_prompt_path.read_text(encoding="utf-8")},
-            {"role": "user", "content": json.dumps(review_payload, ensure_ascii=False, sort_keys=True)},
+            *reply_review_system_messages(review_prompt, review_payload),
+            reply_review_user_message(review_payload),
         ]
         self.trace_recorder.record(trace_id, "customer_visible_content_review_prompt", {
             "messages": messages,
@@ -272,6 +281,46 @@ class CustomerVisibleProcessor:
              "completion_diagnostics": completion_diagnostics(raw_response)},
         )
         review, errors = parse_reply_self_review(raw_response, review_items=review_items)
+        if errors and not attempted_retry and should_escalate_thinking_for_client(client):
+            retry_budget = turn_budget.reserve(messages)
+            if retry_budget.allowed:
+                self.trace_recorder.record(
+                    trace_id,
+                    "customer_visible_content_review_contract_error",
+                    {"errors": errors, "escalating_thinking_retry": True},
+                    level="WARN",
+                )
+                try:
+                    raw_response = client.complete_once(
+                        messages,
+                        trace_id=trace_id,
+                        timeout_seconds=timeout_seconds,
+                        thinking_mode_override="enabled",
+                        reasoning_effort_override="low",
+                    )
+                    self.trace_recorder.record(
+                        trace_id,
+                        "customer_visible_content_review_response",
+                        {
+                            "content": raw_response,
+                            "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                            "thinking_escalated": True,
+                            "completion_diagnostics": completion_diagnostics(raw_response),
+                        },
+                    )
+                    review, errors = parse_reply_self_review(raw_response, review_items=review_items)
+                except Exception as retry_exc:
+                    self.trace_recorder.record(
+                        trace_id,
+                        "customer_visible_content_review_error",
+                        {
+                            "error_type": type(retry_exc).__name__,
+                            "error": str(retry_exc),
+                            "thinking_escalated": True,
+                            "completion_diagnostics": completion_diagnostics(retry_exc),
+                        },
+                        level="ERROR",
+                    )
         if errors:
             self.trace_recorder.record(trace_id, "customer_visible_content_review_contract_error", {"errors": errors}, level="WARN")
             return ToolResult(

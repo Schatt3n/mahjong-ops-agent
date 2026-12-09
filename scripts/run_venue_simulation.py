@@ -47,6 +47,7 @@ from tests.simulation.venue_models import (  # noqa: E402
     opencode_auxiliary, opencode_config, venue_planner_config, venue_reply_review_no_reasoning,
 )
 from tests.simulation.venue_private_history_seed import PRIVATE_HISTORY_EPISODES, load_reviewed_private_episode  # noqa: E402
+from tests.simulation.venue_profile_tiers import seed_returning_customer_profiles, verify_seeded_profile_tiers  # noqa: E402
 from tests.simulation.venue_role_journal import RoleSchedulerBusyError, VenueRoleJournal  # noqa: E402
 from tests.simulation.venue_role_traits import blend_venue_role_traits, load_reviewed_venue_role_traits, with_venue_speech_examples  # noqa: E402
 from tests.simulation.venue_rolling_roles import RollingRoleTransportPaused, VenueRollingRoles  # noqa: E402
@@ -223,6 +224,12 @@ def run_simulation(
     customer_model_source: str = "auto", reply_review_no_reasoning: bool = False,
     rolling_table_groups: bool = False,
     rolling_bounded_flexible_opening: bool = False,
+    returning_customer_ratio: float = 0.0,
+    group_attention_limit: int | None = None,
+    group_attention_cooldown_minutes: int = 0,
+    board_min_publish_interval_seconds: int = 0,
+    board_max_publish_interval_seconds: int = 0,
+    board_skip_published_game_updates: bool = False,
 ) -> dict:
     """创建新沙盒目录，并将业务是否完成与模型是否实际参与分别报告。"""
     started = perf_counter()
@@ -267,8 +274,15 @@ def run_simulation(
             raise ValueError("授权共享对照要求启用规划器写入范围")
         if (scenario_name not in SCENARIOS
                 or not 1 <= active_users <= 500 or not 1 <= workers <= 32
-                or not 2 <= dialogue_turns <= 8 or not 1 <= judge_users <= 20):
-            raise ValueError("场景、活跃用户、并发、对话或语义抽样参数超出范围")
+                or not 2 <= dialogue_turns <= 50 or not 1 <= judge_users <= 20
+                or not 0.0 <= returning_customer_ratio <= 1.0
+                or (group_attention_limit is not None and not 1 <= group_attention_limit <= 500)
+                or group_attention_cooldown_minutes < 0
+                or board_min_publish_interval_seconds < 0
+                or board_max_publish_interval_seconds < 0
+                or (board_max_publish_interval_seconds > 0
+                    and board_max_publish_interval_seconds < board_min_publish_interval_seconds)):
+            raise ValueError("场景、活跃用户、并发、对话、熟客占比、群关注上限、冷却、看板间隔或语义抽样参数超出范围")
         if disturbance_case is not None and scenario_name != "disturbances":
             raise ValueError("突发事件子案例只能用于 disturbances 场景")
         if any(value is not None for value in (history_cutoff, history_dataset, history_case)) and scenario_name != "historical-group":
@@ -369,7 +383,13 @@ def run_simulation(
         with using_clock(lambda: start_at - timedelta(minutes=70)):
             store = SQLiteAgentStore(run_dir / "agent.sqlite3")
             if not resume:
-                store.configure_rooms([room["id"] for room in VENUE["rooms"]])
+                # 真实门店滚动仿真启用房间物理烟况隔离；disturbances 并行固定夹具沿用通用房配置以保留原有五例并行排期。
+                specs = (
+                    {room["id"]: {"smoking": bool(room.get("smoking", False))} for room in VENUE["rooms"]}
+                    if scenario_name != "disturbances"
+                    else None
+                )
+                store.configure_rooms([room["id"] for room in VENUE["rooms"]], room_specs=specs)
                 for block in VENUE["initial_blocks"]:
                     store.reserve_room(
                         conversation_id="shop-inventory", game_id=None, room_id=block["room_id"], trace_id="shop-initial-state",
@@ -403,11 +423,23 @@ def run_simulation(
             channel = SandboxChannel(runtime, room_id="venue-group",
                 identities=nicknames, archive_path=run_dir / "chat.sqlite3",
                 write_guard=write_guard, show_verified_write_scope=show_verified_write_scope,
-                production_private_routing=mode == "real" and not private_controls)
+                production_private_routing=mode == "real" and not private_controls,
+                board_min_publish_interval_seconds=board_min_publish_interval_seconds,
+                board_max_publish_interval_seconds=board_max_publish_interval_seconds,
+                board_skip_published_game_updates=board_skip_published_game_updates)
             if show_verified_write_scope:
                 report["show_verified_write_scope"] = True
+            seeded_profile_tiers = (
+                starting.get("seeded_profile_tiers") if starting is not None else
+                seed_returning_customer_profiles(
+                    store, people, seed=seed, returning_ratio=returning_customer_ratio,
+                    at=start_at - timedelta(minutes=70),
+                ) if returning_customer_ratio > 0.0 else None
+            )
             report["initial_contacts"] = contacts = (starting["contacts"] if starting else
                                                        _initial_contact_evidence(store, channel, nicknames))
+            if seeded_profile_tiers is not None:
+                report["initial_contacts"] = {**contacts, "seeded_profile_tiers": seeded_profile_tiers}
             if not resume and scenario_name == "rolling-roles":
                 # 开始角色调度前，业务库只能有本档声明的房态夹具，聊天账本必须为空。
                 initial = contacts["initial_business_rows"]
@@ -455,10 +487,13 @@ def run_simulation(
                 run_dir=run_dir, start_at=start_at, seed=seed, active_users=active_users,
                 workers=workers, dialogue_turns=dialogue_turns, judge_users=judge_users, publish_boards=rolling_board,
                 seed_public_history=rolling_history, physical_play=rolling_play, peer_dialogues=rolling_peers,
-                table_groups=rolling_table_groups, table_shop=table_shop)
+                table_groups=rolling_table_groups, table_shop=table_shop,
+                group_attention_limit=group_attention_limit,
+                group_attention_cooldown_minutes=group_attention_cooldown_minutes)
             if not resume:
                 # 角色账本已经创建。此后才公开可续跑的起点，避免中断时留下残缺归档。
                 snapshot = {"schema_version": 1, "contacts": contacts, "profiles": initial_profiles,
+                    "seeded_profile_tiers": seeded_profile_tiers,
                     "runtime_limits": runtime_limits,
                     "role_seed_profiles": role_seed_summary, "options": {
                     "mode": mode, "seed": seed, "scenario_date": scenario_date.isoformat(), "background_events": background_events,
@@ -471,6 +506,12 @@ def run_simulation(
                     "align_write_reviews": align_write_reviews, "reply_review_no_reasoning": reply_review_no_reasoning,
                     "rolling_table_groups": rolling_table_groups,
                     "rolling_bounded_flexible_opening": rolling_bounded_flexible_opening,
+                    "returning_customer_ratio": returning_customer_ratio,
+                    "group_attention_limit": group_attention_limit,
+                    "group_attention_cooldown_minutes": group_attention_cooldown_minutes,
+                    "board_min_publish_interval_seconds": board_min_publish_interval_seconds,
+                    "board_max_publish_interval_seconds": board_max_publish_interval_seconds,
+                    "board_skip_published_game_updates": board_skip_published_game_updates,
                 }}
                 temporary = run_dir / f".{_ROLLING_STATE}.tmp"
                 temporary.write_text(json.dumps(snapshot, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -485,10 +526,15 @@ def run_simulation(
                     row.reason == "venue_table_opening_confirmed" for row in store.transitions)
         finally:
             report["profile_evidence"] = _profile_evidence(store, initial_profiles, report.get("checks", {}))
-        report["checks"]["identity_only_at_start"] = (
-            contacts["nickname_only_profiles"] == contacts["stored_customers"] == len(people)
-            and contacts["initial_customer_relationships"] == 0
-        )
+        if seeded_profile_tiers is not None:
+            report["checks"]["seeded_profile_tiers_verified"] = verify_seeded_profile_tiers(
+                contacts, seeded_profile_tiers, len(people),
+            )
+        else:
+            report["checks"]["identity_only_at_start"] = (
+                contacts["nickname_only_profiles"] == contacts["stored_customers"] == len(people)
+                and contacts["initial_customer_relationships"] == 0
+            )
         report["checks"]["all_customers_are_owner_friends"] = contacts["friend_routing_matches_roster"]
         report["checks"]["empty_separate_private_chats_at_start"] = (
             contacts["unique_private_conversations"] == len(people)
@@ -589,6 +635,18 @@ def main() -> int:
     parser.add_argument("--active-users", type=int, default=None)
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--dialogue-turns", type=int, default=4)
+    parser.add_argument("--returning-customer-ratio", type=float, default=0.0,
+                        help="预置熟客/回头客分层画像的占比（0.0~1.0，默认 0.0 维持纯新客冷启动）")
+    parser.add_argument("--group-attention-limit", type=int, default=None,
+                        help="滚动仿真单条大群消息最多唤醒的在线看群人数（默认不限；私聊/桌群不受限）")
+    parser.add_argument("--group-attention-cooldown-minutes", type=int, default=0,
+                        help="滚动仿真同一顾客两次大群关注唤醒之间的最小虚拟冷却分钟数（默认 0；私聊/桌群不受限）")
+    parser.add_argument("--board-min-publish-interval-seconds", type=int, default=0,
+                        help="大群自动看板的最小发布间隔秒数（如 2700=45 分钟；默认 0 兼容历史单测）")
+    parser.add_argument("--board-max-publish-interval-seconds", type=int, default=0,
+                        help="大群自动看板的最大发布间隔秒数（如 3600=60 分钟；大于最小间隔时按快照确定性抖动）")
+    parser.add_argument("--board-skip-published-game-updates", action="store_true",
+                        help="已在最新看板中的牌局状态/人数/过点更新时不主动重发看板")
     parser.add_argument("--judge-users", type=int, default=3)
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--model-source", choices=MODEL_SOURCES, default="project")
@@ -656,6 +714,12 @@ def main() -> int:
             reply_review_no_reasoning=args.reply_review_no_reasoning,
             rolling_table_groups=args.rolling_table_groups,
             rolling_bounded_flexible_opening=args.rolling_bounded_flexible_opening,
+            returning_customer_ratio=args.returning_customer_ratio,
+            group_attention_limit=args.group_attention_limit,
+            group_attention_cooldown_minutes=args.group_attention_cooldown_minutes,
+            board_min_publish_interval_seconds=args.board_min_publish_interval_seconds,
+            board_max_publish_interval_seconds=args.board_max_publish_interval_seconds,
+            board_skip_published_game_updates=args.board_skip_published_game_updates,
             customer_model_source=args.customer_model_source or (
                 "opencode-go" if args.mode == "real" and args.model_source == "project" else "auto"))
     paused = report.get("provider_pause")

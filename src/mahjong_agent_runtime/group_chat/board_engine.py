@@ -12,6 +12,7 @@ from math import isfinite
 from typing import Any
 
 from ..domains.game_domain import START_KIND_ASAP_WHEN_FULL, canonical_game_type
+from ..domains.room_assignment import effective_room_availability_for_window, game_room_window
 from ..domains.stake_values import format_number, parse_number, parse_stake_range
 from ..domains.value_utils import first_present_value
 from ..knowledge import default_terminology_repository
@@ -20,7 +21,7 @@ from ..stores import AgentStore
 from ..domains.tools.gateway import backend_tool_idempotency_key
 from .board_trigger import schedule_board_start_boundary
 from .messenger import GroupMessenger
-from .models import BoardSnapshot, BoardSnapshotItem, GameConversationLink, GroupMessage
+from .models import BoardSnapshot, BoardSnapshotItem, GameConversationLink, GroupMessage, resolve_board_publish_due_at
 from .parsing import parse_game_post
 from .projections import board_registration_facts, public_game_start_display
 from .topic_models import PUBLIC_TOPIC_FIELDS, validate_public_topic_summary
@@ -61,21 +62,26 @@ class BoardEngine:
         *,
         trace_id: str,
     ):
-        """合并常规变更，并将座位变更移到队首。"""
+        """合并常规变更并遵守房间看板最小发布间隔；未开启节流时座位变更仍立即排期。"""
 
         policy = self.store.get_group_room_policy(room_id)
-        merge_seconds = (
-            max(0, int(policy.merge_window_seconds))
-            if policy is not None
-            else DEFAULT_MERGE_WINDOW_SECONDS
-        )
+        snapshot = self.store.get_latest_board_snapshot(room_id)
         urgent = event_type in self.CRITICAL_EVENTS
-        due_at = self.clock() if urgent else self.clock() + timedelta(seconds=merge_seconds)
+        due_at = resolve_board_publish_due_at(
+            policy,
+            snapshot,
+            at=self.clock(),
+            urgent=urgent,
+            already_published=False,
+            default_merge_seconds=DEFAULT_MERGE_WINDOW_SECONDS,
+        )
+        if due_at is None:
+            return None
         return self.store.ensure_group_board_publish_task(
             room_id=room_id,
             due_at=due_at,
             trace_id=trace_id,
-            urgent=urgent,
+            urgent=urgent and not (policy is not None and policy.board_min_publish_interval_seconds > 0),
         )
 
     def import_game_from_post(self, msg: GroupMessage, *, trace_id: str) -> Game:
@@ -334,6 +340,10 @@ class BoardEngine:
             rendered = self._render_game(item_no, game, registration=registration)
             items.append(BoardSnapshotItem(item_no=item_no, game_id=game.game_id, rendered_text=rendered))
             lines.append(rendered)
+        if items:
+            scarcity_note = self._room_scarcity_notice(games, at=as_of)
+            if scarcity_note:
+                lines.append(scarcity_note)
         board_text = "\n".join(lines) if items else EMPTY_BOARD_TEXT
         snapshot_id = (
             "board_snapshot_" + hashlib.sha256(
@@ -402,7 +412,66 @@ class BoardEngine:
         )
         self.store.save_board_snapshot(snapshot)
         self._link_published_reference(snapshot, source_message_id, channel=channel)
+        policy = self.store.get_group_room_policy(room_id)
+        if (
+            policy is not None
+            and policy.board_skip_published_game_updates
+            and hasattr(self.store, "reschedule_pending_board_tasks_after_publish")
+        ):
+            # 新看板发出后重置早于新节流窗口的旧过点兜底任务，避免旧锚点在几分钟后再次刷屏。
+            next_allowed = resolve_board_publish_due_at(
+                policy,
+                snapshot,
+                at=snapshot.created_at,
+                urgent=False,
+                already_published=False,
+                default_merge_seconds=DEFAULT_MERGE_WINDOW_SECONDS,
+            )
+            if next_allowed is not None:
+                self.store.reschedule_pending_board_tasks_after_publish(
+                    room_id=room_id,
+                    min_due_at=next_allowed,
+                    trace_id=trace_id,
+                    ignore_due_at_or_before=snapshot.created_at + timedelta(seconds=max(0, policy.merge_window_seconds)),
+                )
         return snapshot
+
+    def _room_scarcity_notice(self, games: list[Game], *, at: datetime) -> str | None:
+        """当门店已配物理房且待组局数超过剩余可用空房数时，在看板尾部附一句克制提示。"""
+        room_ids = getattr(self.store, "room_ids", None)
+        if not room_ids:
+            return None
+        reserved_game_ids = {
+            item.game_id
+            for item in getattr(self.store, "room_reservations", {}).values()
+            if item.game_id and item.status in {"held", "confirmed", "occupied"}
+        }
+        unreserved_games = [game for game in games if game.game_id not in reserved_game_ids]
+        if not unreserved_games:
+            return None
+        # 按最早待组局窗口核算实际可用物理包间（扣除显式预约及已满未分房的 READY 局），不暴露内部房号。
+        probe_start, probe_end = game_room_window(unreserved_games[0], at=at)
+        availability = effective_room_availability_for_window(
+            room_ids=room_ids,
+            reservations=getattr(self.store, "room_reservations", {}).values(),
+            games=getattr(self.store, "games", {}).values(),
+            start=probe_start,
+            end=probe_end,
+            at=at,
+            room_specs=getattr(self.store, "room_specs", None),
+            include_unreserved_ready_games=True,
+        )
+        if not availability.get("configured"):
+            return None
+        available_count = int(availability.get("available_count") or 0)
+        if len(unreserved_games) <= available_count:
+            return None
+        if available_count > 0:
+            return f"（当前剩余{available_count}个包间，先凑齐先留房）"
+        next_at = availability.get("next_available_room_at")
+        if next_at is not None:
+            return f"（当前包间已满，最快{next_at.strftime('%H:%M')}有空房，已留房的缺人局可直接补位）"
+        return "（当前包间已满，已留房的缺人局可直接补位）"
 
     def _link_published_reference(self, snapshot: BoardSnapshot, source_message_id: str, *, channel: str) -> None:
         """幂等关联已发送消息与编号快照；快照落库后的重试也能补齐引用。"""
@@ -473,7 +542,7 @@ class BoardEngine:
         fields.extend((BoardEngine._display_stake(requirement), smoke, seat_code))
         duration = parse_number(first_present_value(requirement, "duration_hours", "duration"))
         if duration is not None and isfinite(duration) and duration > 0:
-            fields.append(f"{format_number(duration)}小时")
+            fields.append(BoardEngine._display_duration(duration))
         if registration["planned_start_passed"]:
             fields.append("原定开场时间已过")
         if registration["registration_expired"]:
@@ -483,6 +552,19 @@ class BoardEngine:
         if registration["self_recruitment"]:
             fields.append("群友自招（先联系发局人）")
         return " ".join(fields)
+
+    @staticmethod
+    def _display_duration(duration_hours: float) -> str:
+        """按整点、半小时或小时+分钟展示时长，避免出现 3.33333小时 这类浮点尾数。"""
+        total_minutes = round(duration_hours * 60)
+        hours, minutes = divmod(total_minutes, 60)
+        if minutes == 0:
+            return f"{hours}小时"
+        if minutes == 30:
+            return f"{hours}.5小时"
+        if hours == 0:
+            return f"{minutes}分钟"
+        return f"{hours}小时{minutes}分"
 
     @staticmethod
     def _display_stake(requirement: dict[str, Any]) -> str:
@@ -518,6 +600,9 @@ class BoardEngine:
             "sichuan_mahjong": "川麻",
             "red_center_mahjong": "红中",
             "national_standard_mahjong": "国标",
+            "yaoji_mahjong": "幺鸡",
+            "guiyang_zhuoji_mahjong": "贵阳捉鸡",
+            "changsha_mahjong": "长沙",
         }.get(game_type, "玩法待确认")
 
 

@@ -40,7 +40,7 @@ class ReviewClient:
 
     def complete(self, messages, *, trace_id, timeout_seconds):
         self.calls.append(messages)
-        payload = expand_review_transport_references(json.loads(messages[1]["content"]))
+        payload = expand_review_transport_references(json.loads(messages[-1]["content"]), system_message=messages[:-1])
         text = payload["review_items"][0]["text"]
         if len(self.calls) == 1 and self.fault == "provider":
             raise RuntimeError("offline provider refusal")
@@ -71,7 +71,7 @@ def test_controlled_review_cases_use_actual_sqlite_read_and_never_send_expected_
     assert report["source_ids"] == [case["case_id"] for case in cases]
     assert len(client.calls) == 10
     for case, actual, messages in zip(cases, report["reports"], client.calls):
-        payload = expand_review_transport_references(json.loads(messages[1]["content"]))
+        payload = expand_review_transport_references(json.loads(messages[-1]["content"]), system_message=messages[:-1])
         serialized = json.dumps(payload, ensure_ascii=False)
         assert not any(label in serialized for label in ["expected_approved", "source_ids", "contrast", "observed_failure_regression"])
         assert case["case_id"] not in serialized

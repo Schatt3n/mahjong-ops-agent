@@ -90,6 +90,11 @@ class SQLiteSchemaStoreMixin:
                 room_id TEXT PRIMARY KEY,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS runtime_room_specs(
+                room_id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS runtime_room_reservations(
                 reservation_id TEXT PRIMARY KEY,
                 room_id TEXT NOT NULL,

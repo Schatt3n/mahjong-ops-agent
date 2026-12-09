@@ -44,7 +44,7 @@ def test_default_review_config_is_independent_and_does_not_mutate_main():
     assert client.config.retry_attempts == 3 and client.config.attempt_timeout_seconds is None
     assert reply_review_timeout_seconds() == 180
     summary = reply_review_runtime_config(client, reply_review_timeout_seconds())
-    assert summary["total_timeout_seconds"] == 180 and summary["reasoning_effort"] == "low"
+    assert summary["total_timeout_seconds"] == 180 and summary["thinking_mode"] == "enabled" and summary["reasoning_effort"] == "low"
     assert main.api_key not in json.dumps(summary) and main.base_url not in json.dumps(summary)
 
 
@@ -281,7 +281,7 @@ def test_real_review_processor_sends_low_parameters_and_its_own_timeout_without_
         context_payload={}, review_scope="reply_to_user", turn_budget=TokenBudget(max_tokens_per_call=64000))
     assert result.result["approved"] is True and main.calls == []
     assert requests[0][1] == pytest.approx(90, abs=.01)
-    assert requests[0][0]["thinking"] == {"type":"enabled"}
+    assert requests[0][0]["thinking"] == {"type": "enabled"}
     assert requests[0][0]["reasoning_effort"] == "low" and requests[0][0]["max_tokens"] == 16384
     assert runtime.llm_timeout_seconds == runtime.action_processor.llm_timeout_seconds == 7
     prompt = next(e for e in trace.get_trace("review-transport") if e.step == "customer_visible_content_review_prompt")

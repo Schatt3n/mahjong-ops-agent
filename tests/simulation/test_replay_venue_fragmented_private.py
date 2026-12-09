@@ -35,6 +35,7 @@ def test_same_private_request_replays_one_or_four_bubbles_through_production_agg
         ready = len(ids) == window_size and (quiet_period_elapsed or not quiet_due)
         return {"action": "process_business" if ready else "wait_for_more_input", "should_route": ready, "errors": []}
 
+    monkeypatch.setenv("MAHJONG_WECHATY_PRIVATE_INPUT_GATE_MODE", "always")
     monkeypatch.setattr(app, "run_wechaty_input_gate", input_gate)
     requirement = {"start_time_range": {"start_at": "2026-11-26T15:00:00+08:00", "end_at": "2026-11-26T17:00:00+08:00"}}
     if keep_smoke:

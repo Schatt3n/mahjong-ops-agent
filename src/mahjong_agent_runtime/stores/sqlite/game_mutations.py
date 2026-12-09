@@ -18,6 +18,7 @@ from ...models import (
 from ...domains.recruitment_options import creation_option_root
 from ...domains.game_domain import merge_requirement_patch
 from ...domains.game_play import prepare_game_play_finish, prepare_game_play_start
+from ...domains.room_assignment import validate_room_capacity_for_full_game, validate_room_capacity_for_new_game
 from ...domains.stake_values import stake_options
 from ...domains import (
     ALLOWED_GAME_TRANSITIONS,
@@ -100,6 +101,23 @@ class SQLiteGameMutationsStoreMixin:
                 raise ValueError(
                     "participants already committed to overlapping ready games: "
                     + ",".join(item.game_id for item in conflicts)
+                )
+            stamp = now()
+            validate_room_capacity_for_new_game(
+                game,
+                at=stamp,
+                room_ids=self.room_ids,
+                reservations=self.room_reservations.values(),
+                room_specs=self.room_specs,
+            )
+            if game.remaining_seats() == 0:
+                validate_room_capacity_for_full_game(
+                    game,
+                    at=stamp,
+                    room_ids=self.room_ids,
+                    reservations=self.room_reservations.values(),
+                    games=self.games.values(),
+                    room_specs=self.room_specs,
                 )
             transition = StateTransition("game", game.game_id, None, game.status.value, "create_game", trace_id)
             self._save_game(game)

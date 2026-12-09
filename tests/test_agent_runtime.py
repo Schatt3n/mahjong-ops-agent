@@ -2405,7 +2405,10 @@ def test_runtime_review_rejection_replans_main_reply_without_adopting_suggestion
     replies = [turn.content for turn in store.recent_turns("runtime_reply_self_review") if turn.role.value == "assistant"]
     assert replies == [result.final_reply]
     assert result.final_reply != "张哥，这桌我帮你安排着，有消息跟你说。"
-    review_payload = json.loads(client.calls[1]["messages"][1]["content"])
+    review_payload = expand_review_transport_references(
+        json.loads(client.calls[1]["messages"][-1]["content"]),
+        system_message=client.calls[1]["messages"][:-1],
+    )
     assert review_payload["review_items"][0]["text"] == "张哥，邀约草稿已发给冉姐和何哥，等老板审批后就发送邀请。"
     review_contract = review_payload["review_contract"]
     assert review_contract["available_tools"] == []
@@ -2546,7 +2549,10 @@ def test_runtime_review_rejects_reply_that_contradicts_successful_search_result(
     )
 
     assert result.final_reply == "七点三缺一，可以不？"
-    first_review_payload = expand_review_transport_references(json.loads(review_client.calls[0]["messages"][1]["content"]))
+    first_review_payload = expand_review_transport_references(
+        json.loads(review_client.calls[0]["messages"][-1]["content"]),
+        system_message=review_client.calls[0]["messages"][:-1],
+    )
     search_results = [
         item for item in first_review_payload["previous_tool_results"] if item["name"] == "search_current_games"
     ]
@@ -2583,7 +2589,10 @@ def test_runtime_main_reply_is_reviewed_and_persisted_without_second_generation(
     assert len(main_client.calls) == len(review_client.calls) == 1
     assert text_client.calls == []
     assert [item.name for item in result.tool_results] == ["customer_visible_content_review"]
-    review_payload = json.loads(review_client.calls[0]["messages"][1]["content"])
+    review_payload = expand_review_transport_references(
+        json.loads(review_client.calls[0]["messages"][-1]["content"]),
+        system_message=review_client.calls[0]["messages"][:-1],
+    )
     assert review_payload["review_items"][0]["text"] == original_reply
     assert review_payload["review_items"][0]["source_text"] == original_reply
     assert "previous_tool_results" in review_payload
@@ -2729,7 +2738,7 @@ def test_runtime_customer_visible_text_generation_rewrites_invite_text_before_re
         "create_invite_drafts",
         "customer_visible_content_review",
     ]
-    first_review_payload = json.loads(review_client.calls[0]["messages"][1]["content"])
+    first_review_payload = json.loads(review_client.calls[0]["messages"][-1]["content"])
     assert first_review_payload["review_items"][0]["text"] == "人齐开，1块，烟都可以，打吗？"
     assert first_review_payload["review_items"][0]["source_text"] == "冉姐，asap_when_full，1，烟都可，打吗？"
     steps = trace_steps(trace.get_trace("trace_copywriting_invite"))
@@ -2794,7 +2803,10 @@ def test_runtime_tool_text_generation_rejects_non_semantic_rewrite() -> None:
     assert len(text_client.calls) == 1 and len(review_client.calls) == 2
     assert [item.name for item in result.tool_results] == [
         "customer_visible_content_review", "create_invite_drafts", "customer_visible_content_review"]
-    review_payload = json.loads(review_client.calls[0]["messages"][1]["content"])
+    review_payload = expand_review_transport_references(
+        json.loads(review_client.calls[0]["messages"][-1]["content"]),
+        system_message=review_client.calls[0]["messages"][:-1],
+    )
     assert review_payload["review_items"][0]["text"] == original_text
     assert review_payload["review_items"][0]["source_text"] == original_text
     steps = trace_steps(trace.get_trace("trace_copywriting_reject_non_semantic"))
@@ -3198,7 +3210,7 @@ def test_runtime_reviews_candidate_visible_invite_text_before_creating_draft() -
     assert result.final_reply == "好，知道了。"
     assert [draft.message_text for draft in store.invite_drafts.values()] == [safe_text]
     assert unsafe_text not in json.dumps([draft.to_dict() for draft in store.invite_drafts.values()], ensure_ascii=False)
-    first_review_payload = json.loads(client.calls[1]["messages"][1]["content"])
+    first_review_payload = json.loads(client.calls[1]["messages"][-1]["content"])
     assert first_review_payload["review_scope"] == "tool_calls"
     assert first_review_payload["review_items"][0]["source"] == "create_invite_drafts"
     assert first_review_payload["review_items"][0]["text"] == unsafe_text

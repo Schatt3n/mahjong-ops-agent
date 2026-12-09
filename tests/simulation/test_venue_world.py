@@ -40,7 +40,9 @@ def test_open_world_roster_preserves_identities_and_supports_three_distinct_game
     assert roster == world.personas(tuple(reversed(people)))
     assert roster == VenueWorld(72, _at(28, 19)).personas(people)
     assert {person.sender_id for person in roster} == {person.sender_id for person in people}
-    assert {"杭州麻将", "四川麻将", "红中麻将"} <= {person.preferred_game for person in roster}
+    assert {
+        "杭州麻将", "四川麻将", "红中麻将", "幺鸡麻将", "贵阳捉鸡麻将", "湖南长沙麻将",
+    } <= {person.preferred_game for person in roster}
     assert {person.sender_id: person.temperament for person in roster} == {
         person.sender_id: person.temperament for person in people
     }

@@ -11,11 +11,13 @@ from ...models import ToolCall, ToolResult, now
 from ...stores import AgentStore
 from ..customer_domain import HOST_CONFIRMATION_REQUIRED
 from ..game_domain import (
-    current_game_query_opening_filter, normalize_current_game_query, normalize_requirement, parse_datetime_value,
+    current_game_query_opening_filter, duration_hours_from_requirement, normalize_current_game_query,
+    normalize_requirement, parse_datetime_value,
 )
 from ..invitation_policy import declined_current_invite_customer_ids
 from ..model_context import public_game_lookup_projection
 from ..relationship_domain import task_memory_anchor_ids
+from ..room_assignment import effective_room_availability_for_window
 from .continuation import bind_candidate_search_requirement, customer_search_continuation
 from .shared import current_game_search_reply_contract
 
@@ -104,6 +106,7 @@ def search_current_games(store: AgentStore, call: ToolCall, trace_id: str, conve
         )
     reference_evidence = (_named_table_seat_conflicts(requirement.get("needed_seats"), ranked_games)
                           if lookup_scope == "specific_table" else None)
+    room_inventory_hint = _search_room_inventory_hint(store, requirement, window)
     return ToolResult(
         name=call.name,
         called=True,
@@ -116,12 +119,54 @@ def search_current_games(store: AgentStore, call: ToolCall, trace_id: str, conve
             **({"table_reference_evidence": reference_evidence} if reference_evidence else {}),
             **({"selection_truncated": True} if selection_truncated else {}),
             **({"nearby_options": [_public_current_game_option(item) for item in nearby]} if nearby is not None else {}),
+            **({"room_inventory_hint": room_inventory_hint} if room_inventory_hint is not None else {}),
             "customer_reply_contract": current_game_search_reply_contract(
                 requirement, matches, alternatives,
                 unfiltered_available_pool_empty=unfiltered_available_pool_empty,
             ),
         },
     )
+
+
+def _search_room_inventory_hint(
+    store: AgentStore,
+    requirement: dict[str, Any],
+    window: tuple[datetime, datetime] | None,
+) -> dict[str, Any] | None:
+    """在带明确时间窗查局且余房紧张或满房时附只读提示，不泄露内部房号也不替客户订房。"""
+    room_ids = getattr(store, "room_ids", None)
+    if window is None or not room_ids:
+        return None
+    start = window[0]
+    duration = timedelta(hours=duration_hours_from_requirement(requirement))
+    end = start + duration
+    smoke_pref = str(requirement.get("smoke_preference") or "").strip().lower() or None
+    availability = effective_room_availability_for_window(
+        room_ids=room_ids,
+        reservations=getattr(store, "room_reservations", {}).values(),
+        games=getattr(store, "games", {}).values(),
+        start=start,
+        end=end,
+        at=now(),
+        room_specs=getattr(store, "room_specs", None),
+        smoke_preference=smoke_pref,
+        include_unreserved_ready_games=True,
+    )
+    if not availability.get("configured"):
+        return None
+    available_count = int(availability.get("available_count") or 0)
+    if available_count > 2:
+        return None
+    next_at = availability.get("next_available_room_at")
+    return {
+        "window_start_at": start.isoformat(),
+        "window_end_at": end.isoformat(),
+        "room_count": availability["room_count"],
+        "available_count": available_count,
+        "next_available_room_at": next_at.isoformat() if next_at is not None else None,
+        "may_accept_new_game": available_count > 0,
+        "existing_reserved_games_can_still_accept_players": True,
+    }
 
 
 def _named_table_seat_conflicts(requested: Any, options: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -260,12 +305,22 @@ def check_room_availability(store: AgentStore, call: ToolCall, trace_id: str, co
         start_at=start_at,
         end_at=end_at,
     )
+    sanitized_clearance = [
+        {k: v for k, v in item.items() if k != "room_id"}
+        for item in availability.get("smoke_clearance_notices") or []
+        if isinstance(item, dict)
+    ]
+    projected_availability = {
+        key: value for key, value in availability.items() if key != "smoke_clearance_notices"
+    }
+    if sanitized_clearance:
+        projected_availability["smoke_clearance_notices"] = sanitized_clearance
     return ToolResult(
         name=call.name,
         called=True,
         allowed=True,
         result={
-            **availability,
+            **projected_availability,
             "instruction": (
                 "Only state that a room is available when configured=true and available_count>0. "
                 "This read does not reserve or promise a room. When configured=false, availability is unknown: "

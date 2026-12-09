@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from socket import EAI_AGAIN, SocketIO, gaierror
 from typing import Any, Iterator, Protocol
@@ -54,7 +54,58 @@ _EVAL_FAILURE_REASONS = {
 DIAGNOSTIC_REQUEST_ID_HEADERS = ("x-request-id", "request-id", "x-amzn-requestid", "x-ms-request-id", "x-bd-request-id", "x-opencode-log-id")
 OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 _OPENCODE_GO_LEGACY_BASE_URL = "https://opencode.ai/zen/go/v1"
+# OpenCode Go 后端按 X-Opencode-Session 做节点粘性路由；共享大 system 前缀跨会话复用同一槽位可大幅提升 KV Cache 命中率。
+_OPENCODE_LARGE_PREFIX_MIN_CHARS = 4096
 _LLM_CONVERSATION_SCOPE: ContextVar[str | None] = ContextVar("llm_conversation_scope", default=None)
+
+
+def _opencode_system_prefix_fingerprint(messages: list[dict[str, Any]]) -> tuple[int, str] | None:
+    """提取开头连续 system 消息的稳定指纹，只做缓存粘性路由，不携带任何客户会话标识。"""
+    parts: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "system":
+            break
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif content is not None:
+            parts.append(json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    if not parts:
+        return None
+    joined = "\n\x1f\n".join(parts)
+    if not joined.strip():
+        return None
+    return len(joined), hashlib.sha256(joined.encode("utf-8")).hexdigest()[:24]
+
+
+def _opencode_session_key(
+    messages: list[dict[str, Any]],
+    *,
+    model: str,
+    scope: str | None,
+    trace_id: str,
+) -> str:
+    """选择 OpenCode Go 粘性路由键：避免无 scope 时退化为随机 trace_id 打散前缀缓存。
+
+    策略由 ``MAHJONG_OPENCODE_SESSION_STRATEGY`` 控制（默认 ``auto``）：
+    - ``auto``：大静态 system 前缀（主 Agent/回复审查等 >=4096 字符）跨客户共享缓存槽位；
+      显式 ``llm_conversation_scope`` 下的短前缀或无 system 请求（如视觉与文本门控联动）沿用会话键；
+      无 scope 且带 system 前缀的请求按前缀指纹稳定路由，避免每步换槽导致 cached=0。
+    - ``prefix``：优先按 system 前缀指纹共享；无 system 时再退回会话键或 trace_id。
+    - ``conversation``：严格沿用旧会话键，无 scope 时退回 trace_id。
+    """
+    strategy = (os.getenv("MAHJONG_OPENCODE_SESSION_STRATEGY") or "auto").strip().lower()
+    prefix = _opencode_system_prefix_fingerprint(messages)
+    if strategy == "conversation":
+        return f"conversation:{scope}" if scope else f"run:{trace_id}"
+    if strategy == "prefix":
+        if prefix is not None:
+            return f"prefix:{model}:{prefix[1]}"
+        return f"conversation:{scope}" if scope else f"run:{trace_id}"
+    # 默认 auto：跨客户共享大静态系统前缀，同时保留显式会话下的短上下文/视觉联动粘性。
+    if prefix is not None and (scope is None or prefix[0] >= _OPENCODE_LARGE_PREFIX_MIN_CHARS):
+        return f"prefix:{model}:{prefix[1]}"
+    return f"conversation:{scope}" if scope else f"run:{trace_id}"
 # 评测补试可在隔离的调用上下文内约束所有模型客户端；生产调用保持默认空值。
 external_call_deadline: ContextVar[float | None] = ContextVar("external_call_deadline", default=None)
 
@@ -678,19 +729,53 @@ class OpenAICompatibleAgentClient:
     def complete(
         self, messages: list[dict[str, str]], *, trace_id: str, timeout_seconds: float,
         reserve_retry_time: bool = True,
+        thinking_mode_override: str | None = None,
+        reasoning_effort_override: str | None = None,
     ) -> str:
         """发起有界调用。由上游单独预留重投窗口时，HTTP 首请求可以使用整个当前时段。"""
-        return self._complete(messages, trace_id=trace_id, timeout_seconds=timeout_seconds,
-                              attempts=max(1, self.config.retry_attempts), reserve_retry_time=reserve_retry_time)
+        return self._complete(
+            messages, trace_id=trace_id, timeout_seconds=timeout_seconds,
+            attempts=max(1, self.config.retry_attempts), reserve_retry_time=reserve_retry_time,
+            thinking_mode_override=thinking_mode_override,
+            reasoning_effort_override=reasoning_effort_override,
+        )
 
-    def complete_once(self, messages: list[dict[str, str]], *, trace_id: str, timeout_seconds: float) -> str:
+    def complete_once(
+        self, messages: list[dict[str, str]], *, trace_id: str, timeout_seconds: float,
+        thinking_mode_override: str | None = None,
+        reasoning_effort_override: str | None = None,
+    ) -> str:
         """给已经预留时限的恢复调用一次完整的主路由网络尝试，共用并发和凭证约束。"""
-        return self._complete(messages, trace_id=trace_id, timeout_seconds=timeout_seconds, attempts=1,
-                              use_fallback=False)
+        return self._complete(
+            messages, trace_id=trace_id, timeout_seconds=timeout_seconds, attempts=1,
+            use_fallback=False,
+            thinking_mode_override=thinking_mode_override,
+            reasoning_effort_override=reasoning_effort_override,
+        )
+
+    def _effective_config(
+        self,
+        *,
+        thinking_mode_override: str | None = None,
+        reasoning_effort_override: str | None = None,
+    ) -> AgentLLMConfig:
+        """构造单次请求的临时思考配置副本，不修改客户端共享配置。"""
+        if thinking_mode_override is None and reasoning_effort_override is None:
+            return self.config
+        thinking_mode = self.config.thinking_mode if thinking_mode_override is None else thinking_mode_override
+        if thinking_mode == "disabled":
+            reasoning_effort = None
+        elif reasoning_effort_override is not None:
+            reasoning_effort = reasoning_effort_override
+        else:
+            reasoning_effort = self.config.reasoning_effort
+        return replace(self.config, thinking_mode=thinking_mode, reasoning_effort=reasoning_effort)
 
     def _complete(
         self, messages: list[dict[str, str]], *, trace_id: str, timeout_seconds: float, attempts: int,
         use_fallback: bool = True, reserve_retry_time: bool = True,
+        thinking_mode_override: str | None = None,
+        reasoning_effort_override: str | None = None,
     ) -> str:
         """在已选路由策略下保留相同的调用级预算、并发门禁和诊断合同。"""
         started = time.perf_counter()
@@ -735,6 +820,8 @@ class OpenAICompatibleAgentClient:
                 diagnostics=diagnostics,
                 attempts=attempts,
                 reserve_retry_time=reserve_retry_time,
+                thinking_mode_override=thinking_mode_override,
+                reasoning_effort_override=reasoning_effort_override,
             )
             diagnostics["total_elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
             return LLMCompletionText(content, diagnostics)
@@ -776,6 +863,8 @@ class OpenAICompatibleAgentClient:
         diagnostics: dict[str, Any],
         attempts: int,
         reserve_retry_time: bool,
+        thinking_mode_override: str | None = None,
+        reasoning_effort_override: str | None = None,
     ) -> str:
         """在启动重试循环前应用提供方背压。
 
@@ -815,7 +904,9 @@ class OpenAICompatibleAgentClient:
                 raise RuntimeError("LLM request timed out while waiting for a provider slot")
             return self._complete_with_retry(messages, trace_id=trace_id, deadline=deadline,
                                              diagnostics=diagnostics, attempts=attempts,
-                                             reserve_retry_time=reserve_retry_time)
+                                             reserve_retry_time=reserve_retry_time,
+                                             thinking_mode_override=thinking_mode_override,
+                                             reasoning_effort_override=reasoning_effort_override)
         finally:
             with self._concurrency_metrics_lock:
                 self._active_provider_requests -= 1
@@ -899,11 +990,17 @@ class OpenAICompatibleAgentClient:
         diagnostics: dict[str, Any],
         attempts: int,
         reserve_retry_time: bool,
+        thinking_mode_override: str | None = None,
+        reasoning_effort_override: str | None = None,
     ) -> str:
         """在同一总超时和次数预算内重试传输失败，完整返回后不替业务判断重跑模型。"""
-        endpoint, payload = self.config._request_payload(messages)
-        api_protocol = self.config.api_protocol
-        diagnostics["request"] = self.config.request_diagnostics(payload)
+        effective_config = self._effective_config(
+            thinking_mode_override=thinking_mode_override,
+            reasoning_effort_override=reasoning_effort_override,
+        )
+        endpoint, payload = effective_config._request_payload(messages)
+        api_protocol = effective_config.api_protocol
+        diagnostics["request"] = effective_config.request_diagnostics(payload)
         last_error: Exception | None = None
         # 常规调用给第二次尝试保留时间。上游已分配重投窗口时，首请求使用整个当前时段；
         # 快速失败且仍有时间则按原配置重试，显式单次超时仍是上限。
@@ -917,9 +1014,9 @@ class OpenAICompatibleAgentClient:
             "X-Trace-Id": trace_id,
         }
         if self.config.provider == "opencode_go":
-            # 同一会话复用稳定路由键，供应商不需要原始会话或渠道 ID。
+            # 按前缀或显式会话生成稳定路由键，提升 KV Cache 命中率且不泄露原始会话或渠道 ID。
             scope = _LLM_CONVERSATION_SCOPE.get()
-            session = f"conversation:{scope}" if scope else f"run:{trace_id}"
+            session = _opencode_session_key(messages, model=effective_config.model, scope=scope, trace_id=trace_id)
             digest = hmac.new(self.config.api_key.encode(), session.encode(), "sha256").hexdigest()
             headers.update({"X-Opencode-Session": f"ses_{digest[:32]}", "User-Agent": "mahjong-ops-agent/1.0"})
         for attempt in range(1, attempts + 1):
@@ -1183,3 +1280,19 @@ def optional_positive_env_float(name: str) -> float | None:
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be a finite positive number")
     return value
+
+
+def escalate_thinking_on_retry_enabled() -> bool:
+    """判断是否允许在出错重试、合同纠偏或审查打回时自动按需升级开启思考模式。"""
+    raw = (os.getenv("MAHJONG_LLM_ESCALATE_THINKING_ON_RETRY") or "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def should_escalate_thinking_for_client(client: Any) -> bool:
+    """仅当客户端为关闭思考的真实 HTTP 客户端且允许重试升级时返回 True。"""
+    if not escalate_thinking_on_retry_enabled():
+        return False
+    return (
+        isinstance(client, OpenAICompatibleAgentClient)
+        and client.config.thinking_mode == "disabled"
+    )

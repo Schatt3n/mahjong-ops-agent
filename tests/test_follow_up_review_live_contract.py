@@ -45,7 +45,7 @@ class ControlledReviewResponses:
         index = len(self.calls)
         self.calls.append(messages)
         case = self.cases[index]
-        payload = expand_review_transport_references(json.loads(messages[1]["content"]))
+        payload = expand_review_transport_references(json.loads(messages[-1]["content"]), system_message=messages[:-1])
         text = payload["review_items"][0]["text"]
         assert text == case["text"]
         if index == 10 and self.fault == "provider":
@@ -100,7 +100,7 @@ def test_extended_review_scope_uses_real_tools_and_never_sends_expected_labels(t
     assert report["source_ids"] == [case["case_id"] for case in cases]
     assert report["dataset_paths"] == ["eval/golden/customer_visible_review_contract.jsonl", "eval/golden/follow_up_commitment_review.jsonl", module.REVIEW_POLICY_PATH, module.REVIEW_ATTRIBUTION_PATH]
     for index, (case, actual, messages) in enumerate(zip(cases, report["reports"], client.calls)):
-        payload = expand_review_transport_references(json.loads(messages[1]["content"]))
+        payload = expand_review_transport_references(json.loads(messages[-1]["content"]), system_message=messages[:-1])
         serialized = json.dumps(payload, ensure_ascii=False)
         assert all(field not in serialized for field in ["expected_approved", "case_id", "source_id", "fixture", "contrast", "origin_scenario_id"])
         assert case["case_id"] not in serialized

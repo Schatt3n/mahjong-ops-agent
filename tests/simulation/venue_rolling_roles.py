@@ -66,15 +66,20 @@ class VenueRollingRoles:
     def __init__(self, *, people, actor, judge, channel, run_dir: Path, start_at: datetime, seed: int,
                  active_users: int, workers: int, dialogue_turns: int, judge_users: int, publish_boards: bool = False,
                  seed_public_history: bool = False, physical_play: bool = False, peer_dialogues: bool = False,
-                 table_groups: bool = False, table_shop=None) -> None:
+                 table_groups: bool = False, table_shop=None, group_attention_limit: int | None = None,
+                 group_attention_cooldown_minutes: int = 0) -> None:
         """从独立沙盒读取群成员、拟启动人数、并发上限及每人的续聊预算。"""
         self.people = tuple(people)
         if (not 1 <= active_users <= len(self.people) or workers < 1 or dialogue_turns < 2
-                or judge_users < 1 or len({person.sender_id for person in self.people}) != len(self.people)):
+                or judge_users < 1 or (group_attention_limit is not None and group_attention_limit < 1)
+                or group_attention_cooldown_minutes < 0
+                or len({person.sender_id for person in self.people}) != len(self.people)):
             raise ValueError("滚动角色需要独立的演员、有效的并发人数和续聊预算")
         self.actor, self.judge, self.channel = actor, judge, channel
         self.run_dir, self.start_at, self.seed = Path(run_dir), start_at, seed
         self.workers, self.dialogue_turns, self.judge_users = workers, dialogue_turns, judge_users
+        self.group_attention_limit = group_attention_limit
+        self.group_attention_cooldown_minutes = group_attention_cooldown_minutes
         self.actors = {person.sender_id: person for person in self.people[:active_users]}
         self.owner_friends = frozenset(channel.owner_friends)
         self.group_members = channel.group_member_ids
@@ -103,6 +108,7 @@ class VenueRollingRoles:
         self._overtime_until: dict[str, datetime] = {}
         self._receipts: dict[tuple[str, str], str] = {}
         self._receipt_counts: Counter = Counter()
+        self._last_group_attention_at: dict[str, datetime] = {}
         self._overlap_lock = Lock()
         self._inflight_decisions = self._inflight_deliveries = 0
 
@@ -428,6 +434,10 @@ class VenueRollingRoles:
         if self.table_groups:
             plan["table_groups"] = True
             plan["table_shop"] = self.table_shop is not None
+        if self.group_attention_limit is not None:
+            plan["group_attention_limit"] = self.group_attention_limit
+        if self.group_attention_cooldown_minutes:
+            plan["group_attention_cooldown_minutes"] = self.group_attention_cooldown_minutes
         plan_path = self.run_dir / "rolling_roles_plan.json"
         if plan_path.exists():
             if json.loads(plan_path.read_text(encoding="utf-8")) != plan:
@@ -473,12 +483,17 @@ class VenueRollingRoles:
         self._overtime_until.clear()
         self._receipts.clear()
         self._receipt_counts.clear()
+        self._last_group_attention_at.clear()
         self._table_openings.clear()
         for event in self.journal.events():
             if event.status == "finished":
                 self._remember_private_world(event)
             if event.kind in _RECEIPT_WAKES:
                 self._receipts[event.actor_id, event.origin_id] = event.event_id
+                if event.kind == "group_attention":
+                    prev_at = self._last_group_attention_at.get(event.actor_id)
+                    if prev_at is None or event.due_at > prev_at:
+                        self._last_group_attention_at[event.actor_id] = event.due_at
                 room_id = event.details.get("table_room_id")
                 from_shop = event.details.get("table_shop_delivery")
                 if room_id and from_shop is None and (group := self.channel.table_group(room_id)) is not None:
@@ -753,11 +768,14 @@ class VenueRollingRoles:
         return sha256(f"{self.seed}|{source}|{actor_id}".encode()).digest()
 
     def _group_audience(self, message_id: str, sender: str, room_id: str) -> list[str]:
-        """房间的活跃成员独立决定是否回应，作者和其他房间不触发回合。"""
+        """房间的活跃成员独立决定是否回应，作者和其他房间不触发回合；可选限制单条群消息的在线看群人数。"""
         if room_id != self.channel.room_id:
             return []
-        return sorted((self.actors.keys() & self.group_members) - {sender},
-                      key=lambda actor_id: self._attention_rank(message_id, actor_id))
+        audience = sorted((self.actors.keys() & self.group_members) - {sender},
+                          key=lambda actor_id: self._attention_rank(message_id, actor_id))
+        if self.group_attention_limit is not None:
+            return audience[:self.group_attention_limit]
+        return audience
 
     def _wake_from_deliveries(self, parent: RoleEvent, messages: list[dict]) -> list[str]:
         """为真实收件人安排独立回合，仍使用每人的每日预算和转发深度。"""
@@ -803,6 +821,10 @@ class VenueRollingRoles:
                 if (actor_id not in self.actors or actor_id == item["sender_id"]
                         or self._receipt_counts[budget] >= receipt_limit):
                     continue
+                if kind == "group_attention" and self.group_attention_cooldown_minutes > 0:
+                    last_seen = self._last_group_attention_at.get(actor_id)
+                    if last_seen is not None and due - last_seen < timedelta(minutes=self.group_attention_cooldown_minutes):
+                        continue
                 details = {"depth": wake_depth}
                 if table_room:
                     details.update(table_room_id=table_room, table_shop_delivery=from_shop, table_roster_revision=revision_id)
@@ -810,6 +832,8 @@ class VenueRollingRoles:
                     due_at=due, caused_by=message_id, details=details)
                 self._receipts[key] = wake.event_id
                 self._receipt_counts[budget] += 1
+                if kind == "group_attention":
+                    self._last_group_attention_at[actor_id] = due
                 scheduled.append(wake.event_id)
         return scheduled
 

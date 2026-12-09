@@ -241,6 +241,7 @@ def _stake_options_overlap(
 
 
 def _strict_game_smoke_matches(query_value: Any, target_value: Any) -> bool:
+    """校验牌局烟况兼容性：无烟需求严禁匹配烟不挑或未知桌；可抽烟需求兼容烟不挑（any）桌。"""
     query_values = {
         normalize_smoke_preference(item)
         for item in list_values_for_keys({"value": query_value}, "value")
@@ -251,8 +252,10 @@ def _strict_game_smoke_matches(query_value: Any, target_value: Any) -> bool:
     }
     if not query_values or "any" in query_values:
         return True
-    if not target_values or "any" in target_values:
+    if not target_values:
         return False
+    if "any" in target_values:
+        return "smoking" in query_values and "no_smoking" not in query_values
     return bool(query_values & target_values)
 
 

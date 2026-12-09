@@ -266,7 +266,7 @@ class SQLiteGroupChatStoreMixin:
             for game_id, game in self.games.items()
             if game_id in game_ids
             and game.status in {GameStatus.FORMING, GameStatus.INVITING}
-            and game.remaining_seats() > 0
+            and 0 < game.remaining_seats() < game.seats_total
         ]
         return sorted(games, key=game_schedule_sort_key)
 
@@ -310,10 +310,22 @@ class SQLiteGroupChatStoreMixin:
             # 新关联与后继刷新须同事务提交；已有processing可能正在发送关联之前的旧板。
             # 只读补缺也要把此新增归属视为dirty，现有pending仍由统一调度合并。
             if refresh or newly_linked or not already_published and not active:
-                self._ensure_group_board_publish_task_in_transaction(
-                    room_id=policy.room_id, due_at=stamp if urgent else stamp + timedelta(
-                        seconds=max(0, int(policy.merge_window_seconds))), trace_id=trace_id, urgent=urgent,
+                from ...group_chat.models import resolve_board_publish_due_at
+
+                due_at = resolve_board_publish_due_at(
+                    policy,
+                    snapshot,
+                    at=stamp,
+                    urgent=urgent,
+                    already_published=already_published and not newly_linked,
                 )
+                if due_at is not None:
+                    self._ensure_group_board_publish_task_in_transaction(
+                        room_id=policy.room_id,
+                        due_at=due_at,
+                        trace_id=trace_id,
+                        urgent=urgent and policy.board_min_publish_interval_seconds <= 0,
+                    )
         return self.game_board_arrangement(game_id)
 
     def _board_room_policies(self):
@@ -526,6 +538,33 @@ class SQLiteGroupChatStoreMixin:
                 room_id=room_id, due_at=due_at, trace_id=trace_id, urgent=urgent,
             )
 
+    def reschedule_pending_board_tasks_after_publish(
+        self,
+        *,
+        room_id: str,
+        min_due_at: datetime,
+        trace_id: str,
+        ignore_due_at_or_before: datetime | None = None,
+    ) -> int:
+        """新看板快照落库后在写事务内推后该房早于新节流窗口的旧待发任务，不动正在同期消费的合并任务。"""
+        updated = 0
+        with self._write_transaction():
+            stamp = now()
+            for task in self.scheduled_tasks.values():
+                if (
+                    task.task_type == "publish_group_board"
+                    and task.aggregate_type == "group_room"
+                    and task.aggregate_id == room_id
+                    and task.status == ScheduledTaskStatus.PENDING
+                    and task.due_at < min_due_at
+                    and (ignore_due_at_or_before is None or task.due_at > ignore_due_at_or_before)
+                ):
+                    task.due_at = min_due_at
+                    task.updated_at = stamp
+                    self._save_scheduled_agent_task(task)
+                    updated += 1
+        return updated
+
     def _ensure_group_board_publish_task_in_transaction(self, *, room_id, due_at, trace_id, urgent=False):
         """复用建局事务；新发布代次拥有独立任务和稳定publication_id供传输重试去重。"""
         base_task_id = f"group_board_publish:{room_id}"
@@ -587,6 +626,9 @@ class SQLiteGroupChatStoreMixin:
             merge_window_seconds=int(payload.get("merge_window_seconds") or 30),
             updated_at=datetime_from_payload(payload.get("updated_at")),
             self_recruitment_default_game_type=payload.get("self_recruitment_default_game_type"),
+            board_min_publish_interval_seconds=int(payload.get("board_min_publish_interval_seconds") or 0),
+            board_max_publish_interval_seconds=int(payload.get("board_max_publish_interval_seconds") or 0),
+            board_skip_published_game_updates=bool(payload.get("board_skip_published_game_updates", False)),
         )
 
     @staticmethod

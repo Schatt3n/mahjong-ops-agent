@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
+import hashlib
 from typing import Any, Literal
 
 from ..models import now
@@ -77,7 +78,7 @@ class ChannelIdentity:
 
 @dataclass(slots=True)
 class GroupRoomPolicy:
-    """保存房间授权与看板设置；自招默认玩法须由运营方按群明确配置。"""
+    """保存房间授权与看板设置；自招默认玩法与自动看板发布节流须由运营方按群明确配置。"""
 
     room_id: str
     channel: str = "wechaty"
@@ -87,12 +88,69 @@ class GroupRoomPolicy:
     merge_window_seconds: int = 30
     updated_at: datetime = field(default_factory=now)
     self_recruitment_default_game_type: str | None = None
+    board_min_publish_interval_seconds: int = 0
+    board_max_publish_interval_seconds: int = 0
+    board_skip_published_game_updates: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """转换为只包含可序列化字段的字典表示。"""
         payload = asdict(self)
         payload["updated_at"] = self.updated_at.isoformat()
         return payload
+
+
+def _effective_board_publish_interval_seconds(
+    policy: GroupRoomPolicy | None,
+    snapshot: BoardSnapshot | None,
+) -> int:
+    """计算本次自动看板窗口长度：配了上下界时按快照确定性抖动，避免死板固定间隔。"""
+    if policy is None:
+        return 0
+    min_interval = max(0, int(policy.board_min_publish_interval_seconds))
+    max_interval = max(0, int(policy.board_max_publish_interval_seconds))
+    if min_interval <= 0:
+        return 0
+    if max_interval <= min_interval or snapshot is None:
+        return min_interval
+    span = max_interval - min_interval + 1
+    seed_key = f"{policy.room_id}:{snapshot.snapshot_id}".encode("utf-8")
+    offset = int.from_bytes(hashlib.sha256(seed_key).digest()[:8], "big") % span
+    return min_interval + offset
+
+
+def resolve_board_publish_due_at(
+    policy: GroupRoomPolicy | None,
+    snapshot: BoardSnapshot | None,
+    *,
+    at: datetime,
+    urgent: bool = False,
+    already_published: bool = False,
+    default_merge_seconds: int = 30,
+) -> datetime | None:
+    """按房间节流策略计算下一次自动发布看板时刻；返回 None 表示本次更新不触发重发。
+
+    策略约定：
+    - 当 ``board_skip_published_game_updates=True`` 且目标牌局已在最新看板快照中时，
+      仅状态/人数/时间微调不再主动触发看板重发；
+    - 当 ``board_min_publish_interval_seconds > 0``（如 45 分钟 = 2700 秒）且存在上次快照时，
+      距离上次发布不足该窗口的变更会自动合并顺延至窗口到期时刻，不再紧急 0 秒刷屏；
+    - 若同时配置了更大的 ``board_max_publish_interval_seconds``（如 60 分钟 = 3600 秒），
+      则基于当前快照确定性派生 ``[min, max]`` 区间内的自然随机间隔，防止固定周期暴露自动化痕迹。
+    """
+    if policy is not None and policy.board_skip_published_game_updates and already_published:
+        return None
+    merge_seconds = (
+        max(0, int(policy.merge_window_seconds))
+        if policy is not None
+        else max(0, int(default_merge_seconds))
+    )
+    interval = _effective_board_publish_interval_seconds(policy, snapshot)
+    min_interval = max(0, int(policy.board_min_publish_interval_seconds)) if policy is not None else 0
+    base_due = at if (urgent and min_interval == 0) else at + timedelta(seconds=merge_seconds)
+    if interval > 0 and snapshot is not None:
+        earliest_next = snapshot.created_at + timedelta(seconds=interval)
+        return max(base_due, earliest_next)
+    return base_due
 
 
 @dataclass(slots=True)

@@ -13,7 +13,8 @@ from .venue_actors import Persona
 
 WorldEventKind = Literal["session_open", "rain", "traffic", "traffic_conditions", "long_commute", "out_of_town", "repeat_visit"]
 
-_GAMES = ("杭州麻将", "四川麻将", "红中麻将")
+_GAMES = ("杭州麻将", "四川麻将", "红中麻将", "幺鸡麻将", "贵阳捉鸡麻将", "湖南长沙麻将")
+_GAME_WEIGHTS = (42, 20, 14, 8, 8, 8)
 _WORK_STATUSES = ("day_shift", "evening_shift", "flexible", "leave", "rest_day")
 _FREE_BOUND_HOURS = {
     "day_shift": ((17, 19), (22, 23)),
@@ -64,7 +65,7 @@ class VenueWorld:
         rng = self._rng("venue", None, "roster")
         rng.shuffle(roster)
         return tuple(replace(person, preferred_game=_GAMES[index] if index < len(_GAMES)
-                             else rng.choices(_GAMES, weights=(55, 27, 18), k=1)[0])
+                             else rng.choices(_GAMES, weights=_GAME_WEIGHTS, k=1)[0])
                      for index, person in enumerate(roster))
 
     def availability(self, persona: Persona, *, at: datetime | None = None) -> DayAvailability:

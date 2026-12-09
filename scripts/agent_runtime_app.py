@@ -2222,10 +2222,39 @@ def build_wechaty_input_gate_payload(
 
 
 def wechat_message_model_timeout(client, message: UserMessage, setting: str) -> float:
-    """给 OpenCode Go 视觉请求留出实测所需时间，文本请求沿用常规超时。"""
+    """给 OpenCode Go 思考与视觉请求留足实测响应窗口，避免过早超时误发占位回复。"""
     provider = getattr(getattr(client, "config", None), "provider", None)
     has_visual = message.metadata.get("visual_observations") and message.metadata.get("channel") == "agent-wechat"
-    return env_float(setting, 50.0 if has_visual and provider == "opencode_go" else 12.0)
+    if provider == "opencode_go":
+        return env_float(setting, 50.0 if has_visual else 45.0)
+    return env_float(setting, 12.0)
+
+
+def wechaty_private_input_gate_mode() -> str:
+    """读取私聊入口分流模式：fragments_only 仅在碎片聚合窗口内分流，always 始终分流。"""
+    raw = (os.getenv("MAHJONG_WECHATY_PRIVATE_INPUT_GATE_MODE") or "fragments_only").strip().lower()
+    if raw in {"fragments_only", "always"}:
+        return raw
+    return "fragments_only"
+
+
+def _private_direct_gate_decision() -> dict:
+    """3A 模式下完整私聊或静默窗口到期批次直通主 Agent，免去多余私聊分流调用。"""
+    return {
+        "enabled": True,
+        "action": "process_business",
+        "should_route": True,
+        "should_wait": False,
+        "category": "private_direct",
+        "confidence": 1.0,
+        "decision_source": "private_direct_to_agent",
+        "reasoning_summary": "完整私聊或静默窗口已到期，直接交主 Agent 决策（主 Agent 支持自然闲聊与显式静默等待）。",
+        "evidence": [],
+        "input_completeness": "complete",
+        "expects_more_fragments": False,
+        "missing_information": [],
+        "errors": [],
+    }
 
 
 def run_wechaty_input_gate(
@@ -2273,9 +2302,13 @@ def run_wechaty_input_gate(
         "messages": messages, "call_mode": call_mode, "timeout_seconds": timeout_seconds,
     })
     started = time.perf_counter()
+    gate_thinking = (os.getenv("MAHJONG_WECHATY_INPUT_GATE_LLM_THINKING_MODE") or "disabled").strip().lower()
+    gate_kwargs: dict[str, Any] = {}
+    if isinstance(client, OpenAICompatibleAgentClient) and gate_thinking != "enabled":
+        gate_kwargs["thinking_mode_override"] = "disabled"
     try:
         with llm_conversation_scope(message.conversation_id):
-            raw_response = complete(messages, trace_id=trace_id, timeout_seconds=timeout_seconds)
+            raw_response = complete(messages, trace_id=trace_id, timeout_seconds=timeout_seconds, **gate_kwargs)
     except Exception as exc:
         fail_open = env_bool("MAHJONG_WECHATY_INPUT_GATE_FAIL_OPEN", False)
         decision = {
@@ -3128,6 +3161,14 @@ def dispatch_pending_input_batch(
             "input_completeness": "uncertain", "expects_more_fragments": False,
             "missing_information": [], "evidence": ["unfinished_user_input_or_run"], "errors": [],
         } if requires_reassessment and not gate_recovery
+        else _private_direct_gate_decision()
+        if (
+            quiet_period_elapsed
+            and not aggregate.metadata.get("is_room")
+            and not gate_recovery
+            and batch.decision.get("dispatch_mode") != NATIVE_CASUAL_QUIET_MODE
+            and wechaty_private_input_gate_mode() == "fragments_only"
+        )
         else run_wechaty_input_gate(
             aggregate,
             trace_id=trace_id,
@@ -4245,8 +4286,12 @@ def route_normalized_wechat_message(
         item.get("message_id") == message.message_id for item in prior.fragments
     ):
         return _input_gate_batch_response(prior, {**audit, "reason": "duplicate_source_message"}, status="duplicate")
-    gate_decision = run_wechaty_input_gate(
-        message, trace_id=trace_id, runtime=runtime, quiet_period_elapsed=quiet_period_elapsed,
+    gate_decision = (
+        _private_direct_gate_decision()
+        if (not message.metadata.get("is_room") and wechaty_private_input_gate_mode() == "fragments_only")
+        else run_wechaty_input_gate(
+            message, trace_id=trace_id, runtime=runtime, quiet_period_elapsed=quiet_period_elapsed,
+        )
     )
     audit["input_gate"] = gate_decision
     if gate_decision.get("technical_failure") == "read_timeout" and not message.metadata.get("is_room"):

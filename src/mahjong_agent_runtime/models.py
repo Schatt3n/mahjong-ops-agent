@@ -868,12 +868,15 @@ class RoomReservation:
     created_at: datetime = field(default_factory=now)
     updated_at: datetime = field(default_factory=now)
     public_room_label: str | None = None
+    smoked_during_session: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """转换为只包含可序列化字段的字典表示。"""
         data = asdict(self)
         if self.public_room_label is None:
             data.pop("public_room_label")
+        if self.smoked_during_session is None:
+            data.pop("smoked_during_session")
         data["start_at"] = self.start_at.isoformat()
         data["end_at"] = self.end_at.isoformat()
         data["created_at"] = self.created_at.isoformat()

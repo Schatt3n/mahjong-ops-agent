@@ -43,6 +43,11 @@ class GameStore(Protocol):
         ...
 
     @property
+    def room_specs(self) -> dict[str, dict[str, Any]]:
+        """读取已配置的物理包间属性（如无烟/有烟、翻台缓冲）。"""
+        ...
+
+    @property
     def room_reservations(self) -> dict[str, RoomReservation]:
         ...
 
@@ -50,10 +55,21 @@ class GameStore(Protocol):
     def transitions(self) -> list[StateTransition]:
         ...
 
-    def configure_rooms(self, room_ids: list[str]) -> None:
+    def configure_rooms(
+        self,
+        room_ids: list[str],
+        *,
+        room_specs: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         ...
 
-    def search_room_availability(self, *, start_at: Any, end_at: Any) -> dict[str, Any]:
+    def search_room_availability(
+        self,
+        *,
+        start_at: Any,
+        end_at: Any,
+        smoke_preference: str | None = None,
+    ) -> dict[str, Any]:
         """查询房间可用性；只返回满足当前作用域和约束的结果。"""
         ...
 

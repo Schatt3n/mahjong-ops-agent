@@ -1,0 +1,71 @@
+{
+  "decision_date": "2026-12-07",
+  "scope": "Issue #5 营业仿真阶段 1 摸底后的最小修复与产品/仿真口径拍板",
+  "evidence_runs": [
+    "runtime_data/venue_simulation/runs/2026-11-25-real-b90bd2cfe8",
+    "runtime_data/venue_simulation/runs/2026-11-25-real-666e750bd9",
+    "runtime_data/venue_simulation/table_opening/table-opening-zd1v6vs8"
+  ],
+  "maintainer_decisions": [
+    {
+      "id": "expand_gameplay_pool_6_regional_types",
+      "decision": "维护者明确拍板将营业仿真玩法池拓展为 6 种主流地区麻将（杭州麻将、四川麻将、红中麻将、幺鸡麻将、贵阳捉鸡麻将、湖南长沙麻将），同步补充术语库 mahjong_terms.jsonl、群看板公开名称与群初筛关键词。全 6 种玩法由 test_venue_world.py、test_board_public_game_names.py 与 rolling-roles 营业仿真完整覆盖；因 DISTURBANCE_CASES 仅含 5 个固定突发场景（鸽巢原理最多 5 种），test_venue_disturbance.py 在 seed=42 下精确断言稳定覆盖其中 5 种（杭州麻将、四川麻将、红中麻将、幺鸡麻将、贵阳捉鸡麻将）。"
+    },
+    {
+      "id": "expand_dialogue_turns_50_and_customer_profile_tiers",
+      "decision": "维护者明确拍板将仿真单人对话轮数上限放宽至 50 轮，并支持 500 位模拟顾客按核心老熟客/一般回头客/纯新客分层预置合法门店画像（默认比例 0.0 兼容历史冷启动单测，真实运营档启用分层画像）。"
+    },
+    {
+      "id": "fix_input_gate_opencode_timeout",
+      "decision": "对 opencode_go 文本入口分流请求，将 MAHJONG_WECHATY_INPUT_GATE_TIMEOUT_SECONDS 默认超时从 12.0s 放宽至 45.0s（视觉请求保持 50.0s），根治思考模式下偶发超 12s 误发「稍等一下」及双倍调用/仿真自我唤醒雪崩。"
+    },
+    {
+      "id": "fix_declined_without_seat_release",
+      "decision": "扩大 record_candidate_reply(status='declined') 未释放任何已占席位时的防线：不再局限于拒绝 invite_draft，覆盖所有原本无该桌已占席位的 declined 场景，统一标注 declined_invitation_without_seat_release=True 并禁止对客回复「已退席/退掉这桌/取消留位」。"
+    },
+    {
+      "id": "fix_board_duration_display",
+      "decision": "优化群看板非整点时长展示，将浮点小数（如 3.33333小时）格式化为自然中文小时分钟（如 3小时20分）；整数和半小时保持简洁展示（如 3小时、3.5小时）。"
+    },
+    {
+      "id": "decision_a2_party_contact_represents_anonymous_companions",
+      "decision": "同桌条件协商（table_condition_negotiation）允许带队联系人代表其所带的未实名匿名同行席位统一表态（老板私聊问联系人，联系人答复即代表其所带席位；已实名登记的同桌成员仍各自独立征询，已补 test_named_companion_in_same_party_still_requires_independent_vote 反例锁死）。已核查 agent_runtime_reply_self_review.md 与 agent_runtime_system.md 均不含禁止联系人代表匿名同行的旧规则，不存在主审与自审口径分裂。"
+    },
+    {
+      "id": "decision_b_group_attention_sampling_limit",
+      "decision": "在滚动仿真中新增可选参数 --group-attention-limit 与 --group-attention-cooldown-minutes，用于大规模营业演练（50人/200人）模拟真实微信大群仅由部分在线活跃群友关注单条群消息且不会因高频看板微调反复在几分钟内被同一群唤醒的规律；私聊、桌群与搭子私聊保持 100% 必达且对话上限保持 50 轮。"
+    },
+    {
+      "id": "fix_smoking_query_compatible_with_any_smoke_table",
+      "decision": "修复撮合漏桌根因：在 customer_domain._strict_game_smoke_matches 与 matching.waiting_demand_mismatch_reason 中，query='no_smoking' 遇 target='any' 仍严格返回不兼容（守住无烟底线）；而 query='smoking'（接受有烟/可抽烟）遇 target='any'（烟都可）返回兼容。同步修正仿真熟客分层画像中 smoking_ok 映射为 smoke_preference='any'（备注接受有烟，无烟有烟都行）。"
+    },
+    {
+      "id": "decision_board_45min_interval_and_skip_published_updates",
+      "decision": "维护者明确拍板大群看板防刷屏与悬念引流策略：在 GroupRoomPolicy 新增 board_min_publish_interval_seconds（门店/营业仿真默认 2700 秒 = 45 分钟，默认 0 兼容历史单测）、board_max_publish_interval_seconds（门店/仿真 3600 秒 = 60 分钟，按快照确定性随机抖动避免固定周期暴露自动化）与 board_skip_published_game_updates（门店/仿真为 True）。维护者明确确认：已在最新看板快照中的牌局发生状态/人数/满员更新（含 CRITICAL_EVENTS）均不豁免节流、不再主动重发看板，刻意保留 371 等悬念吸引潜水客私聊询问；仅出现未上榜新局时才进入 45~60 分钟合并排期；若超过 60 分钟无新局但看板中存在已跨过原定开场点的旧局，由 schedule_board_start_boundary 兜底顺延至距上次快照满 60 分钟时顺手清理刷新一次。"
+    },
+    {
+      "id": "decision_reply_review_system_prefix_cache",
+      "decision": "维护者明确拍板优化回复审查的耗时与 Token 成本：将独立回复审查中的纯静态合同（game_query_strategy_contract、customer_visibility_contract、customer_service_review_contract、semantic_fidelity_contract、review_contract）移入 messages[0]（system）固定前缀以命中模型 Prompt Cache，messages[1]（user）仅保留本轮动态证据；同步扩展 expand_review_transport_references 支持从 system_message 还原静态合同，不改变任何审查口径与验真边界。"
+    },
+    {
+      "id": "decision_on_demand_thinking_default_disabled",
+      "decision": "维护者明确拍板全链路按需开启思维链：主 Agent、独立回复审查（review_config.py 默认 MAHJONG_REPLY_REVIEW_LLM_THINKING_MODE='disabled'）、写授权子判定、群语义路由与私聊入口分流在常规轮次均默认关闭思考模式（thinking_mode='disabled'）；仅在出错重试、合同解析失败、回复审查打回重规划、工具报错纠偏或显式测试回放环境变量开启时自动按需升级为低强度思考（thinking_mode='enabled', reasoning_effort='low'）。同步更新 test_reply_review_config.py 与 test_venue_models.py 的默认思考模式断言。"
+    },
+    {
+      "id": "decision_3a_private_direct_and_silent_wait",
+      "decision": "维护者明确拍板选项 3A 精简私聊分流：群聊继续保留独立群分流（关闭思考提速）；私聊通过 wechaty_private_input_gate_mode()（默认 'fragments_only'，兼容环境变量 'always'）严格区分为两类：未到期的碎片聚合窗口（quiet_period_elapsed=False）及 NATIVE_CASUAL_QUIET_MODE 复核继续走 run_wechaty_input_gate 判断 wait_for_more_input（已补 test_3a_unelapsed_private_fragment_still_calls_input_gate_and_waits 相邻反例锁死）；完整单条私聊或静默窗口到期的聚合批次直接进入主 Agent，免去多余私聊分流调用。agent_runtime_system.md 仅追加一句内部控制说明（允许对明显未说完的半句/称呼使用既有 response_mode='silent' 静默等待），静默时 reply_to_user 为空、不产生客户可见文本，不涉及对客审查口径变化，因此无需改动 agent_runtime_reply_self_review.md。"
+    },
+    {
+      "id": "decision_restore_reply_review_low_thinking_and_opencode_prefix_cache",
+      "decision": "基于 50 人跨两天完整营业仿真（stage3-workday-50-v3-opt-20261207，1,775 次独立回复审查）实测数据，维护者明确拍板：保留主 Agent、群路由、入口分流与写授权判定的常规关思考 + 出错/打回自动升 low 思考策略；将独立回复审查默认恢复为 thinking_mode='enabled', reasoning_effort='low'（避免无思考面对 24k 合同拒审率从 9.8% 飙升至 50.3% 引发主 Agent 撞穿 max_steps=8）；同时在 llm.py 优化 opencode_go 的 X-Opencode-Session 粘性路由，在无显式 scope 或存在 >=4096 字符大静态 system 前缀时按系统前缀指纹稳定路由（兼容视觉短前缀显式会话粘性），解决跨客户与无 scope 退化为随机 trace_id 导致的缓存命中率偏低问题。"
+    },
+    {
+      "id": "decision_backend_room_overselling_guard_and_zero_seat_cleanup",
+      "decision": "针对 50 人仿真暴露的 3 间房同窗凑出 4 桌满员超售、074 空桌滞留看板及旧过点兜底未随新快照重置问题，维护者明确拍板在纯后端确定性落地防超售与房态闭环：1) 通过 effective_room_availability_for_window 在 Store 写事务内核算显式预约与已满未分房 READY 局占用（不向 room_reservations 写入人造暂锁，保持分房/开打语义纯净），在满员转 READY 前严格拦截超售、在满房时段拒绝新建必超售定时局并返回最早空房时刻 next_available_room_at，同时豁免已持有占房的 371 补位局；2) 扩展 configure_rooms 可选 room_specs 支持无烟/有烟隔离与上一场抽烟散味缓冲提示（smoke_clearance_notices，对主模型隐藏内部 room_id）；3) 看板在待组局数超过剩余空房数时附克制余房提示，并在新快照落库后自动推后早于新节流窗口的旧过点兜底任务；4) 全员退出清零自动取消牌局并释放占房，且 get_board_eligible_games 强制过滤 0 人空桌（杜绝 074）。同步修正 tests/test_group_chat/test_board_engine.py 中两处把两桌重叠测试局误设成同一发起人导致测试自身将第二桌抽成 074 空桌的测试夹具（所有断言原样保留）。"
+    },
+    {
+      "id": "decision_purify_review_system_prefix_and_fix_seated_negotiation_loop",
+      "decision": "基于 12 人复验（stage3-smoke12-v4-opt-20261209）实测日志，维护者拍板顺手修复两处细节：1) 将 customer_visible_review.py 中按轮次条件开关的动态规则（turn_specific_rules）与条件 review_contract 扩展（review_contract_extensions）拆留到 user 消息，使独立回复审查的 messages[0]+messages[1]（system 静态合同）跨轮次 100% 逐字节一致，并在 expand_review_transport_references 中无损合并还原，不改动任何一条审查规则语义；2) 修复 domains/table_condition_negotiation.py._source_and_game 的校验顺序：对本人已在席的牌局（尤其已满 READY 局）提前直接抛出 ValueError 说明不支持借该工具改期，不再抛 TableConditionLookupRequired 误导主 Agent 循环调用永远查不到满员局的 search_current_games 陷入 8 步死循环；未入席陌生人仍先查 observed，保持零跨客存在性泄露。"
+    }
+  ]
+}
