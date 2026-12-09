@@ -149,12 +149,25 @@ def _request_item(item: object, *, with_version: bool = False) -> dict:
 
 
 def _group_member_item(item: object) -> dict:
-    """只返回供老板辨认和选人的字段，成员原始标识留在适配器。"""
+    """只返回供老板辨认和选人的字段；非好友保留脱敏引用，已有好友可附带受控私聊目标。"""
     if not isinstance(item, dict) or not _opaque(item.get("member_ref")):
         raise ValueError("invalid group member reference")
     if not all(isinstance(item.get(key), str) for key in ("display_name", "display_id")):
         raise ValueError("invalid group member presentation")
-    return {key: item[key] for key in ("member_ref", "display_name", "display_id")}
+    projected = {key: item[key] for key in ("member_ref", "display_name", "display_id")}
+    if item.get("is_friend") is True:
+        recipient = item.get("direct_recipient")
+        if (isinstance(recipient, dict) and recipient.get("kind") == "direct"
+                and isinstance(recipient.get("id"), str) and 0 < len(recipient["id"]) <= 256
+                and isinstance(recipient.get("displayName"), str) and recipient["displayName"].strip()):
+            projected["is_friend"] = True
+            projected["direct_allowlisted"] = bool(item.get("direct_allowlisted"))
+            projected["direct_recipient"] = {
+                "id": recipient["id"],
+                "kind": "direct",
+                "displayName": recipient["displayName"].strip(),
+            }
+    return projected
 
 
 def _project_response(response: dict, body: dict) -> dict:

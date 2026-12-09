@@ -4,7 +4,7 @@ import { UpstreamError } from './client.mjs'
 import { isGroupPermissionId } from './contact-policy.mjs'
 import { consoleConversationScope, exactContact, friendGroupMember, friendGroupSender,
   isFriendGroupIdentity } from './conversation-console.mjs'
-import { isPersonalContact } from './normalize.mjs'
+import { displayNameOf, isPersonalContact } from './normalize.mjs'
 
 const ACTIONS = ['capabilities', 'search', 'resolve_group_message', 'list_group_members',
   'resolve_group_member', 'list', 'get', 'send', 'accept', 'status']
@@ -192,8 +192,8 @@ function rosterDisplayName(member) {
     .find(name => name && !identity.has(name.toLowerCase())) || '群成员'
 }
 
-/** 列表仅分页读取已授权的原群，并把精确成员和原生续页游标分别加密绑定到该群。 */
-async function listGroupMembers({ body, client, refs, accountId, ownUsername }) {
+/** 列表仅分页读取已授权的原群，并把精确成员和原生续页游标分别加密绑定到该群；传入通讯录时同步标注已有好友状态。 */
+async function listGroupMembers({ body, client, refs, accountId, ownUsername, directory = null }) {
   const roomId = body.room_id
   await requireFriendGroup(client, accountId, roomId)
   const cursor = body.cursor == null ? null : refs.open('group-members-cursor', body.cursor)
@@ -205,6 +205,18 @@ async function listGroupMembers({ body, client, refs, accountId, ownUsername }) 
     throw new FriendRequestError(503, 'friend_adapter_unavailable')
   }
   await requireFriendGroup(client, accountId, roomId)
+  const knownContacts = new Map()
+  let directScope = new Map()
+  if (directory) {
+    if (typeof directory.refreshSavedContacts === 'function') {
+      await directory.refreshSavedContacts().catch(() => {})
+    }
+    for (const contact of Array.isArray(directory.contacts) ? directory.contacts : []) {
+      const cid = String(contact?.username || contact?.id || '')
+      if (cid && isPersonalContact(contact)) knownContacts.set(cid, contact)
+    }
+    directScope = await consoleConversationScope(client).catch(() => new Map())
+  }
   const seen = new Set()
   const items = []
   for (const member of page.items) {
@@ -212,8 +224,18 @@ async function listGroupMembers({ body, client, refs, accountId, ownUsername }) 
     if (!isFriendGroupIdentity(id, ownUsername) || member.username !== id || seen.has(id) ||
         (member.accountId !== undefined && member.accountId !== accountId) || !isPersonalContact(member)) continue
     seen.add(id)
-    items.push({ member_ref: refs.seal('group-member', id, { roomId }), display_name: rosterDisplayName(member),
-      display_id: refs.memberDisplayId(roomId, id) })
+    const friend = knownContacts.get(id) || null
+    const allowlisted = Boolean(friend && directScope.get(id)?.kind === 'direct')
+    items.push({
+      member_ref: refs.seal('group-member', id, { roomId }),
+      display_name: friend ? displayNameOf(friend, id) : rosterDisplayName(member),
+      display_id: refs.memberDisplayId(roomId, id),
+      ...(friend ? {
+        is_friend: true,
+        direct_allowlisted: allowlisted,
+        direct_recipient: { id, kind: 'direct', displayName: displayNameOf(friend, id) },
+      } : {}),
+    })
   }
   return { items, next_cursor: page.nextCursor === null ? null : refs.seal('group-members-cursor', page.nextCursor, { roomId }) }
 }
@@ -393,7 +415,7 @@ async function mutate({ body, client, switches, config, refs, accountId, ownUser
 }
 
 /** 执行统一好友接口。读与写都固定当前 Hub、账号和后端，写另外要求可信人工确认。 */
-export async function handleFriendRequests({ body, client, config, switches, token }) {
+export async function handleFriendRequests({ body, client, config, switches, token, directory = null }) {
   if (!ACTIONS.includes(body.action)) throw new FriendRequestError(400, 'invalid_friend_request')
   try {
     const { scope, supported, accountId, ownUsername } = await loadScope(client)
@@ -422,7 +444,7 @@ export async function handleFriendRequests({ body, client, config, switches, tok
       return { ...reply, item: await resolveGroupMessage({ body, client, refs, accountId, ownUsername }) }
     }
     if (body.action === 'list_group_members') {
-      return { ...reply, ...(await listGroupMembers({ body, client, refs, accountId, ownUsername })) }
+      return { ...reply, ...(await listGroupMembers({ body, client, refs, accountId, ownUsername, directory })) }
     }
     if (body.action === 'resolve_group_member') {
       return { ...reply, item: await resolveGroupMember({ body, client, refs, accountId, ownUsername }) }

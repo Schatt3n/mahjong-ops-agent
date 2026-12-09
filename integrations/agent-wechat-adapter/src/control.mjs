@@ -518,7 +518,7 @@ export async function startControlServer({ config, client, directory, switches, 
           throw new FriendRequestError(401, 'friend_unauthorized')
         }
         const body = await readJsonBody(request, config.requestBodyLimitBytes)
-        const result = await handleFriendRequests({ body, client, config, switches, token })
+        const result = await handleFriendRequests({ body, client, config, switches, token, directory })
         sendJson(response, 200, result)
         return
       }

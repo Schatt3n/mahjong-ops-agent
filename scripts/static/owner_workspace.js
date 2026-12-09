@@ -1284,6 +1284,32 @@ function toggleWechatGroupMembers(){
   return loadWechatGroupMembers();
 }
 
+// 已有好友直接切去私聊（未入白名单时经老板确认一键加入白名单并私聊），非好友则打开拟好友申请。
+async function openWechatGroupFriendDirect(roster,member,label){
+  const target = member?.direct_recipient;
+  if(!target || target.kind !== 'direct' || !target.id) return;
+  if(member.direct_allowlisted){
+    selectWechatRecipient(target);
+    return;
+  }
+  const name = target.displayName || target.id;
+  if(!confirm(`好友「${name}」尚未加入本机私聊白名单，是否现在加入白名单并切到私聊？`)) return;
+  wechatGroupMemberStatus.textContent = `正在把「${name}」加入私聊白名单…`;
+  try{
+    const {res,data} = await postWechatControl('/api/wechat/contact-policy',{recipient_id:target.id,mode:'allowlist'});
+    if(!res.ok || data.ok !== true){
+      wechatGroupMemberStatus.textContent = data.message || data.error || '加入私聊白名单失败，请稍后重试。';
+      return;
+    }
+    member.direct_allowlisted = true;
+    if(label) label.textContent = '已是好友 · 点击私聊';
+    wechatGroupMemberStatus.textContent = '';
+    selectWechatRecipient(target);
+  }catch{
+    wechatGroupMemberStatus.textContent = '加入私聊白名单失败，请稍后重试。';
+  }
+}
+
 // 显示适配器投影的昵称与脱敏标识，操作引用只保留在内存及提交参数中。
 function addWechatGroupMember(roster,member){
   if(typeof member?.member_ref !== 'string' || !member.member_ref || typeof member.display_name !== 'string' ||
@@ -1294,11 +1320,18 @@ function addWechatGroupMember(roster,member){
   const label = document.createElement('span');
   button.type = 'button';
   button.textContent = member.display_name || '群成员';
-  label.textContent = member.display_id;
+  const isFriend = member.is_friend === true && member.direct_recipient?.kind === 'direct';
+  label.textContent = isFriend
+    ? (member.direct_allowlisted ? '已是好友 · 点击私聊' : '已是好友 · 点击加白名单并私聊')
+    : member.display_id;
   button.append(label);
   button.onclick = () => {
     if(wechatGroupMemberRoster !== roster || roster.members.get(member.member_ref) !== member ||
         roster.groupKey !== wechatRecipientKey(selectedWechatRecipient)) return;
+    if(isFriend){
+      void openWechatGroupFriendDirect(roster,member,label);
+      return;
+    }
     const {groupKey,room_id} = roster;
     openWechatFriendDraftComposer({groupKey,room_id,member_ref:member.member_ref,roster},
       `群成员：${member.display_name || '群成员'} · ${member.display_id}`);
