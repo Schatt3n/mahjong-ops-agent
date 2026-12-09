@@ -9,6 +9,7 @@ from ...models import (
     Game,
     GameStatus,
 )
+from ...domains.relationship_domain import game_has_any_avoid_conflict
 from ...domains import (
     active_game_participant_ids,
     classify_current_game_match,
@@ -56,6 +57,12 @@ class SQLiteGameQueriesStoreMixin:
             if projection["would_overfill_game"]:
                 continue
             if task_excluded and any(game_contains_customer(game, customer_id) for customer_id in task_excluded):
+                continue
+            if sender_id and game_has_any_avoid_conflict(
+                sender_id=sender_id,
+                game=game,
+                relationship_lookup=self.relationship_between,
+            ):
                 continue
             score, reasons = score_requirement(requirement, game.requirement)
             match_kind, decision_required_fields = classify_current_game_match(

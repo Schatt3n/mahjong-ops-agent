@@ -57,6 +57,7 @@ PASSTHROUGH_TOOL_RESULT_KEYS = (
     "next_available_room_at",
     "smoke_clearance_notices",
     "room_inventory_hint",
+    "self_avoided_game_notices",
     "recorded_status",
     "next_step_policy",
     "approved",

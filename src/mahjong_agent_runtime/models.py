@@ -546,6 +546,9 @@ class CustomerRelationship:
     played_together_count: int = 0
     avoid_playing: bool = False
     notes: str = ""
+    # 记录明确主动提出“不想和对方一起打”的客户 ID（可单向或双向）。
+    # 为空时表示历史无向记录，按隐私优先保守处理，不主动对外披露。
+    avoid_initiated_by_customer_ids: list[str] = field(default_factory=list)
     updated_at: datetime = field(default_factory=now)
 
     def to_dict(self) -> dict[str, Any]:

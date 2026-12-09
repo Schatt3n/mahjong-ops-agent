@@ -165,3 +165,110 @@ def relationship_context_for_sender(
                 }
             )
     return context
+
+
+def relationship_avoid_initiated_by(
+    relationship: CustomerRelationship | None,
+    customer_id: str,
+) -> bool:
+    """判断一条避嫌关系是否明确由 ``customer_id`` 本人发起。
+
+    历史无向记录（``avoid_initiated_by_customer_ids`` 为空）返回 ``False``，
+    确保不会在来源不明时误把他人私下避嫌泄露给当前顾客。
+    """
+    if relationship is None or not relationship.avoid_playing:
+        return False
+    target = str(customer_id or "").strip()
+    if not target:
+        return False
+    valid_members = {str(relationship.customer_a_id or "").strip(), str(relationship.customer_b_id or "").strip()}
+    if target not in valid_members:
+        return False
+    initiators = {
+        str(item).strip()
+        for item in (relationship.avoid_initiated_by_customer_ids or [])
+        if str(item or "").strip()
+    }
+    return target in initiators
+
+
+def game_participant_customer_ids(game: Game) -> list[str]:
+    """收集牌局内全部已知参与者的客户 ID（去重保序），供关系冲突与避嫌检查复用。"""
+    ids: list[str] = []
+    if str(game.organizer_id or "").strip():
+        ids.append(str(game.organizer_id).strip())
+    for participant in game.participants:
+        if str(participant.customer_id or "").strip():
+            ids.append(str(participant.customer_id).strip())
+        for member_id in participant.known_member_ids or []:
+            if str(member_id or "").strip():
+                ids.append(str(member_id).strip())
+    for party in game.parties:
+        if str(party.contact_id or "").strip():
+            ids.append(str(party.contact_id).strip())
+        for member_id in party.known_member_ids or []:
+            if str(member_id or "").strip():
+                ids.append(str(member_id).strip())
+    return list(dict.fromkeys(ids))
+
+
+def self_avoided_public_names_in_game(
+    *,
+    sender_id: str,
+    game: Game,
+    customers: dict[str, CustomerProfile],
+    relationship_lookup,
+    self_task_memory_avoid_ids: set[str] | list[str] | None = None,
+) -> list[str]:
+    """返回牌局中仅由 ``sender_id`` 本人明确发起避嫌的牌友公开昵称列表。
+
+    边界：
+    - 仅包含 ``sender_id`` 自己主动记录（长期单向关系或当前任务记忆）的避嫌对象；
+    - 绝不包含“对方私下避嫌本人”或来源不明的旧记录，也不包含同桌无关第三人；
+    - 返回值仅使用公开展示名，不暴露内部 ID 或私有备注。
+    """
+    actor = str(sender_id or "").strip()
+    if not actor:
+        return []
+    task_avoid = {str(item).strip() for item in (self_task_memory_avoid_ids or []) if str(item or "").strip()}
+    participant_fallback_names: dict[str, str] = {}
+    if str(game.organizer_id or "").strip():
+        participant_fallback_names[str(game.organizer_id).strip()] = str(game.organizer_name or "")
+    for participant in game.participants:
+        pid = str(participant.customer_id or "").strip()
+        if pid and pid not in participant_fallback_names:
+            participant_fallback_names[pid] = str(participant.display_name or "")
+
+    names: list[str] = []
+    for target_id in game_participant_customer_ids(game):
+        if target_id == actor:
+            continue
+        relationship = relationship_lookup(actor, target_id)
+        if target_id in task_avoid or relationship_avoid_initiated_by(relationship, actor):
+            visible = customer_visible_name(customers, target_id, participant_fallback_names.get(target_id, ""))
+            if visible and visible not in names:
+                names.append(visible)
+    return names
+
+
+def game_has_any_avoid_conflict(
+    *,
+    sender_id: str,
+    game: Game,
+    relationship_lookup,
+    self_task_memory_avoid_ids: set[str] | list[str] | None = None,
+) -> bool:
+    """判断 ``sender_id`` 与 ``game`` 内任意成员之间是否存在长期或任务级避嫌冲突。"""
+    actor = str(sender_id or "").strip()
+    if not actor:
+        return False
+    task_avoid = {str(item).strip() for item in (self_task_memory_avoid_ids or []) if str(item or "").strip()}
+    for target_id in game_participant_customer_ids(game):
+        if target_id == actor:
+            continue
+        if target_id in task_avoid:
+            return True
+        relationship = relationship_lookup(actor, target_id)
+        if relationship is not None and relationship.avoid_playing:
+            return True
+    return False

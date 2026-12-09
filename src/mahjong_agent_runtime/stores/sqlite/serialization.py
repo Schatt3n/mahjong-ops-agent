@@ -68,12 +68,21 @@ def customer_from_payload(payload: dict[str, Any]) -> CustomerProfile:
 
 
 def relationship_from_payload(payload: dict[str, Any]) -> CustomerRelationship:
+    raw_initiators = payload.get("avoid_initiated_by_customer_ids")
+    initiators = sorted(
+        {
+            str(item).strip()
+            for item in (raw_initiators if isinstance(raw_initiators, list) else [])
+            if str(item or "").strip()
+        }
+    )
     return CustomerRelationship(
         customer_a_id=str(payload.get("customer_a_id") or ""),
         customer_b_id=str(payload.get("customer_b_id") or ""),
         played_together_count=int(payload.get("played_together_count") or 0),
         avoid_playing=bool(payload.get("avoid_playing")),
         notes=str(payload.get("notes") or ""),
+        avoid_initiated_by_customer_ids=initiators,
         updated_at=datetime_from_payload(payload.get("updated_at")),
     )
 

@@ -9,14 +9,17 @@ from typing import Any
 
 from ...models import ToolCall, ToolResult, now
 from ...stores import AgentStore
-from ..customer_domain import HOST_CONFIRMATION_REQUIRED
-from ..game_domain import (
-    current_game_query_opening_filter, duration_hours_from_requirement, normalize_current_game_query,
-    normalize_requirement, parse_datetime_value,
+from ..customer_domain import (
+    HOST_CONFIRMATION_REQUIRED, classify_current_game_match, score_requirement, scored_game_requirement_fields,
 )
+from ..game_domain import (
+    current_game_query_opening_filter, duration_hours_from_requirement,
+    normalize_current_game_query, normalize_requirement, parse_datetime_value,
+)
+from ..game_participants import join_projection, requested_seat_count_from_search_requirement
 from ..invitation_policy import declined_current_invite_customer_ids
 from ..model_context import public_game_lookup_projection
-from ..relationship_domain import task_memory_anchor_ids
+from ..relationship_domain import self_avoided_public_names_in_game, task_memory_anchor_ids
 from ..room_assignment import effective_room_availability_for_window
 from .continuation import bind_candidate_search_requirement, customer_search_continuation
 from .shared import current_game_search_reply_contract
@@ -107,6 +110,13 @@ def search_current_games(store: AgentStore, call: ToolCall, trace_id: str, conve
     reference_evidence = (_named_table_seat_conflicts(requirement.get("needed_seats"), ranked_games)
                           if lookup_scope == "specific_table" else None)
     room_inventory_hint = _search_room_inventory_hint(store, requirement, window)
+    self_avoided_notices = _search_self_avoided_game_notices(
+        store,
+        requirement,
+        window=window,
+        sender_id=sender_id,
+        conversation_id=conversation_id,
+    )
     return ToolResult(
         name=call.name,
         called=True,
@@ -120,12 +130,78 @@ def search_current_games(store: AgentStore, call: ToolCall, trace_id: str, conve
             **({"selection_truncated": True} if selection_truncated else {}),
             **({"nearby_options": [_public_current_game_option(item) for item in nearby]} if nearby is not None else {}),
             **({"room_inventory_hint": room_inventory_hint} if room_inventory_hint is not None else {}),
+            **({"self_avoided_game_notices": self_avoided_notices} if self_avoided_notices else {}),
             "customer_reply_contract": current_game_search_reply_contract(
                 requirement, matches, alternatives,
                 unfiltered_available_pool_empty=unfiltered_available_pool_empty,
             ),
         },
     )
+
+
+def _search_self_avoided_game_notices(
+    store: AgentStore,
+    requirement: dict[str, Any],
+    *,
+    window: tuple[datetime, datetime] | None,
+    sender_id: str,
+    conversation_id: str,
+) -> list[dict[str, Any]]:
+    """筛出符合本轮查局条件、但桌内有“当前顾客本人主动避嫌对象”的局，仅透出公开昵称。
+
+    安全边界：
+    - 仅当避嫌明确由 ``sender_id`` 本人发起（长期单向关系或本会话任务记忆）时才生成提醒；
+    - 对方私下避嫌本人、来源不明的历史避嫌或无关第三人绝不进入返回结果。
+    """
+    if not sender_id:
+        return []
+    task_excluded = set(store.task_memory_excluded_customer_ids(conversation_id, [sender_id]))
+    has_scored_filters = bool(scored_game_requirement_fields(requirement))
+    requested_seats = requested_seat_count_from_search_requirement(requirement, default=1)
+    customer = store.customers.get(sender_id)
+    notices: list[dict[str, Any]] = []
+    for game in store.active_games():
+        if window and (
+            game.planned_start_at is None or not window[0] <= game.planned_start_at <= window[1]
+        ):
+            continue
+        if game.remaining_seats() <= 0:
+            continue
+        projection = join_projection(game, sender_id=sender_id, requested_seats=requested_seats)
+        if projection["would_overfill_game"]:
+            continue
+        avoided_names = self_avoided_public_names_in_game(
+            sender_id=sender_id,
+            game=game,
+            customers=store.customers,
+            relationship_lookup=store.relationship_between,
+            self_task_memory_avoid_ids=task_excluded,
+        )
+        if not avoided_names:
+            continue
+        score, _ = score_requirement(requirement, game.requirement)
+        match_kind, _ = classify_current_game_match(requirement, game.requirement, customer)
+        if match_kind == "incompatible":
+            continue
+        if has_scored_filters and score <= 0 and match_kind != HOST_CONFIRMATION_REQUIRED:
+            continue
+        notices.append(
+            {
+                "game_id": game.game_id,
+                "time_slot": game.requirement.get("time_slot"),
+                "planned_start_at": game.planned_start_at.isoformat() if game.planned_start_at else None,
+                "game_type": game.requirement.get("game_type"),
+                "stake": game.requirement.get("stake"),
+                "smoke_preference": game.requirement.get("smoke_preference"),
+                "remaining_seats": game.remaining_seats(),
+                "seats_total": game.seats_total,
+                "self_avoided_participants": avoided_names,
+                "disclosure_policy": "only_mention_self_avoided_public_name_never_disclose_other_party_avoidance",
+            }
+        )
+        if len(notices) >= 5:
+            break
+    return notices
 
 
 def _search_room_inventory_hint(

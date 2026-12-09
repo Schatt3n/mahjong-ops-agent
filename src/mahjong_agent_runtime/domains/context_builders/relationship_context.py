@@ -53,6 +53,12 @@ def customer_visibility_contract() -> dict[str, Any]:
             "Do not confirm, deny, quote, paraphrase, or hint that one customer said they refuse to play with another, "
             "even when the current customer asks directly. Give a neutral operational answer instead."
         ),
+        "self_initiated_avoid_notice_exception": (
+            "Only when search_current_games explicitly returns self_avoided_game_notices for the current customer, "
+            "you may neutrally inform the customer in advance using the public nickname(s) listed in "
+            "self_avoided_participants that the table includes someone they previously asked to avoid, so they can decide. "
+            "Still never disclose another customer's private avoidance preference or unrelated third-party names."
+        ),
         "public_exception": (
             "Only public nicknames and facts explicitly present in active_game_visible_summaries may be disclosed, "
             "and only when they directly answer the current request."
