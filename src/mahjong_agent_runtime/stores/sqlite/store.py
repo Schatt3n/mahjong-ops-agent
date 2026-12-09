@@ -15,6 +15,7 @@ from .channel_observations import SQLiteChannelObservationsStoreMixin
 from .conversation import SQLiteConversationStoreMixin
 from .customer import SQLiteCustomerStoreMixin
 from .drafts import SQLiteDraftsStoreMixin
+from .friend_request_drafts import SQLiteFriendRequestDraftsStoreMixin
 from .game_mutations import SQLiteGameMutationsStoreMixin
 from .game_persistence import SQLiteGamePersistenceStoreMixin
 from .game_queries import SQLiteGameQueriesStoreMixin
@@ -51,6 +52,7 @@ class SQLiteAgentStore(
     SQLiteGroupChatStoreMixin,
     SQLiteGroupTopicStoreMixin,
     SQLiteDraftsStoreMixin,
+    SQLiteFriendRequestDraftsStoreMixin,
     SQLiteWaitingDemandStoreMixin,
     SQLiteGamePersistenceStoreMixin,
     SQLitePersistenceStoreMixin,

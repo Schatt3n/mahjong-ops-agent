@@ -480,6 +480,8 @@ test('群历史按个人备注、同群名片、个人昵称排序，仅给当�
       listThreadMessages: async () => ({ items: [
         ...ids.map((senderId, index) => ({ ...seed, id: `member-${index}`, senderId })),
         { ...seed, id: 'repeat', senderId: note },
+        { ...seed, id: 'recalled', senderId: room, recall: { state: 'recalled' } },
+        { ...seed, id: 'system', senderId: room, type: 10000 },
         { ...seed, id: 'outgoing', senderId: note, direction: 'outgoing' },
       ], nextCursor: null }),
       getContact: async id => {
@@ -503,12 +505,13 @@ test('群历史按个人备注、同群名片、个人昵称排序，仅给当�
     const read = await call(`/console-conversation?${query}`, { headers })
     assert.equal(read.status, 200)
     assert.deepEqual(read.body.items.map(row => row.speaker), [
-      '个人备注', '这个群的名片', '单独的昵称', '撤销后的昵称', '群资料的个人昵称', '个人备注', null,
+      '个人备注', '这个群的名片', '单独的昵称', '撤销后的昵称', '群资料的个人昵称', '个人备注', '这个群的名片', null,
     ])
     const privateTarget = { id: note, kind: 'direct', displayName: '个人备注' }
     assert.deepEqual(read.body.items.map(row => row.direct_recipient), [
-      privateTarget, undefined, undefined, undefined, undefined, privateTarget, undefined,
+      privateTarget, undefined, undefined, undefined, undefined, privateTarget, undefined, undefined,
     ])
+    assert.deepEqual(read.body.items.filter(row => row.friend_draft_available).map(row => row.id), ['member-1'])
     assert.deepEqual(new Set(contactCalls), new Set(ids))
     assert.equal(contactCalls.length, ids.length)
     assert.equal(memberCalls.length, ids.length)

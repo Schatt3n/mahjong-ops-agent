@@ -162,6 +162,10 @@ from agent_wechat_media import (  # noqa: E402
     DISPLAY_MAX_BYTES, WeChatImageRef, WeChatMediaError, fetch_wechat_image,
     observed_wechat_image, recognize_wechat_image,
 )
+from wechat_friend_requests import FRIEND_REQUESTS_PATH, OWNER_FRIEND_REQUESTS_PATH, owner_friend_request  # noqa: E402
+from owner_friend_drafts import (  # noqa: E402
+    OWNER_FRIEND_DRAFTS_PATH, list_owner_friend_drafts, owner_friend_draft_action,
+)
 from simulation_observability import (  # noqa: E402
     simulation_dashboard_html,
     simulation_observability_payload,
@@ -561,7 +565,8 @@ def runtime_manifest(runtime: AgentRuntime) -> dict:
                                "/wechat-permissions", "/api/wechat/permission-roster", "/api/wechat/contact-policy",
                                "/api/wechat/contact-policy/refresh",
                                "/api/wechat/group-permission", "/api/wechat/send",
-                               "/api/wechat/send-channel", "/api/wechat/auto-send"],
+                               "/api/wechat/send-channel", "/api/wechat/auto-send", OWNER_FRIEND_REQUESTS_PATH,
+                               OWNER_FRIEND_DRAFTS_PATH],
             "test_observability": ["/tests", "/api/test-observability", "/api/test-observability/run"],
             "simulation_observability": [
                 "/simulation",
@@ -4335,6 +4340,7 @@ def request_local_json(path: str, *, payload: dict | None = None, timeout_second
     if not use_bridge and not outbound_token and path.partition("?")[0] in (
         "/deliver-ingress-reply", "/contacts/refresh", "/contact-policy", "/contact-policy/refresh",
         "/permission-roster", "/group-permission", "/console-conversations", "/console-conversation",
+        FRIEND_REQUESTS_PATH,
     ):
         outbound_token = runtime_api_token()
     if outbound_token:
@@ -4707,6 +4713,9 @@ def wechat_console_conversation(thread_id: str, kind: str, cursor: str, limit: s
                 and isinstance(recipient.get("displayName"), str) and recipient["displayName"].strip()):
             # 仅投影适配器按群消息发送者、好友关系和本机白名单核对的精确私聊目标。
             item["direct_recipient"] = {key: recipient[key] for key in ("id", "kind", "displayName")}
+        if kind == "group" and direction == "inbound" and row.get("friend_draft_available") is True:
+            # 工作台只收到入口提示，实际起草时由适配器重新核对群消息和发言人。
+            item["friend_draft_available"] = True
         items.append(item)
     return {"ok": True, "id": thread_id, "kind": kind, "items": items, "nextCursor": next_cursor}, 200
 
@@ -6385,6 +6394,13 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
                     data["contact_policy_editable"] = data["contact_policy_editable"] is True and self._local_contact_policy()
             self._json(data, status=status)
             return
+        if parsed.path == OWNER_FRIEND_DRAFTS_PATH:
+            if not self._local_contact_policy():
+                self._json({"ok": False, "error": "owner_workspace_local_only"}, status=403, no_store=True)
+                return
+            data, status = list_owner_friend_drafts(get_runtime(), call_adapter=request_local_json)
+            self._json(data, status=status, no_store=True)
+            return
         if parsed.path == "/api/wechat/contact-policy":
             if not self._local_contact_policy():
                 self._json({"ok": False, "message": "请在本机控制台管理联系人权限。"}, status=403)
@@ -6628,6 +6644,22 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
     def _dispatch_POST(self) -> None:
         """POST 业务路由表；只应由通过统一安全外壳的 :meth:`do_POST` 调用。"""
         parsed = urlparse(self.path)
+        if parsed.path == OWNER_FRIEND_REQUESTS_PATH:
+            if not self._local_wechat_setup_request(mutation=True):
+                self._json({"ok": False, "error": "owner_workspace_local_only",
+                            "message": "请在本机老板工作台操作好友申请。"}, status=403, no_store=True)
+                return
+            payload, status = owner_friend_request(get_runtime(), self._read_json(), call_adapter=request_local_json)
+            self._json(payload, status=status, no_store=True)
+            return
+        if parsed.path == OWNER_FRIEND_DRAFTS_PATH:
+            if not self._local_wechat_setup_request(mutation=True):
+                self._json({"ok": False, "error": "owner_workspace_local_only",
+                            "message": "请在本机老板工作台处理好友申请草稿。"}, status=403, no_store=True)
+                return
+            data, status = owner_friend_draft_action(get_runtime(), self._read_json(), call_adapter=request_local_json)
+            self._json(data, status=status, no_store=True)
+            return
         if parsed.path == "/api/agent-handoffs/claim":
             if not self._local_wechat_setup_request(mutation=True):
                 self._json({"ok": False, "error": "owner_workspace_local_only"}, status=403, no_store=True)

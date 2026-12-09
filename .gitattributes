@@ -1,3 +1,6 @@
+# Markdown 支持用行尾空格强制换行。保留 Git 对文件末尾空行和缩进的检查。
+*.md whitespace=-blank-at-eol
+
 # 评测来源使用字节哈希绑定，Windows 检出也必须保留仓库中的 LF。
 /eval/**/*.json text eol=lf
 /eval/**/*.jsonl text eol=lf

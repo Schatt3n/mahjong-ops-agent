@@ -86,6 +86,25 @@ class SQLiteSchemaStoreMixin:
                 payload TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS runtime_friend_request_drafts(
+                draft_id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                room_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                recipient_ref TEXT NOT NULL,
+                greeting TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                trace_id TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN (
+                    'awaiting_confirmation', 'submitting', 'unknown', 'pending', 'succeeded', 'failed'
+                )),
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS runtime_friend_request_drafts_recent
+                ON runtime_friend_request_drafts(updated_at DESC, draft_id DESC);
+            CREATE INDEX IF NOT EXISTS runtime_friend_request_drafts_scope_recent
+                ON runtime_friend_request_drafts(scope, updated_at DESC, draft_id DESC);
             CREATE TABLE IF NOT EXISTS runtime_rooms(
                 room_id TEXT PRIMARY KEY,
                 updated_at TEXT NOT NULL

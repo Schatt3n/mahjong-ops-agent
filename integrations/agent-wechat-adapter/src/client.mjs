@@ -360,9 +360,9 @@ export class AgentWechatClient {
   }
 
   /** 按精确微信标识读取守护进程已保存的联系人资料。 */
-  async getContact(contactId, { signal } = {}) {
+  async getContact(contactId, { signal, redirect } = {}) {
     const path = `/v1/accounts/${encodeURIComponent(this.accountId)}/contacts/${encodeURIComponent(contactId)}`
-    return this.request(path, { signal })
+    return this.request(path, { signal, redirect })
   }
 
   /** 请求上游拉取并保存一个联系人，返回用于核对结果的操作记录。 */
@@ -375,6 +375,52 @@ export class AgentWechatClient {
   async getOperation(operationId, { signal } = {}) {
     const path = `/v1/accounts/${encodeURIComponent(this.accountId)}/operations/${encodeURIComponent(operationId)}`
     return this.request(path, { signal })
+  }
+
+  /** 好友操作与读取均使用当前账号，拒绝重定向，避免发送私有申请资料到其他服务。 */
+  friendAccountRequest(path = '', options = {}) {
+    return this.request(`/v1/accounts/${encodeURIComponent(this.accountId)}${path}`, {
+      ...options, redirect: 'error',
+    })
+  }
+
+  /** 读取 Hub 身份以绑定好友操作的授权范围，重启相同 Hub 时可继续核对回执。 */
+  friendBackendStatus() {
+    return this.request('/v1/status', { redirect: 'error' })
+  }
+
+  /** 搜索单个微信号并取得上游限定账号与会话的短期收件人引用。 */
+  searchFriendRecipient(query) {
+    return this.friendAccountRequest('/search/contacts', { method: 'POST', body: { query } })
+  }
+
+  /** 列出收到的申请及其可操作标记，页面继续使用同一账号的游标。 */
+  listIncomingFriendRequests(cursor) {
+    return this.friendAccountRequest(`/contact-requests${buildQuery({ direction: 'incoming', cursor, limit: 30 })}`)
+  }
+
+  /** 获取单个申请的当前版本，供操作者确认精确申请。 */
+  getFriendRequest(id) {
+    return this.friendAccountRequest(`/contact-requests/${encodeURIComponent(id)}`)
+  }
+
+  /** 原生 Hub 使用幂等键查既有操作，这条读取也由上游校验账号 admin 权限。 */
+  getFriendOperationByKey(key) {
+    return this.friendAccountRequest(`/contact-mutations/by-idempotency-key${buildQuery({ key })}`)
+  }
+
+  /** 提交好友申请并返回 Hub 操作记录，调用方独立核对真实结果。 */
+  sendFriendRequest(recipientRef, message, key) {
+    return this.friendAccountRequest('/contact-requests', {
+      method: 'POST', body: { recipientRef, message }, headers: { 'Idempotency-Key': key },
+    })
+  }
+
+  /** 通过一个已确认版本的收到申请，版本冲突由 Hub 在写入前拦截。 */
+  acceptFriendRequest(id, expectedVersion, key) {
+    return this.friendAccountRequest(`/contact-requests/${encodeURIComponent(id)}/accept`, {
+      method: 'POST', body: { expectedVersion }, headers: { 'Idempotency-Key': key },
+    })
   }
 
   /** 读取原生群目录的一页，允许控制台将列表和成员状态核对限制在同一时限内。 */
@@ -391,10 +437,16 @@ export class AgentWechatClient {
     return this.request(path, { signal })
   }
 
+  /** 分页读取指定群的已保存成员，不刷新目录或产生微信群操作。 */
+  listGroupMembers(groupId, cursor) {
+    const path = `/groups/${encodeURIComponent(groupId)}/members`
+    return this.friendAccountRequest(`${path}${buildQuery({ cursor, limit: 30 })}`)
+  }
+
   /** 只读指定群中一个精确成员的保存资料，不主动同步群通讯录。 */
-  async getGroupMember(groupId, username, { signal } = {}) {
+  async getGroupMember(groupId, username, { signal, redirect } = {}) {
     const path = `/v1/accounts/${encodeURIComponent(this.accountId)}/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(username)}`
-    return this.request(path, { signal })
+    return this.request(path, { signal, redirect })
   }
 
   async listThreads({ search = '', kind = '', cursor = null, limit = 200 } = {}) {
