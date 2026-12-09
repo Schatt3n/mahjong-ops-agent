@@ -87,6 +87,9 @@ from mahjong_agent_runtime import (  # noqa: E402
     is_background_input_dispatch,
     next_waiting_expiry_due,
 )
+from mahjong_agent_runtime.domains.context_builders.owner_style_profile import (  # noqa: E402
+    resolve_owner_style_profile_path,
+)
 from mahjong_agent_runtime.llm import (  # noqa: E402
     auxiliary_api_key, auxiliary_api_protocol, auxiliary_response_format, completion_diagnostics, default_base_url,
     is_completion_transport_timeout, llm_conversation_scope,
@@ -461,6 +464,7 @@ def assemble_live_runtime(
         context_summary_preemptive_ratio=env_float("MAHJONG_CONTEXT_SUMMARY_PREEMPTIVE_RATIO", 0.85),
         customer_visible_text_generation_enabled=env_bool("MAHJONG_TEXT_GENERATION_ENABLED", True),
         customer_visible_text_generation_client=text_generation_client,
+        owner_style_profile_path=resolve_owner_style_profile_path(),
         reply_self_review_enabled=env_bool("MAHJONG_AGENT_REPLY_SELF_REVIEW_ENABLED", True),
         reply_self_review_client=reply_review_client,
         reply_self_review_timeout_seconds=reply_review_timeout_seconds(),

@@ -88,7 +88,7 @@ def test_verbatim_customer_first_person_reply_requires_agent_execution_evidence(
         review_items=items, context_payload={}, turn_budget=TokenBudget(), review_scope="reply_to_user")
 
     assert len(reviewer.calls) == 1
-    _, candidate = reviewer.calls[0]["messages"]
+    candidate = reviewer.calls[0]["messages"][-1]
     payload = json.loads(candidate["content"])
     assert payload["current_message"]["text"] == payload["review_items"][0]["text"] == SOURCE
     assert payload["review_items"][0]["action_evidence"] is None
@@ -341,7 +341,7 @@ def test_runtime_attribution_contract_rejection_feeds_back_then_natural_reply_ha
     assert raw_review.content["content"] == malformed_json
     replies = [turn.content for turn in store.recent_turns(message.conversation_id) if turn.role.value == "assistant"]
     assert replies == [final_text]
-    request = json.loads(reviewer.calls[0]["messages"][1]["content"])
+    request = json.loads(reviewer.calls[0]["messages"][-1]["content"])
     assert request["external_action_attribution_contract"]["json_schema"]["items"]["properties"]["actor"]["enum"] == ["current_customer"]
 
 

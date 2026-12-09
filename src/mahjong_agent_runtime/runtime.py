@@ -76,6 +76,7 @@ class AgentRuntime:
     customer_visible_text_generation_enabled: bool = False
     customer_visible_text_generation_client: AgentLLMClient | None = None
     customer_visible_text_generation_prompt_path: Path = DEFAULT_CUSTOMER_VISIBLE_TEXT_PROMPT_PATH
+    owner_style_profile_path: Path | None = None
     reply_self_review_enabled: bool = False
     reply_self_review_client: AgentLLMClient | None = None
     reply_self_review_timeout_seconds: float | None = None
@@ -122,7 +123,11 @@ class AgentRuntime:
             self.context_summary_manager.input_receipt_lock = self.input_receipt_lock
         if self.tool_gateway.trace_recorder is None:
             self.tool_gateway.trace_recorder = self.trace_recorder
-        self.context_builder = AgentContextBuilder(self.store, self.tool_gateway)
+        self.context_builder = AgentContextBuilder(
+            self.store,
+            self.tool_gateway,
+            owner_style_profile_path=self.owner_style_profile_path,
+        )
         self.task_context_manager = TaskContextManager(
             self.store,
             idle_reset_seconds=self.task_context_idle_seconds,

@@ -35,6 +35,7 @@ from .message_context import (
     build_message_reference_contract,
     resolve_quoted_message_context,
 )
+from .owner_style_profile import render_owner_style_profile_section
 from .relationship_context import build_relationship_context
 from .sanitization import project_verified_input_window, sanitize_current_message_for_context
 from .tool_results import tool_result_for_context
@@ -130,6 +131,7 @@ class AgentContextBuilder:
     store: AgentStore
     tool_gateway: ToolGateway
     prompt_path: Path = DEFAULT_PROMPT_PATH
+    owner_style_profile_path: Path | None = None
     packing_policy: ContextPackingPolicy = field(default_factory=ContextPackingPolicy)
     terminology: DomainTerminologyRepository = field(default_factory=default_terminology_repository)
 
@@ -147,6 +149,9 @@ class AgentContextBuilder:
         """只读 Store 并组合一轮受控模型请求；不把原始数据库整体暴露给模型。"""
 
         prompt = self.prompt_path.read_text(encoding="utf-8")
+        style_section = render_owner_style_profile_section(self.owner_style_profile_path)
+        if style_section:
+            prompt = prompt + style_section
         # 历史预算与最终请求共用这一份真实合同；不能按不存在或不同版本的锚点预扣大小。
         planning = planning_contract()
         # latest_tool_results 只表示上一模型步刚返回的结果；turn_tool_evidence
