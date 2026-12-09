@@ -28,7 +28,8 @@ def test_mock_disturbances_check_real_chat_delivery_and_domain_state(tmp_path):
     assert report["model_execution"]["role"]["provider"] == "mock"
     assert report["real_customer_actions"] == 0
     assert {entry["case"] for entry in report["disturbances"]} == set(DISTURBANCE_CASES)
-    assert {entry["game_type"] for entry in report["disturbances"]} == {"杭州麻将", "四川麻将", "红中麻将"}
+    game_types = {entry["game_type"] for entry in report["disturbances"]}
+    assert game_types == {"杭州麻将", "四川麻将", "红中麻将", "幺鸡麻将", "贵阳捉鸡麻将"}
     assert report["checks"]["rain.customer_seat_released"]
     assert report["checks"]["traffic.customer_seat_retained"]
     assert report["checks"]["long_commute.original_start_time_intact"]

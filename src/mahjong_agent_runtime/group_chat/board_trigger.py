@@ -32,7 +32,9 @@ def schedule_board_start_boundary(store: AgentStore, room_id: str, *, at: dateti
     已领取的发布任务在投递前重算后继。中间若有更早的业务变更，现有群任务合并
     会提前它，到期发布再重算下一处时间边界。重启时也补上历史快照错过的边界。
     """
-    snapshot = store.get_latest_board_snapshot(room_id) if recover_delivered else None
+    policy = store.get_group_room_policy(room_id)
+    latest_snapshot = store.get_latest_board_snapshot(room_id)
+    snapshot = latest_snapshot if recover_delivered else None
     if recover_delivered and snapshot is None:
         return
     published_ids = {item.game_id for item in snapshot.items} if snapshot is not None else set()
@@ -50,7 +52,17 @@ def schedule_board_start_boundary(store: AgentStore, room_id: str, *, at: dateti
         elif snapshot is not None and snapshot.created_at <= start and game.game_id in published_ids:
             deadlines.append(at)
     if deadlines:
-        store.ensure_group_board_publish_task(room_id=room_id, due_at=min(deadlines), trace_id=trace_id)
+        due_at = min(deadlines)
+        if policy is not None and policy.board_skip_published_game_updates:
+            # 节流模式下过点旧局不立即刷屏，而是兜底顺延至距上次看板满 60 分钟（或配置上限）时顺手清理一次。
+            sweep_seconds = max(
+                3600,
+                int(policy.board_min_publish_interval_seconds or 0),
+                int(policy.board_max_publish_interval_seconds or 0),
+            )
+            anchor = latest_snapshot.created_at if latest_snapshot is not None else at
+            due_at = max(due_at, anchor + timedelta(seconds=sweep_seconds))
+        store.ensure_group_board_publish_task(room_id=room_id, due_at=due_at, trace_id=trace_id)
 
 
 @dataclass(slots=True)

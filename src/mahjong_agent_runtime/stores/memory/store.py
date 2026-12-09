@@ -79,6 +79,7 @@ class InMemoryAgentStore(
     invite_drafts: dict[str, InviteDraft] = field(default_factory=dict)
     outbound_message_drafts: dict[str, OutboundMessageDraft] = field(default_factory=dict)
     room_ids: list[str] = field(default_factory=list)
+    room_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
     room_reservations: dict[str, RoomReservation] = field(default_factory=dict)
     transitions: list[StateTransition] = field(default_factory=list)
     turns: dict[str, list[ConversationTurn]] = field(default_factory=dict)

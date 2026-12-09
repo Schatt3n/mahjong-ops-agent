@@ -315,7 +315,8 @@ def waiting_demand_mismatch_reason(demand: WaitingDemand, game: Game, *, at: dat
     expected_smoke = _normalize_smoke(demand.demand.get("smoke_preference"))
     actual_smoke = _normalize_smoke(game.requirement.get("smoke_preference"))
     if expected_smoke != "any" and expected_smoke and expected_smoke != actual_smoke:
-        return "smoke_mismatch"
+        if not (expected_smoke == "smoking" and actual_smoke == "any"):
+            return "smoke_mismatch"
     try:
         opening = current_game_query_start_range(demand.demand)
     except ValueError:

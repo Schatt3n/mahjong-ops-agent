@@ -15,6 +15,7 @@ from ..full_table_notice import full_table_join_reply_evidence
 from ..game_domain import START_KIND_SCHEDULED, normalize_requirement
 from ..invitation_policy import ClaimedSeatReplyConflict
 from ..model_context import game_for_model_context
+from ..room_assignment import RoomCapacityExceededError
 from .continuation import create_game_continuation
 from .shared import (
     CANDIDATE_REPLY_NEXT_STEP_POLICIES,
@@ -40,6 +41,36 @@ def reserve_room(store: AgentStore, call: ToolCall, trace_id: str, conversation_
         state_transitions=[transition],
     )
 
+def _room_capacity_exceeded_result(call: ToolCall, exc: RoomCapacityExceededError) -> ToolResult:
+    """将满房防超售拒绝投影为结构化工具错误，附最早空房点供老板自然引导改约或候补。"""
+    next_at = exc.next_available_room_at.isoformat() if exc.next_available_room_at is not None else None
+    guidance = (
+        f"当前时段已无兼容物理空房，禁止新建超售局或强行成桌。最早空房时刻为 {next_at}，"
+        "可礼貌说明该时段已满，主动询问是否改约最早空房时段，或先登记候补/留意已有已留房的缺人补位局。"
+        if next_at
+        else "当前时段已无兼容物理空房，禁止新建超售局或强行成桌。请礼貌说明当前满房，主动询问是否改约其他时段或先登记候补。"
+    )
+    return ToolResult(
+        name=call.name,
+        called=False,
+        allowed=False,
+        result={
+            "validation_error": {
+                "code": "room_capacity_exceeded",
+                "reason": exc.reason,
+                "window_start_at": exc.window_start_at.isoformat(),
+                "window_end_at": exc.window_end_at.isoformat(),
+                "next_available_room_at": next_at,
+                "smoke_preference": exc.smoke_preference,
+                "message": str(exc),
+            },
+            "next_available_room_at": next_at,
+            "instruction": guidance,
+        },
+        error=str(exc),
+    )
+
+
 def create_game(store: AgentStore, call: ToolCall, trace_id: str, conversation_id: str, sender_id: str, sender_name: str) -> ToolResult:
     """经Store原子建局，返回最小看板安排证据；安排不代表已经群发或私聊。"""
     known_players = known_players_with_requesting_party(
@@ -53,15 +84,18 @@ def create_game(store: AgentStore, call: ToolCall, trace_id: str, conversation_i
         and any(requirement.get(key) for key in ("planned_start_at", "start_at", "start_datetime", "start_time_at"))
     ):
         requirement["start_time_kind"] = START_KIND_SCHEDULED
-    game, transition = store.create_game(
-        conversation_id=conversation_id,
-        organizer_id=str(call.arguments["organizer_id"]),
-        organizer_name=str(call.arguments["organizer_name"]),
-        requirement=requirement,
-        known_players=known_players,
-        trace_id=trace_id,
-        alternative_to_game_id=call.arguments.get("alternative_to_game_id"),
-    )
+    try:
+        game, transition = store.create_game(
+            conversation_id=conversation_id,
+            organizer_id=str(call.arguments["organizer_id"]),
+            organizer_name=str(call.arguments["organizer_name"]),
+            requirement=requirement,
+            known_players=known_players,
+            trace_id=trace_id,
+            alternative_to_game_id=call.arguments.get("alternative_to_game_id"),
+        )
+    except RoomCapacityExceededError as exc:
+        return _room_capacity_exceeded_result(call, exc)
     scheduled_task = store.scheduled_task_for_game(game.game_id)
     return ToolResult(
         name=call.name,
@@ -89,15 +123,18 @@ def join_game(
     expected_participation_terms: dict[str, Any] | None = None,
 ) -> ToolResult:
     """适配入局工具；容量、冲突和参与者状态机由 Store 的 ``join_game`` 实现。"""
-    game, transitions = store.join_game(
-        game_id=str(call.arguments["game_id"]),
-        customer_id=str(call.arguments["customer_id"]),
-        display_name=str(call.arguments["display_name"]),
-        seat_count=int(call.arguments.get("seat_count") or 1),
-        trace_id=trace_id,
-        schedule_full_table_notice=True,
-        expected_participation_terms=expected_participation_terms,
-    )
+    try:
+        game, transitions = store.join_game(
+            game_id=str(call.arguments["game_id"]),
+            customer_id=str(call.arguments["customer_id"]),
+            display_name=str(call.arguments["display_name"]),
+            seat_count=int(call.arguments.get("seat_count") or 1),
+            trace_id=trace_id,
+            schedule_full_table_notice=True,
+            expected_participation_terms=expected_participation_terms,
+        )
+    except RoomCapacityExceededError as exc:
+        return _room_capacity_exceeded_result(call, exc)
     notice = full_table_join_reply_evidence(
         game, transitions, customer_id=str(call.arguments["customer_id"]), sender_id=sender_id,
     )
@@ -152,6 +189,8 @@ def record_candidate_reply(
             expected_participation_terms=expected_participation_terms,
             booked_withdrawal_authorization=booked_withdrawal_authorization,
         )
+    except RoomCapacityExceededError as exc:
+        return _room_capacity_exceeded_result(call, exc)
     except ClaimedSeatReplyConflict as exc:
         return ToolResult(
             name=call.name,
@@ -162,17 +201,16 @@ def record_candidate_reply(
         )
     next_step_policy = CANDIDATE_REPLY_NEXT_STEP_POLICIES.get(status, {})
     if (status == "declined"
-            and any(t.entity_type == "invite_draft" and t.to_status == "declined"
-                    for t in transitions)
             and not any(t.entity_type == "game_participant"
                         and (t.from_status or "").split(":", 1)[0] in {"joined", "confirmed"}
                         for t in transitions)):
+        # 无论客户是拒绝邀约还是看到看板后主动说明不参加，只要原本未占席位就不得声称“已退席/退掉这桌”。
         next_step_policy = {
             **next_step_policy,
             "declined_invitation_without_seat_release": True,
             "instruction": (
                 next_step_policy["instruction"]
-                + " 这次只记录了不接受邀约，未释放座位。简短接住这次不参加，不说已退席、退掉这桌或取消留位。"
+                + " 这次仅记录客户不参加，原本并未占该桌席位、也未释放任何座位。简短接住这次不参加即可，严禁说已退席、退掉这桌或取消留位。"
             ),
         }
     notice = full_table_join_reply_evidence(

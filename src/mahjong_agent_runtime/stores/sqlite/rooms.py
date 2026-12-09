@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 from datetime import datetime
 from ...models import (
@@ -13,7 +14,14 @@ from ...models import (
     now,
 )
 from ...domains import parse_datetime_value
-from ...domains.room_assignment import prepare_game_room_assignment
+from ...domains.room_assignment import (
+    earliest_available_room_at,
+    normalize_room_spec,
+    prepare_game_room_assignment,
+    room_compatible_with_smoke,
+    room_reservation_blocks_window,
+    smoke_clearance_notices_for_window,
+)
 from .serialization import (
     _dumps,
     _loads,
@@ -26,39 +34,80 @@ class SQLiteRoomsStoreMixin:
 
     __slots__ = ()
 
-    def configure_rooms(self, room_ids: list[str]) -> None:
+    def configure_rooms(
+        self,
+        room_ids: list[str],
+        *,
+        room_specs: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
+        """持久化门店包间列表及其可选烟况和翻台缓冲属性。"""
         normalized = list(dict.fromkeys(str(item).strip() for item in room_ids if str(item).strip()))
+        stamp = _now_iso()
         with self._lock, self._connection:
             self._connection.execute("DELETE FROM runtime_rooms")
+            self._connection.execute("DELETE FROM runtime_room_specs")
             self._connection.executemany(
                 "INSERT INTO runtime_rooms(room_id, updated_at) VALUES (?, ?)",
-                [(room_id, _now_iso()) for room_id in normalized],
+                [(room_id, stamp) for room_id in normalized],
             )
+            if room_specs:
+                spec_rows = []
+                for room_id in normalized:
+                    spec = normalize_room_spec(room_specs.get(room_id))
+                    if spec:
+                        spec_rows.append((room_id, _dumps(spec), stamp))
+                if spec_rows:
+                    self._connection.executemany(
+                        "INSERT INTO runtime_room_specs(room_id, payload, updated_at) VALUES (?, ?, ?)",
+                        spec_rows,
+                    )
 
-    def search_room_availability(self, *, start_at: Any, end_at: Any) -> dict[str, Any]:
-        """查询房间可用性；只返回满足当前作用域和约束的结果。"""
+    def search_room_availability(
+        self,
+        *,
+        start_at: Any,
+        end_at: Any,
+        smoke_preference: str | None = None,
+    ) -> dict[str, Any]:
+        """查询房间可用性，附带满房时的最早空房点与有烟翻台散味提示。"""
         start = parse_datetime_value(start_at)
         end = parse_datetime_value(end_at)
         if start is None or end is None or end <= start:
             raise ValueError("start_at and end_at must be valid datetimes with end_at after start_at")
         with self._lock:
-            room_ids = [
-                str(row["room_id"])
-                for row in self._connection.execute("SELECT room_id FROM runtime_rooms ORDER BY room_id").fetchall()
-            ]
+            stamp = now()
+            room_ids = self.room_ids
+            specs = self.room_specs
+            all_reservations = tuple(self.room_reservations.values())
             occupied = {
-                str(row["room_id"])
-                for row in self._connection.execute(
-                    """
-                    SELECT DISTINCT room_id
-                    FROM runtime_room_reservations
-                    WHERE status IN ('held', 'confirmed', 'occupied') AND start_at < ?
-                        AND (end_at > ? OR (status = 'occupied' AND end_at <= ?))
-                    """,
-                    (end.isoformat(), start.isoformat(), now().isoformat()),
-                ).fetchall()
+                item.room_id
+                for item in all_reservations
+                if room_reservation_blocks_window(item, start=start, end=end, at=stamp, room_specs=specs)
             }
-            available = [room_id for room_id in room_ids if room_id not in occupied]
+            available = [
+                room_id
+                for room_id in room_ids
+                if room_id not in occupied and room_compatible_with_smoke(specs.get(room_id), smoke_preference)
+            ]
+            next_available = (
+                earliest_available_room_at(
+                    room_ids=room_ids,
+                    reservations=all_reservations,
+                    start=start,
+                    end=end,
+                    at=stamp,
+                    room_specs=specs,
+                    smoke_preference=smoke_preference,
+                )
+                if room_ids and not available
+                else None
+            )
+            clearance_notices = smoke_clearance_notices_for_window(
+                available_room_ids=available,
+                reservations=all_reservations,
+                start=start,
+                room_specs=specs,
+            )
             return {
                 "configured": bool(room_ids),
                 "start_at": start.isoformat(),
@@ -67,6 +116,8 @@ class SQLiteRoomsStoreMixin:
                 "available_room_ids": available,
                 "occupied_room_ids": sorted(occupied),
                 "available_count": len(available),
+                "next_available_room_at": next_available.isoformat() if next_available is not None else None,
+                **({"smoke_clearance_notices": clearance_notices} if clearance_notices else {}),
             }
 
     def reserve_room(
@@ -138,6 +189,7 @@ class SQLiteRoomsStoreMixin:
                 reservation_id, room_id, conversation_id, game_id, start_at, end_at, status, payload, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(reservation_id) DO UPDATE SET
+                room_id=excluded.room_id,
                 start_at=excluded.start_at, end_at=excluded.end_at, status=excluded.status,
                 payload=excluded.payload, updated_at=excluded.updated_at
             """,

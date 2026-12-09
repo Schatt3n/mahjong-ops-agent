@@ -88,6 +88,8 @@ class SandboxChannel:
         self, runtime, *, room_id: str, identities: dict[str, str], archive_path: Path, write_guard=None,
         owner_friend_ids: Collection[str] | None = None, show_verified_write_scope: bool = False,
         production_private_routing: bool = False, production_private_aggregation: bool = False,
+        board_min_publish_interval_seconds: int = 0, board_max_publish_interval_seconds: int = 0,
+        board_skip_published_game_updates: bool = False,
     ) -> None:
         """用公开昵称建立客户和通道权限，不导入行为标签或既往偏好。"""
         if (not isinstance(room_id, str) or not room_id.strip() or room_id in {AGENT_ID, OWNER_ID} or not identities
@@ -172,7 +174,13 @@ class SandboxChannel:
         if policy is not None and policy.channel != self._channel:
             raise ValueError("the room already belongs to a different channel")
         if policy is None:
-            store.upsert_group_room_policy(GroupRoomPolicy(room_id=room_id, channel=self._channel))
+            store.upsert_group_room_policy(GroupRoomPolicy(
+                room_id=room_id,
+                channel=self._channel,
+                board_min_publish_interval_seconds=max(0, int(board_min_publish_interval_seconds)),
+                board_max_publish_interval_seconds=max(0, int(board_max_publish_interval_seconds)),
+                board_skip_published_game_updates=bool(board_skip_published_game_updates),
+            ))
         customers = store.customers
         for customer_id, name in self._identities.items():
             if customer_id not in customers:

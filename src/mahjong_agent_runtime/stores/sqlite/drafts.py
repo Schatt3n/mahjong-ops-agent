@@ -41,6 +41,7 @@ from ...domains.game_participants import (
     validate_group_departure_reply, validate_late_participation,
 )
 from ...domains.full_table_notice import full_table_notice_tasks
+from ...domains.room_assignment import validate_room_capacity_for_full_game
 
 class SQLiteDraftsStoreMixin:
     """从兼容存储中提取的后端特定操作。"""
@@ -355,6 +356,22 @@ class SQLiteDraftsStoreMixin:
             known_members, anonymous_seats = confirmed_candidate_seat_members(
                 customer_id=customer_id, seat_count=normalized_seat_count, existing_participant=existing_participant,
             )
+            will_fill_table = (
+                claimed_by_others + normalized_seat_count == game.seats_total
+                and game.status in {GameStatus.FORMING, GameStatus.INVITING}
+            )
+        else:
+            will_fill_table = False
+        # 满员前在写事务内核算物理包间容量（含显式占房与重叠 READY 局）；满房直接中止并回滚事务。
+        if will_fill_table:
+            validate_room_capacity_for_full_game(
+                game,
+                at=now(),
+                room_ids=self.room_ids,
+                reservations=self.room_reservations.values(),
+                games=self.games.values(),
+                room_specs=self.room_specs,
+            )
         for draft in self.invite_drafts.values():
             if draft.game_id == game_id and draft.customer_id == customer_id:
                 old = draft.status.value
@@ -465,7 +482,25 @@ class SQLiteDraftsStoreMixin:
                         self._save_scheduled_agent_task(task)
                         transitions.append(StateTransition("scheduled_agent_task", task.task_id, None, "pending",
                                                            "full_table_notice_registered", trace_id))
+        elif game.remaining_seats() >= game.seats_total and game.status in {
+            GameStatus.FORMING, GameStatus.INVITING, GameStatus.READY,
+        }:
+            # 所有占座成员全部退出（074 空桌）：自动释放可能持有的占房并关闭空壳局，防止幽灵桌滞留看板。
+            old = game.status.value
+            game.status = GameStatus.CANCELLED
+            game.closed_reason = "all_seats_withdrawn"
+            apply_game_recruitment_policy(game)
+            transitions.append(
+                StateTransition("game", game.game_id, old, game.status.value, "all_seats_withdrawn", trace_id)
+            )
+            self._release_room_reservations_for_game(
+                game.game_id, trace_id=trace_id, reason="all_seats_withdrawn",
+            )
+            _, recruitment_transition = self._sync_game_recruitment_task_in_transaction(game, trace_id=trace_id)
+            if recruitment_transition is not None:
+                transitions.append(recruitment_transition)
         elif game.remaining_seats() > 0 and game.status == GameStatus.READY:
+            # 已锁房满员局退席成 371 补位局时保留原锁房，避免刚掉人包间被抢走或补位被满房拦截。
             old = game.status.value
             game.status = (
                 GameStatus.INVITING

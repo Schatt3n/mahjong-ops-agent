@@ -64,7 +64,12 @@ class _ReplyReviewModel:
         self.first_rejection_suggestion = first_rejection_suggestion
 
     def complete(self, messages, **_kwargs):
-        data = json.loads(messages[-1]["content"])
+        from mahjong_agent_runtime.customer_visible_review import expand_review_transport_references
+
+        data = expand_review_transport_references(
+            json.loads(messages[-1]["content"]),
+            system_message=messages[:-1],
+        )
         self.calls.append(data)
         if data["review_scope"] == SMOKE_QUESTION and self.fail_question_once:
             self.fail_question_once = False

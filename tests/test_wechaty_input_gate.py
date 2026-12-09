@@ -170,6 +170,7 @@ def test_verified_puppet_input_wait_is_preserved_into_terminal_planner_handoff(m
     runtime = AgentRuntime(llm_client=TimedOutPlanner(), store=InMemoryAgentStore())
     runtime.hook_manager.register("agent_runtime_attention", lambda event: app.deliver_runtime_wait(runtime, event))
     monkeypatch.setenv("MAHJONG_WECHATY_ROUTE_SCOPE", "incoming_only")
+    monkeypatch.setenv("MAHJONG_WECHATY_PRIVATE_INPUT_GATE_MODE", "always")
     monkeypatch.setattr(app, "get_runtime", lambda: runtime)
 
     def gate(message, *, input_batch=None, **_kwargs):
@@ -213,6 +214,7 @@ def test_input_gate_retry_cannot_start_business_after_newer_input_wins(monkeypat
                            text="给我留一个", message_id="interrupted", metadata={"is_room": False})
     newer = UserMessage(conversation_id=original.conversation_id, sender_id="guest", sender_name="顾客",
                         text="算了，我不去了", message_id="changed-mind")
+    monkeypatch.setenv("MAHJONG_WECHATY_PRIVATE_INPUT_GATE_MODE", "always")
     decisions = iter([{"action": "ignore", "technical_failure": "read_timeout"}, {"action": "process_business"}])
     monkeypatch.setattr(app, "run_wechaty_input_gate", lambda *_args, **_kwargs: next(decisions))
     received = app.route_normalized_wechat_message(

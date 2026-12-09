@@ -305,6 +305,9 @@ def room_reservation_from_payload(payload: dict[str, Any]) -> RoomReservation:
         created_at=datetime_from_payload(payload.get("created_at")),
         updated_at=datetime_from_payload(payload.get("updated_at")),
         public_room_label=payload.get("public_room_label"),
+        smoked_during_session=payload.get("smoked_during_session")
+        if isinstance(payload.get("smoked_during_session"), bool)
+        else None,
     )
 
 

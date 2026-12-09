@@ -116,6 +116,7 @@ def test_production_private_route_preserves_verified_quote_for_input_gate(sandbo
         return AgentRuntimeResult(trace_id=trace_id, conversation_id=message.conversation_id,
                                   status="completed", final_reply="")
 
+    monkeypatch.setenv("MAHJONG_WECHATY_PRIVATE_INPUT_GATE_MODE", "always")
     monkeypatch.setattr(app, "run_wechaty_input_gate", gate)
     monkeypatch.setattr(type(runtime), "handle_user_message", main)
     with pytest.raises(ValueError, match="reference is outside"):
@@ -175,6 +176,7 @@ def test_input_gate_timeout_uses_actual_sandbox_wait_and_original_private_messag
                                "missing_information": []})
 
     monkeypatch.setenv("MAHJONG_WECHATY_INPUT_GATE_ENABLED", "true")
+    monkeypatch.setenv("MAHJONG_WECHATY_PRIVATE_INPUT_GATE_MODE", "always")
     monkeypatch.setenv("MAHJONG_WECHATY_INPUT_GATE_FAIL_OPEN", "false")
     monkeypatch.setattr(app, "build_wechaty_input_gate_client", InputGateClient)
     monkeypatch.setattr(app, "request_local_json", lambda *_args, **_kwargs: pytest.fail("仿真不可调用真实微信"))
@@ -238,10 +240,12 @@ def test_private_bubbles_preserve_independent_receipts_and_actual_aggregate(tmp_
 
     monkeypatch.setenv("MAHJONG_INPUT_QUIET_PERIOD_SECONDS", "30")
     monkeypatch.setenv("MAHJONG_INPUT_QUIET_BOUNDARY_GRACE_SECONDS", "5")
+    monkeypatch.setenv("MAHJONG_WECHATY_PRIVATE_INPUT_GATE_MODE", "always")
     monkeypatch.setattr(app, "run_wechaty_input_gate", input_gate)
     monkeypatch.setattr(app, "request_local_json", lambda *_args, **_kwargs: pytest.fail("仿真不可调用真实微信"))
     store = SQLiteAgentStore(tmp_path / "business.sqlite3")
     runtime, _ = build_runtime(store, "mock", offline_client=MainClient())
+    monkeypatch.setenv("MAHJONG_WECHATY_PRIVATE_INPUT_GATE_MODE", "always")
     channel = SandboxChannel(runtime, room_id=ROOM, identities=MEMBERS, archive_path=tmp_path / "messages.sqlite3",
                              production_private_routing=True, production_private_aggregation=True)
 
@@ -331,6 +335,7 @@ def test_private_input_wait_is_not_repeated_when_the_main_planner_also_times_out
             return ""
         return original_send(output, source, trace_id)
 
+    monkeypatch.setenv("MAHJONG_WECHATY_PRIVATE_INPUT_GATE_MODE", "always")
     monkeypatch.setattr(app, "run_wechaty_input_gate", input_gate)
     monkeypatch.setattr(channel, "_record_output", record_output)
     result = channel.send(source)
@@ -699,7 +704,12 @@ def test_private_last_seat_schedules_and_delivers_to_all_authorized_players(tmp_
         review = Mock()
 
         def approve(messages, **_):
-            payload = json.loads(messages[-1]["content"])
+            from mahjong_agent_runtime.customer_visible_review import expand_review_transport_references
+
+            payload = expand_review_transport_references(
+                json.loads(messages[-1]["content"]),
+                system_message=messages[:-1],
+            )
             trigger = payload["current_message"]["metadata"].get("system_trigger") or {}
             if trigger.get("trigger_type") == "group_game_full":
                 reviewed_notices.append(trigger)

@@ -8,12 +8,18 @@ from decimal import Decimal
 import hashlib
 import json
 import math
+import os
 import re
 import time
 from typing import Any
 
 from ..knowledge import default_terminology_repository
-from ..llm import completion_diagnostics, is_completion_transport_timeout
+from ..llm import (
+    OpenAICompatibleAgentClient,
+    completion_diagnostics,
+    escalate_thinking_on_retry_enabled,
+    is_completion_transport_timeout,
+)
 from ..token_estimation import estimate_tokens
 from .models import BoardState, GroupMessage
 from .seat_code_guidance import SEAT_CODE_GUIDANCE
@@ -148,7 +154,27 @@ class SemanticTopicClassifier:
                                            {'messages': messages, 'step_index': index,
                                             'request_trace_id': request_trace_id})
             try:
-                raw = self.llm.complete(messages, trace_id=request_trace_id, timeout_seconds=self.timeout_seconds)
+                if isinstance(self.llm, OpenAICompatibleAgentClient):
+                    router_thinking = (os.getenv("MAHJONG_GROUP_ROUTER_LLM_THINKING_MODE") or "disabled").strip().lower()
+                    if index > 0 and router_thinking == "disabled" and escalate_thinking_on_retry_enabled():
+                        raw = self.llm.complete(
+                            messages,
+                            trace_id=request_trace_id,
+                            timeout_seconds=self.timeout_seconds,
+                            thinking_mode_override="enabled",
+                            reasoning_effort_override="low",
+                        )
+                    elif router_thinking != "enabled":
+                        raw = self.llm.complete(
+                            messages,
+                            trace_id=request_trace_id,
+                            timeout_seconds=self.timeout_seconds,
+                            thinking_mode_override="disabled",
+                        )
+                    else:
+                        raw = self.llm.complete(messages, trace_id=request_trace_id, timeout_seconds=self.timeout_seconds)
+                else:
+                    raw = self.llm.complete(messages, trace_id=request_trace_id, timeout_seconds=self.timeout_seconds)
             except Exception as exc:
                 if is_completion_transport_timeout(exc):
                     raise SemanticTopicTransportTimeout(exc) from exc

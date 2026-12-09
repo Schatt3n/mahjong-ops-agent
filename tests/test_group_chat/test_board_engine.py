@@ -144,8 +144,11 @@ def test_seat_claim_moves_pending_refresh_to_now() -> None:
 def test_full_game_leaves_board_and_numbers_are_rebuilt() -> None:
     store, messenger, engine = _engine()
     _identity(store)
+    _identity(store, "member-2")
     first = engine.import_game_from_post(_post("14:00 0.5 无烟 371", message_id="post-1"), trace_id="trace-1")
-    second = engine.import_game_from_post(_post("15:00 1 有烟 272", message_id="post-2"), trace_id="trace-2")
+    second_post = _post("15:00 1 有烟 272", message_id="post-2")
+    second_post.sender_external_id = "member-2"
+    second = engine.import_game_from_post(second_post, trace_id="trace-2")
     engine.publish("room-1", trace_id="trace-board-1")
     store.join_game(game_id=first.game_id, customer_id="joiner", display_name="加入者", trace_id="trace-join")
 
@@ -577,12 +580,13 @@ def test_elapsed_scheduled_board_row_preserves_snapshot_and_rejects_unconfirmed_
     notifier = NotifyDispatcher(store=store, messenger=messenger, runtime=EchoNotificationRuntime())
     claim = ClaimHandler(board_engine=engine, store=store, notify_dispatcher=notifier, clock=clock)
     _identity(store)
+    _identity(store, "member-2")
     _identity(store, "late-guest")
     with using_clock(clock):
         late_game = engine.import_game_from_post(_post("17:30 0.5 无烟 173 4h"), trace_id="import")
-        future_game = engine.import_game_from_post(
-            _post("20:00 1 有烟 371", message_id="another-post"), trace_id="import-future",
-        )
+        future_post = _post("20:00 1 有烟 371", message_id="another-post")
+        future_post.sender_external_id = "member-2"
+        future_game = engine.import_game_from_post(future_post, trace_id="import-future")
         before = engine.publish("room-1", trace_id="before", publication_id="scheduled")
         assert before is not None
         assert before.rendered_text.splitlines() == ["当前缺人局：", *(item.rendered_text for item in before.items)]

@@ -1245,7 +1245,10 @@ def validate_customer_review_scope(payload: Any, phase: dict[str, Any]) -> None:
                 or ("api" in terminal_attempt) != ("api_protocol" in expected_request)):
             raise ValueError("controlled review HTTP attempt protocol differs from its request")
         observed_call_ids.add(actual_source["call_id"])
-        request = expand_review_transport_references(json.loads(prompts[0][-1]["content"]))
+        request = expand_review_transport_references(
+            json.loads(prompts[0][-1]["content"]),
+            system_message=prompts[0][:-1] if len(prompts[0]) >= 2 else None,
+        )
         serialized_request = json.dumps(prompts[0], ensure_ascii=False)
         if (case_id in serialized_request or "expected_approved" in serialized_request
                 or source_assets[case_id] in serialized_request

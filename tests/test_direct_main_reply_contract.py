@@ -14,7 +14,11 @@ from mahjong_agent_runtime.customer_visible_contract import (
     PREFERRED_OPERATION_ACK_PHRASES, customer_visible_arrival_play_violations,
     customer_visible_current_recruiting_declaration, customer_visible_own_seat_violations, customer_visible_table_start_violations,
 )
-from mahjong_agent_runtime.customer_visible_review import build_reply_self_review_payload, normalize_item_reviews
+from mahjong_agent_runtime.customer_visible_review import (
+    build_reply_self_review_payload,
+    expand_review_transport_references,
+    normalize_item_reviews,
+)
 from mahjong_agent_runtime.domains.context_builders.builder import read_main_agent_system_contract
 from mahjong_agent_runtime.domains.context_builders.tool_results import compact_tool_result_dict
 from mahjong_agent_runtime.domains.delivered_game_offer import own_seat_fact_for_private_reply
@@ -669,7 +673,10 @@ def test_reserved_seat_does_not_guarantee_play_on_arrival_without_table_lookup(t
         result = channel.send(MessageEnvelope("late-notice", "guest", inbound, at, "private", AGENT_ID))
 
     if review_enabled:
-        payload = json.loads(reviewer.calls[0]["messages"][-1]["content"])
+        payload = expand_review_transport_references(
+        json.loads(reviewer.calls[0]["messages"][-1]["content"]),
+        system_message=reviewer.calls[0]["messages"][:-1],
+    )
         item, = payload["review_items"]
         assert "seat_claim_evidence" not in item
         assert item["same_table_membership_evidence"] == {
@@ -770,7 +777,10 @@ def test_live_0151_duration_fit_requires_same_table_agreement(tmp_path, agreed, 
     expected_evidence = {"game_id": game.game_id, "agreed_duration_hours": 5 if agreed else None,
                          "agreed_end_at": until if agreed else None, "planned_start_at": at_table if agreed else None}
     if review_enabled:
-        payload = json.loads(reviewer.calls[0]["messages"][-1]["content"])
+        payload = expand_review_transport_references(
+        json.loads(reviewer.calls[0]["messages"][-1]["content"]),
+        system_message=reviewer.calls[0]["messages"][:-1],
+    )
         review_item, = payload["review_items"]
         assert review_item["table_duration_fit_evidence"] == expected_evidence
     else:
@@ -1148,7 +1158,10 @@ def test_rev11_0437_missing_gameplay_keeps_full_notice_pending_without_starting_
     main_messages = model.calls[0]["messages"]
     review_messages = reviewer.calls[-1]["messages"]
     main_contract = read_main_agent_system_contract(main_messages[0])["planning_contract"]["game_query_strategy_contract"]
-    payload = json.loads(review_messages[-1]["content"])
+    payload = expand_review_transport_references(
+        json.loads(review_messages[-1]["content"]),
+        system_message=review_messages[:-1],
+    )
     key = "notice_depends_on_game_creation"
     rules = main_contract["delegation_acceptance"]["progress_review"]
     assert payload["game_query_strategy_contract"]["delegation_acceptance"]["progress_review"][key] == rules[key]
@@ -1329,7 +1342,10 @@ def test_v8_waiting_for_full_table_notice_keeps_actual_seat_and_delivery_state(t
     progress = actual_contract["planning_contract"]["game_query_strategy_contract"]["delegation_acceptance"]["progress_review"]
     assert "真实任务和实际送达分别支持待发和已通知" in progress["recorded_table_reply"]
     assert "不能说现在已排队、已发送或保证一定收得到" in progress["recorded_table_reply"]
-    payload = json.loads(reviewer.calls[0]["messages"][-1]["content"])
+    payload = expand_review_transport_references(
+        json.loads(reviewer.calls[0]["messages"][-1]["content"]),
+        system_message=reviewer.calls[0]["messages"][:-1],
+    )
     reviewer_progress = payload["game_query_strategy_contract"]["delegation_acceptance"]["progress_review"]
     assert reviewer_progress["recorded_table_reply"] == progress["recorded_table_reply"]
     assert "不能从当前状态推断永远不能通知" in reviewer_progress["recorded_table_reply"]
@@ -1526,8 +1542,11 @@ def test_v7_0103_table_shorthand_is_not_a_requester_party_or_arrival(tmp_path, c
     else:
         assert search["result"]["matches"] == []
         assert search["result"]["customer_reply_contract"]["evidence_scope"]["supports_narrower_empty_claim"]
-    payload = reviewer.calls[0]["messages"][-1]
-    unwrapped = json.loads(payload["content"])
+    review_msgs = reviewer.calls[0]["messages"]
+    unwrapped = expand_review_transport_references(
+        json.loads(review_msgs[-1]["content"]),
+        system_message=review_msgs[:-1],
+    )
     strategy = unwrapped["game_query_strategy_contract"]["named_table_lookup"]
     main_contract = read_main_agent_system_contract(main.calls[0]["messages"][0])
     assert main_contract["planning_contract"]["game_query_strategy_contract"]["named_table_lookup"] == strategy

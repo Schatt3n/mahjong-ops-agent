@@ -179,7 +179,7 @@ class InMemoryGroupChatStoreMixin:
                 for game_id, game in self.games.items()
                 if game_id in game_ids
                 and game.status in {GameStatus.FORMING, GameStatus.INVITING}
-                and game.remaining_seats() > 0
+                and 0 < game.remaining_seats() < game.seats_total
             ]
             return sorted(games, key=game_schedule_sort_key)
 
@@ -234,10 +234,22 @@ class InMemoryGroupChatStoreMixin:
             # 新归属本身改变了群的局池；正在处理的旧板可能已取完快照，不能算覆盖。
             # pending可合并，processing则须保留后继，即使本次只是幂等建局的补缺。
             if refresh or newly_linked or not already_published and not active:
-                self.ensure_group_board_publish_task(
-                    room_id=policy.room_id, due_at=stamp if urgent else stamp + timedelta(
-                        seconds=max(0, int(policy.merge_window_seconds))), trace_id=trace_id, urgent=urgent,
+                from ...group_chat.models import resolve_board_publish_due_at
+
+                due_at = resolve_board_publish_due_at(
+                    policy,
+                    snapshot,
+                    at=stamp,
+                    urgent=urgent,
+                    already_published=already_published and not newly_linked,
                 )
+                if due_at is not None:
+                    self.ensure_group_board_publish_task(
+                        room_id=policy.room_id,
+                        due_at=due_at,
+                        trace_id=trace_id,
+                        urgent=urgent and policy.board_min_publish_interval_seconds <= 0,
+                    )
         return self.game_board_arrangement(game_id)
 
     def game_board_arrangement(self, game_id):
@@ -385,6 +397,33 @@ class InMemoryGroupChatStoreMixin:
                                          task.status.value, "group_board_publish_scheduled", trace_id)
             self.transitions.append(transition)
             return task, transition
+
+    def reschedule_pending_board_tasks_after_publish(
+        self,
+        *,
+        room_id: str,
+        min_due_at: datetime,
+        trace_id: str,
+        ignore_due_at_or_before: datetime | None = None,
+    ) -> int:
+        """新看板快照落库后推后该房早于新节流窗口的旧待发任务，不动正在同期消费的合并任务。"""
+        updated = 0
+        with self._lock:
+            stamp = now()
+            for task in self.scheduled_tasks.values():
+                if (
+                    task.task_type == "publish_group_board"
+                    and task.aggregate_type == "group_room"
+                    and task.aggregate_id == room_id
+                    and task.status == ScheduledTaskStatus.PENDING
+                    and task.due_at < min_due_at
+                    and (ignore_due_at_or_before is None or task.due_at > ignore_due_at_or_before)
+                ):
+                    task.due_at = min_due_at
+                    task.updated_at = stamp
+                    self.scheduled_tasks[task.task_id] = task
+                    updated += 1
+        return updated
 
 
 __all__ = ["InMemoryGroupChatStoreMixin"]

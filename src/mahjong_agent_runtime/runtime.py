@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import os
 import uuid
 import math
 from copy import deepcopy
@@ -141,14 +142,28 @@ class AgentRuntime:
                 break
             base_http_client = getattr(base_http_client, "delegate", None)
         if isinstance(base_http_client, OpenAICompatibleAgentClient):
-            # 开启推理模式时思考 token 会占用输出额度；与开场核验对齐到 4096，避免建局/退席 JSON 被截断。
-            auth_max_tokens = 4096 if base_http_client.config.thinking_mode == "enabled" else 1200
-            config = replace(base_http_client.config, max_tokens=auth_max_tokens, temperature=0, response_format="json_object")
+            # 独立写授权小判定默认关闭思考以控延迟与开销；排障或回放需要时可通过环境变量显式开启。
+            auth_thinking_mode = os.getenv("MAHJONG_AUTH_REVIEW_LLM_THINKING_MODE", "disabled")
+            auth_reasoning_effort = (
+                os.getenv("MAHJONG_AUTH_REVIEW_LLM_REASONING_EFFORT", "low")
+                if auth_thinking_mode == "enabled"
+                else None
+            )
+            auth_max_tokens = 4096 if auth_thinking_mode == "enabled" else 1200
+            config = replace(
+                base_http_client.config,
+                max_tokens=auth_max_tokens,
+                temperature=0,
+                response_format="json_object",
+                thinking_mode=auth_thinking_mode,
+                reasoning_effort=auth_reasoning_effort,
+            )
             if self.creation_authorization_client is None:
                 self.creation_authorization_client = OpenAICompatibleAgentClient(config)
             if self.table_availability_client is None:
-                # 开场核验需要辨别多个钟点的用途，给推理和结构化结论分别留出输出空间。
-                self.table_availability_client = OpenAICompatibleAgentClient(replace(config, max_tokens=4096))
+                # 开场核验需要辨别多个钟点的用途，开启思考时保留 4096 输出额度，常规关思考保留 1600。
+                avail_max_tokens = 4096 if auth_thinking_mode == "enabled" else 1600
+                self.table_availability_client = OpenAICompatibleAgentClient(replace(config, max_tokens=avail_max_tokens))
             if self.participation_authorization_client is None:
                 self.participation_authorization_client = OpenAICompatibleAgentClient(config)
         # 生产默认 llm_timeout_seconds<=90s 时维持建局 45s、开场/退席 20s 时限；

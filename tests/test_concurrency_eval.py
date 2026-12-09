@@ -83,7 +83,7 @@ def test_distinct_conversations_overlap_main_and_reply_review_requests(tmp_path)
 
     def complete_review(request, *, timeout):
         key = request.get_header("X-trace-id")
-        payload = json.loads(json.loads(request.data)["messages"][1]["content"])
+        payload = json.loads(json.loads(request.data)["messages"][-1]["content"])
         item, = payload["review_items"]
         assert payload["current_message"]["conversation_id"] == f"conversation-{key}"
         assert item["recipient_id"] == f"customer-{key}"

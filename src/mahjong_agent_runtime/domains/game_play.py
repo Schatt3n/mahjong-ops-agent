@@ -80,14 +80,19 @@ def prepare_game_play_start(
     if len(overlaps) > 1 or any(reservation.game_id != game.game_id or reservation.status == "occupied" for reservation in overlaps):
         raise ValueError(f"room is unavailable: {room_id}")
     previous = overlaps[0] if overlaps else None
+    smoked_flag = True if str(game.requirement.get("smoke_preference") or "").strip().lower() == "smoking" else None
     if previous is None:
         reservation = RoomReservation(
             reservation_id=new_id("room_reservation"), room_id=room_id, conversation_id=game.conversation_id,
             game_id=game.game_id, start_at=stamp, end_at=end, status="occupied", source_trace_id=trace_id,
-            created_at=stamp, updated_at=stamp,
+            created_at=stamp, updated_at=stamp, smoked_during_session=smoked_flag,
         )
     else:
-        reservation = replace(previous, start_at=stamp, end_at=end, status="occupied", updated_at=stamp)
+        reservation = replace(
+            previous, start_at=stamp, end_at=end, status="occupied",
+            smoked_during_session=smoked_flag if smoked_flag is not None else previous.smoked_during_session,
+            updated_at=stamp,
+        )
     updated = replace(
         game, actual_started_at=stamp, expected_play_end_at=end, actual_attendee_ids=attendees,
         play_reservation_id=reservation.reservation_id, updated_at=stamp,

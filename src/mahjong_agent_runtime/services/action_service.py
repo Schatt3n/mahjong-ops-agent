@@ -20,7 +20,7 @@ from ..domains.tools.validation import validate_schema
 from ..hooks import HookManager
 from ..llm import (
     AgentLLMClient, LLMResponseFormatError, OpenAICompatibleAgentClient, completion_diagnostics,
-    is_completion_transport_timeout, model_response_source,
+    is_completion_transport_timeout, model_response_source, should_escalate_thinking_for_client,
 )
 from ..models import AgentAction, ToolResult, UserMessage
 from ..runtime_components import ActionProcessingResult, ModelActionStep, TurnBudgets
@@ -134,17 +134,28 @@ class ActionProcessor:
         recovery_reserved = (
             not checkpoint_recovery and bool(continuation) and calls_before_request < budget.max_calls_per_turn
         )
-        self.trace_recorder.record(trace_id, "llm_request_started", {"step_index": step_index})
+        escalate_thinking = self._should_escalate_thinking(
+            checkpoint_recovery=checkpoint_recovery,
+            previous_step_tool_results=previous_step_tool_results,
+        )
+        request_started_payload: dict[str, Any] = {"step_index": step_index}
+        if escalate_thinking:
+            request_started_payload["thinking_escalated"] = True
+        self.trace_recorder.record(trace_id, "llm_request_started", request_started_payload)
         try:
             if checkpoint_recovery and isinstance(self.llm_client, OpenAICompatibleAgentClient):
                 raw_response = self.llm_client.complete_once(
-                    built_messages, trace_id=trace_id, timeout_seconds=self.llm_timeout_seconds,
+                    built_messages,
+                    trace_id=trace_id,
+                    timeout_seconds=self.llm_timeout_seconds,
+                    thinking_mode_override="enabled" if escalate_thinking else None,
+                    reasoning_effort_override="low" if escalate_thinking else None,
                 )
             else:
                 raw_response = self._complete_action_request(
                     message, built_messages=built_messages, trace_id=trace_id, run_id=run_id, run_version=run_version,
                     step_index=step_index, budget=budget, continuation=continuation,
-                    recovery_reserved=recovery_reserved,
+                    recovery_reserved=recovery_reserved, escalate_thinking=escalate_thinking,
                 )
         except Exception as exc:
             diagnostics = completion_diagnostics(exc)
@@ -207,20 +218,54 @@ class ActionProcessor:
             errors = [duplicate_reason]
         return ModelActionStep(action=action, raw_response=raw_response, errors=errors)
 
+    def _should_escalate_thinking(
+        self,
+        *,
+        checkpoint_recovery: str,
+        previous_step_tool_results: list[ToolResult] | None,
+    ) -> bool:
+        """主 Agent 常规轮保持无思考；仅在恢复重试、合同纠偏、审查打回或工具报错时按需开启低强度思考。"""
+        if not should_escalate_thinking_for_client(self.llm_client):
+            return False
+        if checkpoint_recovery:
+            return True
+        for result in previous_step_tool_results or ():
+            if result.name in {"action_contract_error", "objective_continuation_guard", "progress_guard"}:
+                return True
+            if (
+                result.name == "customer_visible_content_review"
+                and isinstance(result.result, dict)
+                and result.result.get("approved") is False
+            ):
+                return True
+            if not result.allowed or bool(result.error):
+                return True
+        return False
+
     def _complete_action_request(
         self, message: UserMessage, *, built_messages: list[dict[str, str]], trace_id: str,
         run_id: str, run_version: int, step_index: int, budget: TokenBudget, continuation: str,
-        recovery_reserved: bool,
+        recovery_reserved: bool, escalate_thinking: bool = False,
     ) -> str:
         """收到真实读取或写入结果后优先完成一次主请求，必要时在原期限内重投同一输入。"""
         deadline = time.monotonic() + self.llm_timeout_seconds
         # 后续步骤带有已执行工具的结果。给首请求连续的时间，避免外层预留和 HTTP
         # 层重试各拆一次，使供应商始终来不及返回响应头。重投只使用剩余时间和额度。
         first_timeout = self.llm_timeout_seconds * 0.8 if recovery_reserved else self.llm_timeout_seconds
+        thinking_kwargs = (
+            {"thinking_mode_override": "enabled", "reasoning_effort_override": "low"}
+            if escalate_thinking and isinstance(self.llm_client, OpenAICompatibleAgentClient)
+            else {}
+        )
         try:
             if continuation and isinstance(self.llm_client, OpenAICompatibleAgentClient):
                 return self.llm_client.complete(
-                    built_messages, trace_id=trace_id, timeout_seconds=first_timeout, reserve_retry_time=False,
+                    built_messages, trace_id=trace_id, timeout_seconds=first_timeout,
+                    reserve_retry_time=False, **thinking_kwargs,
+                )
+            if thinking_kwargs:
+                return self.llm_client.complete(
+                    built_messages, trace_id=trace_id, timeout_seconds=first_timeout, **thinking_kwargs,
                 )
             return self.llm_client.complete(built_messages, trace_id=trace_id, timeout_seconds=first_timeout)
         except Exception as error:
@@ -242,11 +287,15 @@ class ActionProcessor:
                 raise
             self.trace_recorder.record(trace_id, "llm_request_started", {
                 "step_index": step_index, "recovery": continuation, "timeout_seconds": remaining,
+                **({"thinking_escalated": True} if escalate_thinking else {}),
             })
             # 给保留的一次网络请求使用剩余时限，避免在最后一个短窗口内再对半拆分。
-            complete = (self.llm_client.complete_once if isinstance(self.llm_client, OpenAICompatibleAgentClient)
-                        else self.llm_client.complete)
-            return complete(built_messages, trace_id=trace_id, timeout_seconds=max(0.0, deadline - time.monotonic()))
+            if isinstance(self.llm_client, OpenAICompatibleAgentClient):
+                return self.llm_client.complete_once(
+                    built_messages, trace_id=trace_id, timeout_seconds=max(0.0, deadline - time.monotonic()),
+                    **thinking_kwargs,
+                )
+            return self.llm_client.complete(built_messages, trace_id=trace_id, timeout_seconds=max(0.0, deadline - time.monotonic()))
 
     def _duplicate_tool_reason_error(self, action: AgentAction) -> str | None:
         """仅识别复制到业务参数的外层理由，保留原提案并要求模型重提完整动作。"""

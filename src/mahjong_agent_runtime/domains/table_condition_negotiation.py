@@ -136,11 +136,15 @@ def _roster(game: Game) -> list[dict]:
 
 
 def _confirmed_member_ids(roster):
-    """一人一票；同行的每个席位都需有独立实名，无法识别时保留协商缺口。"""
+    """汇总需独立征询的原桌成员；带未实名匿名同行时由带队联系人代表其同行席位表态。"""
     identities = set()
     for party in roster:
-        people = {party["contact_id"], *party["members"]}
-        if "" in people or None in people or len(people) != party["seat_count"] or identities & people:
+        contact_id = party.get("contact_id")
+        seat_count = party.get("seat_count")
+        people = {contact_id, *party["members"]}
+        if (not contact_id or "" in people or None in people
+                or not isinstance(seat_count, int) or seat_count < 1
+                or len(people) > seat_count or identities & people):
             return set()
         identities.update(people)
     return identities
@@ -183,9 +187,18 @@ def _candidate_proposal(store, proposal_id, sender_id, conversation_id):
 def _source_and_game(store, *, conversation_id, sender_id, trace_id, game_id, at):
     """同轮必须用原条件唯一定位这张桌，并按当前权威桌况校验查询未过时。"""
     source = _current_source(store, conversation_id=conversation_id, sender_id=sender_id, trace_id=trace_id)
-    _, observed, lookup_scope = _same_turn_evidence(store, conversation_id, sender_id, trace_id, game_id)
     if source is None or source.occurred_at > at:
         raise ValueError("这次协商需要本人有效的当前来话。")
+    # 本人已占席的牌局（尤其已满 READY 局）不会被 search_current_games 返回；
+    # 提前在已知本人席位上直接报错，避免抛 TableConditionLookupRequired 误导主模型反复查局陷入死循环。
+    # 未入席的陌生人传任意 game_id 仍先检查 observed，不泄露他局存在性。
+    own_game = store.games.get(game_id)
+    if own_game is not None and sender_id in active_game_participant_ids(own_game):
+        raise ValueError(
+            "你本人已在这张桌的席位中（或该桌已满员），本工具仅支持未入席候选人对缺人局发起改条件入局，"
+            "不支持替已占席或已满桌直接改期或联系同桌；请勿重复调用 search_current_games，直接据实向客户说明并引导协商。"
+        )
+    _, observed, lookup_scope = _same_turn_evidence(store, conversation_id, sender_id, trace_id, game_id)
     if observed is None:
         raise TableConditionLookupRequired("请先在本轮按原条件查实要协商的同一张桌。")
     if lookup_scope != "specific_table":

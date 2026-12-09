@@ -411,12 +411,56 @@ def test_accepted_inquiry_is_not_an_offer_after_roster_changes(store):
     assert store.require_game(game_id).planned_start_at == OPENING
 
 
-def test_party_contact_cannot_vote_on_behalf_of_anonymous_seat(store):
-    """只有联系人的双人报名不足以证明第二位同意变更。"""
+def test_party_contact_represents_anonymous_companion_seats_in_negotiation(store):
+    """按维护者决议 A2：带未实名匿名同行时，由带队联系人代表其所带席位参与同桌条件协商。"""
     game_id = _seed(store, 1, anonymous=True)
     assert store.require_game(game_id).remaining_seats() == 2
-    assert not _request(store, game_id).allowed
-    assert not _questions(store)
+    assert _request(store, game_id).allowed
+    questions = _questions(store)
+    assert set(questions) == {"first"}
+    assert _answer(store, questions["first"]).allowed
+    game = store.require_game(game_id)
+    assert game.planned_start_at == PROPOSED
+    assert game.remaining_seats() == 1
+
+
+def test_named_companion_in_same_party_still_requires_independent_vote(store):
+    """决议 A2 相邻反例：同一报名方内已实名的同行成员仍须各自独立征询，联系人不能代其拍板。"""
+    store.upsert_group_room_policy(GroupRoomPolicy(room_id=ROOM, channel=CHANNEL))
+    for account in (*MEMBERS, "guest"):
+        store.upsert_channel_identity(ChannelIdentity(
+            channel=CHANNEL, external_user_id=account, customer_id=account, public_name=account,
+            private_conversation_id=_private(account), can_private_message=True, is_friend=True,
+        ))
+    game, _ = store.create_game(
+        conversation_id=_private("first"),
+        organizer_id="first",
+        organizer_name="first",
+        requirement={
+            "game_type": "hangzhou_mahjong",
+            "stake": "2",
+            "smoke_preference": "any",
+            "planned_start_at": OPENING.isoformat(),
+            "start_time_kind": "scheduled",
+        },
+        known_players=[{
+            "customer_id": "first",
+            "display_name": "first",
+            "seat_count": 2,
+            "known_member_ids": ["first", "second"],
+        }],
+        trace_id="seed-named-party",
+    )
+    store.ensure_game_board_arrangement(game.game_id, trace_id="seed-named-party-board")
+    assert _request(store, game.game_id).allowed
+    questions = _questions(store)
+    assert set(questions) == {"first", "second"}
+    # 仅联系人一人同意时，原桌不得提前变更
+    assert _answer(store, questions["first"]).allowed
+    assert store.require_game(game.game_id).planned_start_at == OPENING
+    # 已实名同行也明确同意后才正式更新原桌
+    assert _answer(store, questions["second"]).allowed
+    assert store.require_game(game.game_id).planned_start_at == PROPOSED
 
 
 def test_reserved_time_cannot_move_as_a_side_effect_of_negotiation(store):

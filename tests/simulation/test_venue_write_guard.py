@@ -648,8 +648,13 @@ def test_v7_0402_opening_clarification_uses_delivered_delegation_and_actual_scop
               if json.loads(line).get("event") == "authorization"]
     assert [row["status"] for row in audits] == ["no_permission", "authorized", "authorized" if known else "no_permission"]
     assert [row["text"] for row in authority.calls[-1]["history"]] == [text for _, text in prior]
+    from mahjong_agent_runtime.customer_visible_review import expand_review_transport_references
+
     prompted = reviewer.calls[2]["messages"]
-    payload = json.loads(prompted[-1]["content"])
+    payload = expand_review_transport_references(
+        json.loads(prompted[-1]["content"]),
+        system_message=prompted[:-1],
+    )
     assert payload["current_message"]["text"] == body
     assert prior[2][1] in [turn["content"] for turn in payload["recent_conversation_tail"]]
     assert json.loads(prompted[0]["content"].split("sandbox_private_write_preflight = ", 1)[1])["verified_scopes"] == (
@@ -836,7 +841,13 @@ def test_v4_conditional_seat_denial_remains_truthful_without_reasking_clear_regi
     assert joined["called"] is joined["allowed"] is unconditional
     assert any(person.customer_id == CUSTOMER and person.status == "confirmed"
                for person in store.require_game(game.game_id).participants) is unconditional
-    final_audit = json.loads(reviewer.calls[-1]["messages"][-1]["content"])["semantic_fidelity_contract"]
+    from mahjong_agent_runtime.customer_visible_review import expand_review_transport_references
+
+    final_msgs = reviewer.calls[-1]["messages"]
+    final_audit = expand_review_transport_references(
+        json.loads(final_msgs[-1]["content"]),
+        system_message=final_msgs[:-1],
+    )["semantic_fidelity_contract"]
     if unconditional:
         assert "seat_registration_evidence" not in final_audit
         assert result["status"] == "completed" and "？" not in final_text

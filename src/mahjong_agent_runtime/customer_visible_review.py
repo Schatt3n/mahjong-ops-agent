@@ -1386,9 +1386,9 @@ def build_reply_self_review_payload(
                 "可披露事实不是本轮必答清单；名单或窄属性待审文本擅自附带未请求的局况、进展、招揽或参加确认，且不是理解所问对象必要的信息时，必须以 unsolicited_goal_expansion 拒绝，安全改写仅保留所问信息。背景真实、原稿含背景或主模型自述扩大后的目标都不能豁免",
                 "成功查询返回非空 matches 时，待审文本不得声称没有匹配结果",
                 "审查发现语义不保真时 approved=false，并在 violations 标注 semantic_contradiction 或 semantic_fact_loss",
-                "Agent 声称已问、已联系、已发送或已通知必须有后端 contact_started=true 证据；字段缺失同样没有外发证明。"
-                + ("客户本人做过的工作不冒充 Agent 动作，可按 external_action_attribution_contract 同次返回严格原话引用，后端核验主体和来源后仅豁免相应分句；不靠话题标签或模型 approved 放行。"
-                   if has_attribution_contract else "本轮无适用的客户动作主体引用豁免，外发或联系声明须有后端回执。"),
+                "Agent 声称已问、已联系、已发送或已通知必须有后端 contact_started=true 证据；字段缺失同样没有外发证明。",
+                ("客户本人做过的工作不冒充 Agent 动作，可按 external_action_attribution_contract 同次返回严格原话引用，后端核验主体和来源后仅豁免相应分句；不靠话题标签或模型 approved 放行。"
+                 if has_attribution_contract else "本轮无适用的客户动作主体引用豁免，外发或联系声明须有后端回执。"),
                 *(('回复申请晚到的本人时，先区分单纯询局与同桌有条件报名。给出有效到店时间并同意条件满足就参加，已授权核实。'
                    '查到原桌且能核实时，缺少同桌有效征询就以 delegation_not_advanced 退回办理；无机制的「我给你问一下」不是征询顾客要不要。'
                    '已安排的状态以 late_arrival_request 为准。queued 支持告知能否晚到还待确认，不支持声称已联系；等牌友的答复可以结束本轮。'
@@ -1524,13 +1524,256 @@ def project_review_transport_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
-def expand_review_transport_references(payload: dict[str, Any]) -> dict[str, Any]:
+_REVIEW_SYSTEM_CONTRACT_FIELDS = (
+    "game_query_strategy_contract",
+    "customer_visibility_contract",
+    "customer_service_review_contract",
+    "semantic_fidelity_rules",
+    "review_contract",
+)
+_REVIEW_SYSTEM_CONTRACT_HEADER = (
+    "【独立回复审查合同】\n"
+    "以下 JSON 定义独立审查的查询口径、可见性边界、语义保真规则与输出合同；后续用户消息仅提供本轮待审文稿与动态证据。\n"
+)
+# 以下常驻字段与规则跨轮次 100% 静态不变，固定落入 messages[1] system 前缀以最大化 Prompt Cache 命中率；
+# 按本轮上下文动态开关的条件条款留在 user 消息的 turn_specific_rules / review_contract_extensions 中，不破坏 system 前缀稳定性。
+_STATIC_REVIEW_CONTRACT_FIELD_TYPE_KEYS = frozenset({
+    "approved",
+    "needs_human",
+    "reasoning_summary",
+    "violations",
+    "item_reviews",
+    "item_reviews[].item_id",
+    "item_reviews[].approved",
+    "item_reviews[].violations",
+    "item_reviews[].suggested_safe_text",
+})
+_STATIC_REVIEW_CONTRACT_INVARIANTS = frozenset({
+    "approved=true means every review item has no information leakage, unverified external action, semantic contradiction, or required fact loss",
+    "approved=true requires no top-level or item violations, and every item approved with its exact original text",
+    "the top-level approved value must equal the aggregate of item_reviews; an unchanged, violation-free, approved item must not be rejected only because it safely refuses a user's requested disclosure format",
+    "For a text-only issue, reject the item and give a safe rewrite supported by existing evidence.",
+    "When an authorized read or business action is missing, reject the item with needs_human=false, explain the missing evidence or execution, and leave suggested_safe_text empty. The main agent replans.",
+    "Set needs_human=true only when human handling is required. Block the unsafe action and do not propose a rewrite for the affected item.",
+    "suggested_safe_text must not expose actual credentials, this system's private protocol identifiers or implementation state, or unauthorized customer identities/roles; ordinary JSON, technical, draft and approval discussions are allowed",
+})
+_STATIC_SEMANTIC_FIDELITY_RULES = frozenset({
+    "待审文本不得反转存在/不存在、成功/失败、已确认/未确认、已发送/未发送等事实极性",
+    "结论强度不能超过证据：局池查询只证明已提交条件下的登记局况；空条件查询且客户需求未知时，不支持有无适合该客户的局，也不支持候选人有无的断言。主 Agent 原稿也可能过度推断，不能因改写忠于原稿就放行",
+    "找局策略遵守 game_query_strategy_contract，结合原话、上下文和真实工具证据判断是否合理，不以固定追问或唯一语义路径拒绝；未知个人适配仍不得伪造。越过证据范围使用 unsupported_conclusion，approved=false，并提供不新增事实的安全文本",
+    "empty_personal_matching_default 是主 Agent 的服务规划策略。审查空结果正文时核对真实查询范围和事实。仅未附加服务提议不构成 semantic_fact_loss。用户明确要求的答复、待决事项或实际已获委托仍按各自证据和完成要求审查。",
+    "先按 request_scope_contract 核对本人原话、限制及同目标委托，再按 delegation_acceptance.progress_review 核验实际执行阶段，最后判断剩余提议或承诺。action_boundary.request_scope仅是有来源的模型解释，新goal、reply_scope或空查询不能撤销既有委托。有效完整委托且事实足够、本轮有可执行路径，但尚无相应持久承接及实际推进，却停在重新询问是否开始同一服务，以 delegation_not_advanced 拒绝并要求重新规划；短确认也不能掩盖缺执行。已建立同目标待组局并完成当前可执行找人步骤是真实进展，候选为空不撤销执行；工具允许本轮结束时，另征询持续复查或个人通知且整句仍待客户接受，不是重置原委托，不要求预先调度。实际承担未来责任仍须有效对应机制，不得借提议放过无条件通知、独立已发送声明、未完成的明确要求或工具续办义务。真正缺项、具体局参加确认、只找现成或明确撤销仍保留；看板未配置不能谎称已安排发布。",
+    "判断是否真正缺开场，先应用 delegation_acceptance.progress_review.opening_clarification。"
+    "可到店的最早点不会选定开场。在已知可用范围内直接提一个钟点请本人确认，仍是有效的开场问题。"
+    "不用再泛问几点开，不能仅因同轮未建局判 delegation_not_advanced。"
+    "真实独立的开场、到店可赶上或已登记等承诺仍需对应证据。",
+    "明确问有无现成局且已按有效条件完整查过时，可以直接说当前范围内没有可搭的现成桌。保留会改变结论的时间、玩法和档位，允许对话自然承接已知条件；不强制使用‘没查到’或报告查询过程。局况仍待核实、搜索未完成或失败时，不能称为当前无桌。提议组桌仍是等本人决定，不表示已开始。",
+    "按同一局最新的真实查询结果或 active_game_visible_summaries.public_requirement 核对 start_time_kind 与原定时间。"
+    "固定开场的桌可以说‘原定七点半，人还没齐，到点还缺人得再商量’，也可以说明晚到不保证等候。"
+    "‘七点半那桌……不过人齐才开’把时间当作桌子的称呼，随后把开场方式说成了人齐开。"
+    "已有同桌固定时间且无已核实的改期时，这类把原定开场改说成人齐开的正文以 semantic_contradiction 拒绝。"
+    "实际是人齐开的桌可以这样描述。仅有查询筛选条件或另一桌的摘要不能给所问的桌定开场方式。",
+    "客户明确盘点全店时，画像不改变其范围；过滤查询不能支撑全店结论。显式限定的盘点保留限制，范围不符使用 unsupported_conclusion 回灌纠正查询，不因主模型自称全局目标而放行",
+    "missing_facts 和 reply_scope 是待核解释；原话、任务事实或可靠唯一画像仍确认的条件，不能因本条未重复或中间查房而重问。无真实冲突的重复澄清以 known_constraint_reask 拒绝",
+    "当前目标由真实原话和相关上下文确定；非业务交流附带招揽、业务提醒或业务回流尾句属于 unsolicited_goal_expansion，即使无工具也须拒绝，安全改写可去掉未请求背景；正常找局咨询的服务提议仍允许",
+    "客户补发短词修正本人引用的原话时，核对回复是否自然承接修正后的意思。简短确认或顺着改后的意思聊均可，无须复述错词。只有引用与新词清楚支持更正、回复却遗漏或误读这层意思时，以 semantic_fact_loss 反馈。",
+    "明确名单询问可使用 active_game_visible_summaries.public_participant_names 的后端私聊授权白名单，不把已授权公开值当私有备注；字段缺失时不能从全局画像/内部参与记录补名，角色/邀约状态/关系仍保密，不能顺带招揽或确认",
+    "未知个人适配不能先宣判有无适合的局再补问；缺少 supports_narrower_empty_claim=true 时只支持本次有效条件下的查询结果，不能自动宣判未查范围为空。不得因相关服务征询或必要追问未复述空结果就拒绝，按 game_query_strategy_contract.query_result_reporting 核对上下文合理性；不得扩大查询范围、冒充个人适配或由登记局为空推断没有潜在客户；active_games 仅是客户相关局，不是全店库存",
+    "不得篡改仍在表达的业务事实；要区分必需决策信息和用户已知条件的冗余回声",
+    "回复断言一张已经登记的桌目前缺几人时，优先核对发前复查的同桌席位，缺少复查时查同桌最新成功结果的 seat_summary.remaining_seats。"
+    "若整句明确在征询一项未定的方案，『你们三个人来，那还要找一位』可以是方案中的人数推算，不能当成当前席位回执。"
+    "条件句之外另行断言已经登记、已留位或已有缺口时，仍单独核对。真实现桌的缺口以 seat_count_evidence 的 remaining_seats_display 为准。"
+    "claimed_seats 是已占位数，不能拿来判断缺几人。173/一缺三=缺3，272/二缺二=缺2，371/三缺一=缺1。"
+    "同局的结构化席位优先于自由填写的 user_visible_summary、历史话术和查询需求。冲突以 semantic_contradiction 拒绝。"
+    "已有准确的缺口不转成另一种说法，修正不确定时先保留其他有证据的桌况。",
+    "allow_known_user_echo_omission=true 时，包括真实局选项在内的当前客户回复都默认省去已明确且未变化的条件，不能仅因未复述档位、烟况等字段判 semantic_fact_loss",
+    "按实际收件人的已知范围判断省略，不能把发起人的条件套给另一候选人；对他尚未知、真正不同或新变化且影响决定的条件仍须说明，不能以简短掩盖差异",
+    "介绍选项或答局况时须保留真实新变化、条件差异、辨认所指局必要的锚点、客户明确要求核对的信息和本目标仍需的决策问题；原稿或公开摘要包含某字段不产生逐项复述义务",
+    "为辨认具体桌或让顾客看清变化，可简短带上必要条件。偶尔复述准确条件是风格瑕疵，不因此阻断；"
+    "把已经谈妥的整组条件逐项再说是冗余，不作为完整性的要求。无新变化却再次征询或把已确认条件说成待确认，"
+    "会使顾客误解当前进展，按 known_constraint_reask 或 semantic_contradiction 拒绝。",
+    "本轮状态必须满足 action_boundary.turn_state_semantics：真实待答问题或选择须 waiting_user，无待答的纯告知须 completed；本轮结束不等于原业务完成。按完整语义核验，不凭问号、礼貌尾句或未成局推断，错配以 semantic_contradiction 拒绝；自然表达不绑定唯一结尾。",
+    "status_query_reply_contract 的 all_decision_anchors 先核对其 applicability，再区分已知条件与真正新信息；已知且未变化的字段不须复读，识别新选项或理解变化所必需的锚点仍须保留",
+    "仅名单及不表示局况进展的窄属性可省未问邻接背景，省去无关时间、缺口等不构成 semantic_fact_loss；原稿或审查建议曾加入背景不产生保留义务。为识别用户正在问的对象确实必要的信息仍须保留，不能机械按字段删减",
+    "可披露事实不是本轮必答清单；名单或窄属性待审文本擅自附带未请求的局况、进展、招揽或参加确认，且不是理解所问对象必要的信息时，必须以 unsolicited_goal_expansion 拒绝，安全改写仅保留所问信息。背景真实、原稿含背景或主模型自述扩大后的目标都不能豁免",
+    "成功查询返回非空 matches 时，待审文本不得声称没有匹配结果",
+    "审查发现语义不保真时 approved=false，并在 violations 标注 semantic_contradiction 或 semantic_fact_loss",
+    "Agent 声称已问、已联系、已发送或已通知必须有后端 contact_started=true 证据；字段缺失同样没有外发证明。",
+    "search_customers 只查潜在人选意向，零结果也不能说没问着人；顾客给出的等候截止不等于店家已安排继续询问、等回信或届时反馈。",
+    "按完整句子的疑问或条件作用域先识别各独立沟通行为，再分类为服务提议、已承接责任、声称执行，最后核验证据；不能先按动作内容索要安排再倒推它已经承诺",
+    "整句征询是否需要服务时，逗号后的打听、关注或将来通知仍可处在提议范围；尚待客户接受的条件不等于有消息就通知等业务事件触发条件；后者不自动豁免已接手责任。尚未承接不要求后续安排，不适用 unsupported_follow_up_commitment，不能因没有任务或含持续动作就拒绝提议",
+    "本轮真实建局、找候选人或准备邀约可正常短承接，不等于承担持续复查或未来回信。仅已承接持续责任才需覆盖当前客户、目标、有效期及所承诺动作的真实机制，缺少时使用 unsupported_follow_up_commitment。开放局、一次查询、已有草稿或任意任务都不自动支持持续通知；无安排不能反向证明征询已变成承诺",
+    "active_follow_up_summaries 中的有效同目标任务支持有限复查，并可按实际进展准备给同一客户的反馈草稿，覆盖该范围内有进展再反馈的承接；真实有效候补登记支持相应匹配事件后的通知准备；招募窗口任务只支持届时开启招募，不自动支持通知发起人。有限安排不证明无限跟进、一定凑齐或已经外发",
+    "到点未成就退出本人须有同客户、同目标、同局有效 participation_deadline 工具结果或 active_participation_deadline_summaries；核对 deadline_at、condition=game_not_ready、effect=withdraw_self。latest_wait_at记忆、普通复查或招募开始任务不能替代；任务只支持到点未成退出本人，不支持取消整局、退出同行或已成局仍退出。缺证据以 unsupported_participation_deadline 拒绝并要求重新规划，不能删去承诺换短确认掩盖尚未完成的明确截止要求。",
+    "独立的已执行声明或无条件承诺分别核验，不因邻接提议放行；声称联系/发送/通知须真实外发事实，实际接手有安排但尚未发送不能误判成虚构已联系",
+    "安全改写只修违规，不新增换档位、换时间等业务安排；原稿里的下一步建议不是权威事实，不能因为它曾出现就强制保留；若业务依据有问题，反馈原因给主模型重新规划",
+    # tool_calls（待审批草稿独立审查）的 3 条精简规则同样跨轮恒定不变。
+    "每条草稿独立核对，只使用本条的 recipient_visible_table 等后端事实作为对客证据。"
+    "原始草稿 source_text 只用于核对改写有无变动，不能证明局况、授权、发送或未来安排。",
+    "候选人邀约交代影响其决定的已约条件，保留已核实的时长；不披露桌上人数、缺口或其他顾客身份、"
+    "关系、画像、过去私聊或后台标识。另一条草稿的事实不能作为这一条的依据。",
+    "这是待审批草稿。没有本条的真实依据时，不声称已报名、已通知或已约定后续服务。",
+})
+
+
+def _split_semantic_fidelity_rules(rules: list[Any]) -> tuple[list[Any], list[Any]]:
+    """拆分常驻静态规则与本轮动态条件规则，保持原条款文本与相对顺序不变。"""
+    static_rules: list[Any] = []
+    dynamic_rules: list[Any] = []
+    for rule in rules:
+        if isinstance(rule, str) and rule in _STATIC_SEMANTIC_FIDELITY_RULES:
+            static_rules.append(rule)
+        else:
+            dynamic_rules.append(rule)
+    return static_rules, dynamic_rules
+
+
+def _split_review_contract(contract: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """拆分跨轮恒定的基础 review_contract 与本轮条件扩展字段，避免 system 前缀随开关分裂。"""
+    static_part: dict[str, Any] = {}
+    dynamic_part: dict[str, Any] = {}
+    for key, value in contract.items():
+        if key == "field_types" and isinstance(value, dict):
+            static_fields = {k: v for k, v in value.items() if k in _STATIC_REVIEW_CONTRACT_FIELD_TYPE_KEYS}
+            dynamic_fields = {k: v for k, v in value.items() if k not in _STATIC_REVIEW_CONTRACT_FIELD_TYPE_KEYS}
+            if static_fields:
+                static_part["field_types"] = static_fields
+            if dynamic_fields:
+                dynamic_part["field_types"] = dynamic_fields
+        elif key == "invariants" and isinstance(value, list):
+            static_inv = [item for item in value if isinstance(item, str) and item in _STATIC_REVIEW_CONTRACT_INVARIANTS]
+            dynamic_inv = [item for item in value if not (isinstance(item, str) and item in _STATIC_REVIEW_CONTRACT_INVARIANTS)]
+            if static_inv:
+                static_part["invariants"] = static_inv
+            if dynamic_inv:
+                dynamic_part["invariants"] = dynamic_inv
+        else:
+            static_part[key] = value
+    return static_part, dynamic_part
+
+
+def reply_review_system_messages(prompt: str, payload: dict[str, Any]) -> list[dict[str, str]]:
+    """构造独立审查的 system 消息序列：首条保持原提示词不变，第二条仅放 100% 静态合同以最大化前缀缓存。
+
+    仅将跨轮恒定不变的静态合同、常驻 ``semantic_fidelity_rules`` 与基础 ``review_contract`` 抽离到第二条
+    system 消息；按本轮上下文动态开关的条件规则与动态证据留在 user 消息中，确保同类审查的 system 前缀逐字节一致。
+    """
+    messages: list[dict[str, str]] = [{"role": "system", "content": prompt}]
+    contract_blocks: list[str] = []
+    for key in _REVIEW_SYSTEM_CONTRACT_FIELDS:
+        if key == "semantic_fidelity_rules":
+            fidelity = payload.get("semantic_fidelity_contract")
+            if isinstance(fidelity, dict) and isinstance(fidelity.get("rules"), list):
+                static_rules, _ = _split_semantic_fidelity_rules(fidelity["rules"])
+                if static_rules:
+                    contract_blocks.append(
+                        f'"semantic_fidelity_rules": {json.dumps(static_rules, ensure_ascii=False, sort_keys=True)}'
+                    )
+        elif key == "review_contract" and isinstance(payload.get("review_contract"), dict):
+            static_contract, _ = _split_review_contract(payload["review_contract"])
+            if static_contract:
+                contract_blocks.append(
+                    f'"review_contract": {json.dumps(static_contract, ensure_ascii=False, sort_keys=True)}'
+                )
+        elif key in payload:
+            contract_blocks.append(
+                f'"{key}": {json.dumps(payload[key], ensure_ascii=False, sort_keys=True)}'
+            )
+    if contract_blocks:
+        messages.append({
+            "role": "system",
+            "content": _REVIEW_SYSTEM_CONTRACT_HEADER + "{\n" + ",\n".join(contract_blocks) + "\n}",
+        })
+    return messages
+
+
+def reply_review_system_message(prompt: str, payload: dict[str, Any]) -> dict[str, str]:
+    """返回独立审查的静态合同 system 消息（无静态合同时退回首条 system 提示词）。"""
+    return reply_review_system_messages(prompt, payload)[-1]
+
+
+def reply_review_user_message(payload: dict[str, Any]) -> dict[str, str]:
+    """序列化独立审查的本轮动态证据与按轮条件规则；已放入 system 前缀的纯静态合同不再重复发送。"""
+    dynamic: dict[str, Any] = {}
+    for key, value in payload.items():
+        if key in {"game_query_strategy_contract", "customer_visibility_contract",
+                   "customer_service_review_contract"}:
+            continue
+        if key == "review_contract" and isinstance(value, dict):
+            _, dynamic_contract = _split_review_contract(value)
+            if dynamic_contract:
+                dynamic["review_contract_extensions"] = dynamic_contract
+            continue
+        if key == "semantic_fidelity_contract" and isinstance(value, dict):
+            rest = {k: v for k, v in value.items() if k != "rules"}
+            if isinstance(value.get("rules"), list):
+                _, dynamic_rules = _split_semantic_fidelity_rules(value["rules"])
+                if dynamic_rules:
+                    rest["turn_specific_rules"] = dynamic_rules
+            if rest:
+                dynamic[key] = rest
+            continue
+        dynamic[key] = value
+    return {"role": "user", "content": json.dumps(dynamic, ensure_ascii=False, sort_keys=True)}
+
+
+def read_reply_review_system_contract(message_or_messages: Any) -> dict[str, Any]:
+    """从独立审查的 system 消息（或完整 messages 列表）恢复静态合同块，供离线验真还原受控引用。"""
+    candidates = message_or_messages if isinstance(message_or_messages, list) else [message_or_messages]
+    for message in candidates:
+        if not isinstance(message, dict) or message.get("role") != "system":
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        _, header, encoded = content.rpartition(_REVIEW_SYSTEM_CONTRACT_HEADER)
+        if not header:
+            continue
+        contract = json.loads(encoded)
+        if not isinstance(contract, dict) or any(key not in _REVIEW_SYSTEM_CONTRACT_FIELDS for key in contract):
+            raise ValueError("invalid reply review system contract")
+        return contract
+    return {}
+
+
+def expand_review_transport_references(
+    payload: dict[str, Any],
+    *,
+    system_message: Any = None,
+) -> dict[str, Any]:
     """为验真展开审查的受控引用，拒绝越界、错源、篡改外壳和循环引用。
 
     只处理后端约定的工具路径；不遍历客户正文。完整事实和列表顺序均来自原
-    发送载荷，不能从当前代码版本补合同或从预期标签恢复缺失证据。
+    发送载荷（含 system 前缀合同），不能从当前代码版本补合同或从预期标签恢复缺失证据。
     """
     expanded = deepcopy(payload)
+    system_contract = read_reply_review_system_contract(system_message) if system_message is not None else {}
+    for key, value in system_contract.items():
+        if key == "semantic_fidelity_rules":
+            fidelity = expanded.get("semantic_fidelity_contract")
+            if not isinstance(fidelity, dict):
+                fidelity = {}
+                expanded["semantic_fidelity_contract"] = fidelity
+            if "rules" not in fidelity:
+                turn_rules = fidelity.pop("turn_specific_rules", None)
+                merged_rules = [*(deepcopy(turn_rules) if isinstance(turn_rules, list) else ()), *deepcopy(value)]
+                fidelity["rules"] = merged_rules
+        elif key == "review_contract":
+            if "review_contract" not in expanded:
+                merged_contract = deepcopy(value)
+                extensions = expanded.pop("review_contract_extensions", None)
+                if isinstance(extensions, dict):
+                    if isinstance(extensions.get("field_types"), dict):
+                        base_types = dict(merged_contract.get("field_types") or {})
+                        base_types.update(deepcopy(extensions["field_types"]))
+                        merged_contract["field_types"] = base_types
+                    if isinstance(extensions.get("invariants"), list):
+                        base_inv = list(merged_contract.get("invariants") or [])
+                        base_inv.extend(deepcopy(extensions["invariants"]))
+                        merged_contract["invariants"] = base_inv
+                expanded["review_contract"] = merged_contract
+        elif key not in expanded:
+            expanded[key] = deepcopy(value)
     canonical = expanded.get("game_query_strategy_contract")
 
     def expand_contracts(results: list[Any]) -> None:
@@ -1655,6 +1898,10 @@ __all__ = [
     "CUSTOMER_VISIBLE_CONTENT_REVIEW_TOOL_NAME",
     "build_reply_self_review_payload",
     "project_review_transport_payload",
+    "reply_review_system_messages",
+    "reply_review_system_message",
+    "reply_review_user_message",
+    "read_reply_review_system_contract",
     "expand_review_transport_references",
     "customer_visible_content_review_approved",
     "customer_visible_items_for_action",

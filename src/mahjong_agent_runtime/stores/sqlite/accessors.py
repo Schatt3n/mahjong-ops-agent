@@ -132,6 +132,13 @@ class SQLiteAccessorsStoreMixin:
             return [str(row["room_id"]) for row in rows]
 
     @property
+    def room_specs(self) -> dict[str, dict[str, Any]]:
+        """读取已持久化的包间物理属性（烟况、翻台与散味缓冲），未配置时为空字典。"""
+        with self._lock:
+            rows = self._connection.execute("SELECT room_id, payload FROM runtime_room_specs").fetchall()
+            return {str(row["room_id"]): _loads(row["payload"]) for row in rows}
+
+    @property
     def room_reservations(self) -> dict[str, RoomReservation]:
         with self._lock:
             rows = self._connection.execute("SELECT payload FROM runtime_room_reservations").fetchall()

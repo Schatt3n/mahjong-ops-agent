@@ -15,7 +15,7 @@ from .session_state import merge_session_facts
 
 
 _FEATURES = re.compile(
-    r"红中|川麻换三|川麻|杭麻|财敲|cq|无烟|有烟|人齐开|173|272|371|"
+    r"红中|川麻换三|川麻|杭麻|财敲|cq|幺鸡|贵阳捉鸡|捉鸡|长沙|无烟|有烟|人齐开|173|272|371|"
     r"\d{1,2}\s*[.:：点]\s*\d{0,2}|0\.5|\d+块|\d{3}"
 )
 _SHORT_CONTINUATION = re.compile(r"^\s*(?:[+＋]1|我也来|我来|我打|可以|行|好|ok|okk)\s*[!！。.]?\s*$", re.IGNORECASE)
