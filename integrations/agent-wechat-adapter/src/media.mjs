@@ -21,7 +21,7 @@ function validId(value) {
 export function mediaKindOf(message) {
   if (!message || message.recall) return null
   if (message.type === 3) return 'image'
-  if (message.type === 43) return 'video'
+  if (message.type === 43 || message.type === 62) return 'video'
   if (message.type === 47 || (message.type === 49 && message.appMessageType === 8)) return 'sticker'
   return null
 }

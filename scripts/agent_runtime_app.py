@@ -4754,21 +4754,22 @@ def wechat_console_conversation(thread_id: str, kind: str, cursor: str, limit: s
         item = {"id": row["id"], "at": stamp.isoformat(), "direction": direction, "author": author,
                 "speaker": speaker if isinstance(speaker, str) else None, "text": text}
         media = row.get("media")
-        if isinstance(media, dict) and media.get("kind") in ("image", "sticker"):
+        if isinstance(media, dict) and media.get("kind") in ("image", "sticker", "video"):
             item["media"] = {"kind": media["kind"]}
-            observation = get_runtime().store.get_channel_observation("agent-wechat", row["id"])
-            namespace = native_conversation_namespace("agent-wechat")
-            conversation_id = f"{namespace}:{'room' if kind == 'group' else 'contact'}:{thread_id}"
-            if observation and observation["conversation_id"] == conversation_id:
-                ref = observed_wechat_image(observation["payload"].get("raw_payload"))
-                if ref and ref.account_id == data.get("account_id") and ref.kind == media["kind"]:
-                    audit = observation["payload"].get("route_result", {}).get("audit", {})
-                    vision = audit.get("media_vision")
-                    if isinstance(vision, dict) and vision.get("status") == "recognized":
-                        item["media"]["vision"] = {
-                            key: value for key in ("description", "visible_text")
-                            if isinstance(value := vision.get(key), str)
-                        }
+            if media["kind"] in ("image", "sticker"):
+                observation = get_runtime().store.get_channel_observation("agent-wechat", row["id"])
+                namespace = native_conversation_namespace("agent-wechat")
+                conversation_id = f"{namespace}:{'room' if kind == 'group' else 'contact'}:{thread_id}"
+                if observation and observation["conversation_id"] == conversation_id:
+                    ref = observed_wechat_image(observation["payload"].get("raw_payload"))
+                    if ref and ref.account_id == data.get("account_id") and ref.kind == media["kind"]:
+                        audit = observation["payload"].get("route_result", {}).get("audit", {})
+                        vision = audit.get("media_vision")
+                        if isinstance(vision, dict) and vision.get("status") == "recognized":
+                            item["media"]["vision"] = {
+                                key: value for key in ("description", "visible_text")
+                                if isinstance(value := vision.get(key), str)
+                            }
         recipient = row.get("direct_recipient")
         if (kind == "group" and direction == "inbound" and isinstance(recipient, dict)
                 and recipient.get("kind") == "direct" and valid_wechat_contact_id(recipient.get("id"))
