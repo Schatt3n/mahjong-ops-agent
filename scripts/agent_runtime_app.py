@@ -4770,6 +4770,19 @@ def wechat_console_conversation(thread_id: str, kind: str, cursor: str, limit: s
                                 key: value for key in ("description", "visible_text")
                                 if isinstance(value := vision.get(key), str)
                             }
+        quote = row.get("quote")
+        if isinstance(quote, dict) and isinstance(quote.get("text"), str) and quote["text"].strip():
+            sanitized_quote = {"text": quote["text"].strip()[:160]}
+            if isinstance(quote.get("sender"), str) and quote["sender"].strip():
+                sanitized_quote["sender"] = quote["sender"].strip()[:64]
+            if isinstance(quote.get("server_id"), str) and re.fullmatch(r"[1-9][0-9]*", quote["server_id"]):
+                sanitized_quote["server_id"] = quote["server_id"]
+            item["quote"] = sanitized_quote
+        quote_ref = row.get("quote_ref")
+        if (isinstance(quote_ref, dict)
+                and isinstance(quote_ref.get("message_id"), str) and valid_wechat_history_cursor(quote_ref["message_id"])
+                and isinstance(quote_ref.get("server_id"), str) and re.fullmatch(r"[1-9][0-9]*", quote_ref["server_id"])):
+            item["quote_ref"] = {"message_id": quote_ref["message_id"], "server_id": quote_ref["server_id"]}
         recipient = row.get("direct_recipient")
         if (kind == "group" and direction == "inbound" and isinstance(recipient, dict)
                 and recipient.get("kind") == "direct" and valid_wechat_contact_id(recipient.get("id"))
@@ -4819,7 +4832,10 @@ def send_wechat_console_message(runtime: AgentRuntime, payload: object) -> tuple
 
     bridge_content = {"text": text}
     content_intent = text
+    raw_quote = payload.get("quote")
     if has_image:
+        if raw_quote is not None:
+            return {"ok": False, "error": "invalid_wechat_quote", "message": "发送图片时暂不支持引用消息。"}, 400
         if not (valid_wechat_group_id(recipient) if kind == "group" else valid_wechat_contact_id(recipient)):
             return {"ok": False, "error": "invalid_wechat_send", "message": "请选择有效的微信收件人。"}, 400
         image = payload["image"]
@@ -4846,6 +4862,20 @@ def send_wechat_console_message(runtime: AgentRuntime, payload: object) -> tuple
         content_intent = {"content_type": content_type, "sha256": hashlib.sha256(content).hexdigest()}
     elif customer_visible_text_contract_violations(text):
         return {"ok": False, "error": "blocked_wechat_text", "message": "消息包含不允许外发的内容。"}, 422
+    elif raw_quote is not None:
+        if (not isinstance(raw_quote, dict)
+                or set(raw_quote) != {"message_id", "server_id"}
+                or not isinstance(raw_quote.get("message_id"), str)
+                or not 0 < len(raw_quote["message_id"]) <= 512
+                or not valid_wechat_history_cursor(raw_quote["message_id"])
+                or not isinstance(raw_quote.get("server_id"), str)
+                or not re.fullmatch(r"[1-9][0-9]*", raw_quote["server_id"])):
+            return {"ok": False, "error": "invalid_wechat_quote", "message": "被引用的消息标识无效，请重新选择。"}, 400
+        bridge_content["quote"] = {
+            "message_id": raw_quote["message_id"],
+            "server_id": raw_quote["server_id"],
+        }
+        content_intent = {"text": text, "quote": bridge_content["quote"]}
 
     binding = {key: payload.get(key) for key in BRIDGE_BINDING_FIELDS if key in payload}
     if binding and (len(binding) != len(BRIDGE_BINDING_FIELDS)

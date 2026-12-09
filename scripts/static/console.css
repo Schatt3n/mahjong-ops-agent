@@ -56,3 +56,36 @@ body { margin: 0; min-width: 280px; background: var(--console-canvas); color: va
   .console-header .console-shell { min-height: 58px; gap: 6px; }
   .console-nav a { padding-inline: 8px; }
 }
+
+.wechat-quote-block {
+  margin: 0 0 6px 0;
+  padding: 4px 8px;
+  border-left: 3px solid #94a3b8;
+  background: rgba(148, 163, 184, 0.14);
+  border-radius: 4px;
+  font-size: 12px;
+  color: #475569;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.wechat-quote-draft {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  background: #f1f5f9;
+  border-left: 3px solid #2563eb;
+  border-radius: 4px;
+  font-size: 12px;
+  color: #334155;
+}
+.wechat-quote-draft[hidden] {
+  display: none;
+}
+.wechat-quote-draft-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

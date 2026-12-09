@@ -18,6 +18,7 @@ let unboundWechatDraft = '';
 let recentWechatRequest = null, recentWechatSignature = null;
 let wechatHistoryRequest = null, wechatHistoryItems = [], wechatHistoryCursor = null, wechatHistoryExpanded = false;
 let wechatMediaRequest = null, wechatMediaObjectUrl = null;
+const wechatQuoteDrafts = new Map();
 let handoffRefreshGeneration = 0, handoffSignature = '';
 const pendingHandoffClaims = new Set();
 const wechatFriends = {scope:'', send:false, accept:false, sendEnabled:false, gateRevision:0, busy:false,
@@ -293,6 +294,61 @@ function renderWechatMedia(conversation,message){
   }
   return attachment;
 }
+function wechatQuoteElements(){
+  const box = typeof wechatQuoteDraft !== 'undefined' ? wechatQuoteDraft
+    : (typeof document?.getElementById === 'function' ? document.getElementById('wechatQuoteDraft') : null);
+  const text = typeof wechatQuoteDraftText !== 'undefined' ? wechatQuoteDraftText
+    : (typeof document?.getElementById === 'function' ? document.getElementById('wechatQuoteDraftText') : null);
+  return {box, text};
+}
+function renderWechatQuoteDraft(){
+  const {box, text} = wechatQuoteElements();
+  if(!box || !text) return;
+  const key = wechatRecipientKey(selectedWechatRecipient);
+  const draft = key ? wechatQuoteDrafts.get(key) : null;
+  if(!draft){
+    box.hidden = true;
+    text.textContent = '';
+    return;
+  }
+  text.textContent = `引用 ${draft.preview}`;
+  box.hidden = false;
+}
+function clearWechatQuoteDraft(targetKey){
+  const key = targetKey || wechatRecipientKey(selectedWechatRecipient);
+  if(key) wechatQuoteDrafts.delete(key);
+  renderWechatQuoteDraft();
+}
+function selectWechatQuote(conversation, message){
+  const key = wechatRecipientKey(conversation);
+  if(!key || !message?.quote_ref?.message_id || !message?.quote_ref?.server_id) return;
+  const author = {agent:'Agent',owner:'老板',outbound:'我'}[message.author];
+  const sender = author || message.speaker || '对方';
+  const snippet = String(message.text || '').replace(/\s+/g,' ').trim().slice(0,80) || '[消息]';
+  wechatQuoteDrafts.set(key, {
+    quote_ref: {message_id: message.quote_ref.message_id, server_id: message.quote_ref.server_id},
+    preview: `${sender}：${snippet}`,
+  });
+  renderWechatQuoteDraft();
+  if(typeof wechatText?.focus === 'function') wechatText.focus();
+}
+function addWechatQuoteAction(info, message, conversation){
+  if(!conversation || !message?.quote_ref?.message_id || !message?.quote_ref?.server_id) return;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'wechat-inline-action';
+  button.textContent = '引用回复';
+  button.onclick = () => selectWechatQuote(conversation, message);
+  info.append(button);
+}
+function renderWechatQuoteBlock(message){
+  const q = message?.quote;
+  if(!q || !q.text) return null;
+  const block = document.createElement('blockquote');
+  block.className = 'wechat-quote-block';
+  block.textContent = q.sender ? `引用 ${q.sender}：${q.text}` : `引用：${q.text}`;
+  return block;
+}
 function renderWechatHistory(items, older){
   const conversation = selectedWechatRecipient;
   const height = wechatHistoryWrap.scrollHeight;
@@ -309,12 +365,15 @@ function renderWechatHistory(items, older){
     info.textContent = [author || message.speaker || '对方',formatWechatTime(message.at)].filter(Boolean).join(' · ');
     addWechatPrivateAction(info,row,message,conversation);
     addWechatFriendDraftAction(info,row,message,conversation);
+    addWechatQuoteAction(info,message,conversation);
     const body = document.createElement('p');
     body.className = 'wechat-message-body';
     body.textContent = message.text;
     const attachment = renderWechatMedia(conversation,message);
     if(attachment) body.append(attachment);
-    row.append(info,body);
+    const quoteBlock = renderWechatQuoteBlock(message);
+    if(quoteBlock) row.append(info,quoteBlock,body);
+    else row.append(info,body);
     wechatHistoryList.append(row);
   }
   if(older) wechatHistoryWrap.scrollTop = offset + wechatHistoryWrap.scrollHeight - height;
@@ -880,6 +939,7 @@ function showSelectedWechatRecipient(feedback = ''){
   const {name, id} = selectedWechatRecipient;
   const selection = name === id ? `已选中 ${id}` : `已选中 ${name} · ${id}`;
   wechatRecipientStatus.textContent = feedback ? `${selection}。${feedback}` : selection;
+  renderWechatQuoteDraft();
   updateWechatSendControl();
 }
 // 只拉取明确选中的个人联系人。切换选择后守住当前页面，忽略旧选择的回执。
@@ -1113,17 +1173,20 @@ async function sendWechatMessage(){
   const recipient = selectedWechatRecipient;
   const key = wechatRecipientKey(recipient);
   const image = wechatImageDrafts.get(key);
+  const quoteDraft = image ? null : wechatQuoteDrafts.get(key);
   const text = wechatText.value;
   if(wechatSendBusy || !recipient || wechatTarget.value !== recipient.name || (!image && !text.trim())) return;
   const kind = recipient.kind === 'group' ? '群聊' : '联系人';
+  const confirmBody = image ? '发送这张图片' : (quoteDraft ? `引用 ${quoteDraft.preview}\n\n${text}` : text);
   if(!confirm(`确认发给${kind}「${recipient.name}」（${recipient.id}）？
 
-${image ? '发送这张图片' : text}`)) return;
+${confirmBody}`)) return;
   const payload = {recipient_id:recipient.id, kind:recipient.kind};
-  const signature = image ? null : JSON.stringify([key, text]);
+  const signature = image ? null : JSON.stringify([key, text, quoteDraft?.quote_ref || null]);
   if(!image){
     if(!pendingWechatSends.has(signature)) pendingWechatSends.set(signature, createMessageId());
     payload.text = text;
+    if(quoteDraft?.quote_ref) payload.quote = quoteDraft.quote_ref;
     payload.request_id = pendingWechatSends.get(signature);
   }else{
     payload.request_id = image.requestId;
@@ -1151,6 +1214,7 @@ ${image ? '发送这张图片' : text}`)) return;
       }else{
         pendingWechatSends.delete(signature);
         if(wechatDrafts.get(key) === text) wechatDrafts.delete(key);
+        clearWechatQuoteDraft(key);
       }
       const context = data.context_recorded ? '已记录到会话上下文。' : '';
       setWechatSendReceipt(key,`已发送给「${recipient.name}」。${context}`);

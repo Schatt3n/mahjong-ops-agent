@@ -119,6 +119,26 @@ function savedText(row) {
   return `[${quote ? '引用回复' : HISTORY_MEDIA_LABELS.get(type) || '消息'}]`
 }
 
+/** 投影原消息的引用块摘要（仅保留公开昵称、文本摘要与服务端 ID），供工作台展示。 */
+function savedQuote(row) {
+  const q = row?.quote
+  if (!q || typeof q !== 'object') return null
+  const sender = typeof q.senderName === 'string' ? q.senderName.replace(/[\r\n]+/g, ' ').trim().slice(0, 64) : ''
+  const rawText = typeof q.embeddedText === 'string' ? q.embeddedText.replace(/\r\n?/g, '\n').trim() : ''
+  const fallback = HISTORY_MEDIA_LABELS.get(Number(q.type)) || (q.embeddedImage ? '图片' : '消息')
+  const text = (rawText || `[${fallback}]`).slice(0, 160)
+  const serverId = typeof q.serverId === 'string' && /^[1-9][0-9]*$/.test(q.serverId) ? q.serverId : null
+  return { ...(sender ? { sender } : {}), text, ...(serverId ? { server_id: serverId } : {}) }
+}
+
+/** 生成当前消息可被引用的原生锚点，仅对未撤回且具备正整数 serverId 的消息开放。 */
+function quoteRefOf(row) {
+  if (!row || row.recall) return null
+  const serverId = typeof row.serverId === 'string' && /^[1-9][0-9]*$/.test(row.serverId) ? row.serverId : null
+  if (!serverId || typeof row.id !== 'string' || !row.id) return null
+  return { message_id: row.id, server_id: serverId }
+}
+
 /** 只接受和消息发件人完全相同的联系人记录，显示缓存也不能用昵称或别名猜测身份。 */
 export function exactContact(row, id, accountId) {
   return row && row.deleted !== true && exactProfileId(row, id) &&
@@ -244,6 +264,8 @@ export async function consoleConversation({ client, directory, ledgerPath, threa
   if (latest.get(threadId)?.kind !== kind) return { status: 404, payload: { ok: false, error: '当前本机白名单中没有这个会话。' } }
   const items = rows.map(({ row, at, direction }) => {
     const mediaKind = mediaKindOf(row)
+    const quote = savedQuote(row)
+    const quoteRef = quoteRefOf(row)
     const profile = direction === 'inbound' ? profiles.get(row.senderId) : null
     const privateScope = profile?.friend && latest.get(row.senderId)?.kind === 'direct'
     const directRecipient = privateScope ? { id: row.senderId, kind: 'direct',
@@ -251,6 +273,8 @@ export async function consoleConversation({ client, directory, ledgerPath, threa
     return {
       id: row.id, at, direction, text: mediaKind === 'sticker' ? '[表情]' : savedText(row),
       ...(mediaKind ? { media: { kind: mediaKind } } : {}),
+      ...(quote ? { quote } : {}),
+      ...(quoteRef ? { quote_ref: quoteRef } : {}),
       author: direction === 'inbound' ? 'contact' : authors.get(row.id) || 'outbound',
       speaker: profile?.speaker || null,
       ...(directRecipient ? { direct_recipient: directRecipient } : {}),

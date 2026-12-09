@@ -915,6 +915,30 @@ async function handleSend({ body, config, client, directory, switches, logger, i
     return !switches.autoSendReply
   }
   const requireManualScope = checkSwitches()
+  let quote = null
+  if (body.quote != null) {
+    if (!manual || image) throw new HttpError(400, 'quote is only supported for manual text sends')
+    const rawQuote = body.quote
+    const messageId = typeof rawQuote?.message_id === 'string' ? rawQuote.message_id.trim() : ''
+    const serverId = typeof rawQuote?.server_id === 'string' ? rawQuote.server_id.trim() : ''
+    if (!messageId || messageId.length > 512 || !/^[1-9][0-9]*$/.test(serverId)) {
+      throw new HttpError(400, 'invalid quote reference')
+    }
+    if (typeof client.getMessage === 'function') {
+      let targetMsg
+      try {
+        targetMsg = await client.getMessage(messageId, { signal: AbortSignal.timeout(3000) })
+      } catch {
+        throw new HttpError(404, 'quoted message was not found')
+      }
+      if (!targetMsg || targetMsg.threadId !== resolved.threadId || targetMsg.recall ||
+          (client.accountId && targetMsg.accountId && targetMsg.accountId !== client.accountId) ||
+          String(targetMsg.serverId || '') !== serverId) {
+        throw new HttpError(409, 'quoted message does not match target conversation')
+      }
+    }
+    quote = { messageId, serverId }
+  }
   let intent
   try {
     intent = image
@@ -922,6 +946,7 @@ async function handleSend({ body, config, client, directory, switches, logger, i
         timeoutMs: config.sendWaitTimeoutMs, checkSwitches })
       : await client.sendText({
         threadId: resolved.threadId, text, idempotencyKey, manual, requireManualScope,
+        ...(quote ? { quote } : {}),
         ...(incomingReply ? { incomingReply, legacyManagedGroupReply } : {}),
         ...(!manual && body.native_reply_source ? { replySource: body.native_reply_source } : {}),
       })

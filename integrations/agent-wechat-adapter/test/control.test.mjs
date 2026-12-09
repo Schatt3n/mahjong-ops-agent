@@ -1607,3 +1607,52 @@ test('缺少原生图片上传接口时明确返回不支持，且不会提交�
     assert.deepEqual(paths, ['/v1/accounts/acc/sends/by-idempotency-key', '/v1/accounts/acc/uploads'])
   })
 })
+
+test('手动文字发送支持同会话引用并拒绝跨会话伪造引用', async () => {
+  const sent = []
+  const clientOverrides = {
+    accountId: 'acc',
+    getMessage: async id => {
+      if (id === 'msg_same_thread') {
+        return { id, accountId: 'acc', threadId: 'wxid_li', serverId: '9001', recall: null }
+      }
+      return { id, accountId: 'acc', threadId: 'wxid_other', serverId: '9002', recall: null }
+    },
+    sendText: async req => {
+      sent.push(req)
+      return { id: 'send-q-1' }
+    },
+    waitForSend: async () => ({ id: 'send-q-1', state: 'accepted', serverId: '9003', localId: '101' }),
+  }
+  await withServer({
+    switches: { sendChannelEnabled: true, autoSendReply: true },
+    clientOverrides,
+  }, async ({ call }) => {
+    const ok = await call('/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        to: '李姐',
+        target_type: 'contact',
+        text: '好的收到',
+        quote: { message_id: 'msg_same_thread', server_id: '9001' },
+      }),
+    })
+    assert.equal(ok.status, 200)
+    assert.equal(ok.body.ok, true)
+    assert.deepEqual(sent[0].quote, { messageId: 'msg_same_thread', serverId: '9001' })
+
+    const crossThread = await call('/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        to: '李姐',
+        target_type: 'contact',
+        text: '越权引用',
+        quote: { message_id: 'msg_other_thread', server_id: '9002' },
+      }),
+    })
+    assert.equal(crossThread.status, 409)
+    assert.equal(sent.length, 1)
+  })
+})

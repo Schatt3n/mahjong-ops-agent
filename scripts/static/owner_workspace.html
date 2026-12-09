@@ -240,6 +240,10 @@
           <div class="owner-message">
             <label class="wechat-label" for="wechatText">消息正文</label>
             <div class="wechat-compose-field">
+              <div id="wechatQuoteDraft" class="wechat-quote-draft" hidden>
+                <span id="wechatQuoteDraftText" class="wechat-quote-draft-text"></span>
+                <button id="wechatQuoteDraftClear" class="secondary" type="button" onclick="clearWechatQuoteDraft()">取消引用</button>
+              </div>
               <div id="wechatImageDraft" class="wechat-image-draft" hidden>
                 <button id="wechatImageDraftOpen" class="wechat-image-draft-open" type="button" aria-haspopup="dialog"
                     aria-label="预览待发送图片" aria-controls="wechatMediaViewer" title="点击预览" onclick="openWechatImageDraft()">
