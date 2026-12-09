@@ -336,8 +336,8 @@ function addWechatQuoteAction(info, message, conversation){
   if(!conversation || !message?.quote_ref?.message_id || !message?.quote_ref?.server_id) return;
   const button = document.createElement('button');
   button.type = 'button';
-  button.className = 'wechat-inline-action';
-  button.textContent = '引用回复';
+  button.className = 'secondary wechat-private-action';
+  button.textContent = '引用';
   button.onclick = () => selectWechatQuote(conversation, message);
   info.append(button);
 }
