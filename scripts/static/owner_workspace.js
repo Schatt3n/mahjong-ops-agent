@@ -20,6 +20,18 @@ let wechatHistoryRequest = null, wechatHistoryItems = [], wechatHistoryCursor = 
 let wechatMediaRequest = null, wechatMediaObjectUrl = null;
 let handoffRefreshGeneration = 0, handoffSignature = '';
 const pendingHandoffClaims = new Set();
+const wechatFriends = {scope:'', send:false, accept:false, sendEnabled:false, gateRevision:0, busy:false,
+  search:null, detail:null, cursor:null, receipt:undefined};
+const wechatFriendReceiptKey = 'mahjong.owner.wechat-friend-receipt';
+let wechatFriendDraftSource = null, wechatFriendDraftRows = [], wechatFriendDraftRevision = 0;
+let wechatFriendDraftListBusy = false;
+let wechatGroupMemberRoom = null, wechatGroupMemberRoster = null;
+const pendingWechatFriendDraftActions = new Set();
+const wechatFriendDraftStates = {
+  awaiting_confirmation:'待确认', submitting:'正在提交', pending:'微信正在处理',
+  failed:'发送失败', unknown:'结果待核对', succeeded:'好友申请已发出', expired:'草稿已过期',
+};
+const recoverableWechatFriendDraftStates = new Set(['submitting','pending','unknown']);
 
 function wechatRecipientKey(recipient){
   return recipient ? JSON.stringify([recipient.kind,recipient.id,recipient.agent_wechat_account,recipient.agent_wechat_revision]) : '';
@@ -91,6 +103,8 @@ function clearWechatHistory(){
   wechatHistoryRefresh.hidden = true;
   wechatHistoryOlder.hidden = true;
   wechatHistoryStatus.textContent = '选择会话后查看聊天记录。';
+  clearWechatFriendDraftSource();
+  setWechatGroupMemberRoom();
 }
 
 // 只有服务端核实的群消息作者才能作为精确私聊目标，旧消息按钮随当前群聊失效。
@@ -108,6 +122,24 @@ function addWechatPrivateAction(info,row,message,conversation){
   button.onclick = () => {
     if(row.parentNode !== wechatHistoryList || wechatRecipientKey(selectedWechatRecipient) !== groupKey) return;
     selectWechatRecipient({id:recipient.id,kind:'direct',displayName:name});
+  };
+  info.append(button);
+}
+
+// 草稿只能从工作台已授权且当前显示的那条群消息开始。已有可私聊好友沿用原入口。
+function addWechatFriendDraftAction(info,row,message,conversation){
+  if(conversation?.kind !== 'group' || message.direction !== 'inbound' || message.author !== 'contact' ||
+      message.direct_recipient || message.friend_draft_available !== true) return;
+  const groupKey = wechatRecipientKey(conversation);
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'secondary wechat-private-action';
+  button.textContent = '拟好友申请';
+  if(message.speaker) button.setAttribute('aria-label',`为${message.speaker}拟好友申请`);
+  button.onclick = () => {
+    if(row.parentNode !== wechatHistoryList || wechatRecipientKey(selectedWechatRecipient) !== groupKey) return;
+    openWechatFriendDraftComposer({groupKey,room_id:conversation.id,message_id:message.id},
+      message.speaker ? `群消息发送者：${message.speaker}` : '群消息发送者');
   };
   info.append(button);
 }
@@ -243,6 +275,7 @@ function renderWechatHistory(items, older){
     info.className = 'wechat-message-meta';
     info.textContent = [author || message.speaker || '对方',formatWechatTime(message.at)].filter(Boolean).join(' · ');
     addWechatPrivateAction(info,row,message,conversation);
+    addWechatFriendDraftAction(info,row,message,conversation);
     const body = document.createElement('p');
     body.className = 'wechat-message-body';
     body.textContent = message.text;
@@ -278,6 +311,8 @@ async function loadWechatConversation({older = false,quiet = false} = {}){
       wechatHistoryCursor = null;
       wechatHistoryExpanded = false;
       wechatHistoryList.replaceChildren();
+      clearWechatFriendDraftSource();
+      setWechatGroupMemberRoom();
       wechatHistoryOlder.hidden = true;
       wechatHistoryStatus.textContent = '当前没有可查看的聊天记录。';
       return;
@@ -289,6 +324,8 @@ async function loadWechatConversation({older = false,quiet = false} = {}){
     const items = [...unique.values()].sort((a,b) => Date.parse(a.at) - Date.parse(b.at));
     if(JSON.stringify(items) !== JSON.stringify(wechatHistoryItems)) renderWechatHistory(items,older);
     wechatHistoryItems = items;
+    setWechatGroupMemberRoom(recipient);
+    if(wechatFriendDraftSource && !currentWechatFriendDraftSource(wechatFriendDraftSource)) clearWechatFriendDraftSource();
     wechatHistoryExpanded = older;
     wechatHistoryCursor = data.nextCursor || null;
     wechatHistoryOlder.hidden = !wechatHistoryCursor;
@@ -970,6 +1007,15 @@ function renderWechatChannelState(update){
     status.push('当前未启用私聊白名单。未单独授权的手动发送也需要开启自动外发。');
   }
   wechatChannelStatus.textContent = status.join(' · ');
+  if(wechatFriends.scope && typeof update.send_channel_enabled === 'boolean'){
+    const revision = ++wechatFriends.gateRevision;
+    if(!update.send_channel_enabled){
+      wechatFriends.sendEnabled = false;
+      renderWechatFriendControls();
+    }else if(!wechatFriends.sendEnabled){
+      void refreshWechatFriendSendGate(revision,wechatFriends.scope);
+    }
+  }
 }
 async function loadWechatChannelStatus(){
   if(wechatSwitchBusy) return;
@@ -1091,6 +1137,660 @@ ${image ? '发送这张图片' : text}`)) return;
     wechatSendBusy = false;
     updateWechatSendControl();
   }
+}
+
+// 只有工作台成功读取当前授权群聊后，才开放该群的成员列表。
+function setWechatGroupMemberRoom(conversation){
+  const toggle = globalThis.wechatGroupMembersToggle;
+  if(!toggle) return;
+  const room = conversation?.kind === 'group'
+    ? {groupKey:wechatRecipientKey(conversation),room_id:conversation.id} : null;
+  if(room?.groupKey !== wechatGroupMemberRoom?.groupKey){
+    closeWechatGroupMembers();
+    wechatGroupMemberRoom = room;
+  }
+  toggle.hidden = !room;
+}
+
+// 关闭时清除游标与成员引用，已打开的群消息草稿可以继续编辑。
+function closeWechatGroupMembers(){
+  const roster = wechatGroupMemberRoster;
+  if(!roster) return;
+  roster.request?.abort();
+  resetWechatGroupMembers(roster);
+  wechatGroupMemberRoster = null;
+  wechatGroupMembers.hidden = true;
+  wechatGroupMembersToggle.setAttribute('aria-expanded','false');
+}
+
+// 更换列表作用域或刷新时，旧成员按钮和草稿来源同时失效。
+function resetWechatGroupMembers(roster){
+  roster.scope = '';
+  roster.cursor = null;
+  roster.members.clear();
+  wechatGroupMemberItems.replaceChildren();
+  wechatGroupMemberMore.hidden = true;
+  if(wechatFriendDraftSource?.roster === roster) clearWechatFriendDraftSource();
+}
+
+// 按需读取成员能力，避免每次切换会话都读取完整群名单。
+function toggleWechatGroupMembers(){
+  if(wechatGroupMemberRoster){
+    closeWechatGroupMembers();
+    return;
+  }
+  const room = wechatGroupMemberRoom;
+  if(!room || room.groupKey !== wechatRecipientKey(selectedWechatRecipient)) return;
+  wechatGroupMemberRoster = {...room,scope:'',cursor:null,members:new Map()};
+  wechatGroupMembers.hidden = false;
+  wechatGroupMembersToggle.setAttribute('aria-expanded','true');
+  return loadWechatGroupMembers();
+}
+
+// 显示适配器投影的昵称与脱敏标识，操作引用只保留在内存及提交参数中。
+function addWechatGroupMember(roster,member){
+  if(typeof member?.member_ref !== 'string' || !member.member_ref || typeof member.display_name !== 'string' ||
+      typeof member.display_id !== 'string' || !member.display_id || roster.members.has(member.member_ref)) return;
+  roster.members.set(member.member_ref,member);
+  const row = document.createElement('li');
+  const button = document.createElement('button');
+  const label = document.createElement('span');
+  button.type = 'button';
+  button.textContent = member.display_name || '群成员';
+  label.textContent = member.display_id;
+  button.append(label);
+  button.onclick = () => {
+    if(wechatGroupMemberRoster !== roster || roster.members.get(member.member_ref) !== member ||
+        roster.groupKey !== wechatRecipientKey(selectedWechatRecipient)) return;
+    const {groupKey,room_id} = roster;
+    openWechatFriendDraftComposer({groupKey,room_id,member_ref:member.member_ref,roster},
+      `群成员：${member.display_name || '群成员'} · ${member.display_id}`);
+  };
+  row.append(button);
+  wechatGroupMemberItems.append(row);
+}
+
+// 每页都固定到打开名单时的群和账号。迟到回执、越权和换账号均不能重用旧成员。
+async function loadWechatGroupMembers(more = false){
+  const roster = wechatGroupMemberRoster;
+  if(!roster || roster.request || more && !roster.cursor ||
+      roster.groupKey !== wechatRecipientKey(selectedWechatRecipient)) return;
+  if(!more) resetWechatGroupMembers(roster);
+  const cursor = roster.cursor;
+  const request = new AbortController();
+  roster.request = request;
+  wechatGroupMemberRefresh.disabled = wechatGroupMemberMore.disabled = true;
+  wechatGroupMemberStatus.textContent = '正在读取群成员。';
+  const current = () => roster === wechatGroupMemberRoster && !request.signal.aborted;
+  try{
+    if(!more){
+      const data = await requestWechatFriend({action:'capabilities'},request.signal);
+      if(!current()) return;
+      if(data.capabilities?.group_members !== true || !data.scope){
+        wechatGroupMemberStatus.textContent = '当前微信通道暂不支持读取群成员。';
+        return;
+      }
+      roster.scope = data.scope;
+    }
+    const payload = {action:'list_group_members',scope:roster.scope,room_id:roster.room_id,...(cursor ? {cursor} : {})};
+    const {items,next_cursor} = await requestWechatFriend(payload,request.signal);
+    if(!current()) return;
+    if(!Array.isArray(items)) throw new Error('暂时无法读取群成员。');
+    for(const member of items) addWechatGroupMember(roster,member);
+    roster.cursor = typeof next_cursor === 'string' && next_cursor !== cursor ? next_cursor : null;
+    wechatGroupMemberMore.hidden = !roster.cursor;
+    wechatGroupMemberStatus.textContent = roster.members.size ? '' : '暂无可选的群成员。';
+  }catch(error){
+    if(!current()) return;
+    if(error.code === 'friend_scope_mismatch' || [401,403,404].includes(error.httpStatus)){
+      resetWechatGroupMembers(roster);
+    }
+    wechatGroupMemberStatus.textContent = error.httpStatus || error.code ? error.message : '暂时无法读取群成员。';
+  }finally{
+    if(current()){
+      roster.request = null;
+      wechatGroupMemberRefresh.disabled = wechatGroupMemberMore.disabled = false;
+    }
+  }
+}
+
+// 群消息和名单入口共用老板私下说明，与确定的收件来源一起交给后端。
+function openWechatFriendDraftComposer(source,label){
+  wechatFriendDraftSource = source;
+  wechatFriendDraftTarget.textContent = label;
+  wechatFriendDraftComposer.hidden = false;
+  wechatFriendDraftInstruction.value = '';
+  wechatFriendDraftInstruction.disabled = false;
+  wechatFriendDraftPrepare.disabled = false;
+  wechatFriendDraftComposerStatus.textContent = '';
+  wechatFriendDraftInstruction.focus();
+}
+
+// 草稿来源随当前群和当前消息或名单变化，老板的私下说明留在当前编辑框。
+function currentWechatFriendDraftSource(source){
+  if(wechatFriendDraftSource !== source || wechatRecipientKey(selectedWechatRecipient) !== source.groupKey) return false;
+  if(source.member_ref) return wechatGroupMemberRoster === source.roster && source.roster.members.has(source.member_ref);
+  return wechatHistoryItems.some(item => item.id === source.message_id && item.friend_draft_available === true &&
+    !item.direct_recipient && item.direction === 'inbound' && item.author === 'contact');
+}
+
+// 换群、取消或失去消息权限时销毁编辑框和该消息的临时来源。
+function clearWechatFriendDraftSource(){
+  if(!wechatFriendDraftSource) return;
+  wechatFriendDraftSource = null;
+  wechatFriendDraftComposer.hidden = true;
+  wechatFriendDraftInstruction.value = '';
+  wechatFriendDraftComposerStatus.textContent = '';
+}
+
+// 当前接口只接收工作台动作。会话正文、上游账号字段和模型选择均不加入请求。
+async function postWechatFriendDraft(payload){
+  const response = await fetch('/api/wechat/friend-drafts',{
+    method:'POST',cache:'no-store',redirect:'error',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)
+  });
+  return {response,data:await response.json()};
+}
+
+// 只提交一种来源引用。重复查看同一准备结果时沿用该请求编号。
+async function prepareWechatFriendDraft(event){
+  event.preventDefault();
+  const source = wechatFriendDraftSource;
+  if(!source || source.busy || !currentWechatFriendDraftSource(source)) return;
+  const instruction = wechatFriendDraftInstruction.value.trim();
+  if(!instruction) return;
+  if(source.instruction !== instruction){
+    source.instruction = instruction;
+    source.request_id = createMessageId();
+  }
+  const {room_id,message_id,member_ref,request_id} = source;
+  const binding = member_ref ? {member_ref} : {message_id};
+  source.busy = true;
+  wechatFriendDraftPrepare.disabled = true;
+  wechatFriendDraftInstruction.disabled = true;
+  wechatFriendDraftComposerStatus.textContent = '正在生成好友申请草稿。';
+  try{
+    const {response,data} = await postWechatFriendDraft({action:'prepare',room_id,...binding,instruction,request_id});
+    if(!response.ok || data.ok !== true || !validWechatFriendDraft(data.draft)){
+      if(wechatFriendDraftSource === source){
+        if(source.roster && data.error === 'friend_scope_mismatch'){
+          resetWechatGroupMembers(source.roster);
+          wechatGroupMemberStatus.textContent = '微信账号已变更，请刷新群成员后再选择。';
+        }else{
+          wechatFriendDraftComposerStatus.textContent = wechatError(data,response.status);
+        }
+      }
+      return;
+    }
+    // 换群或取消后，持久记录由当前账号的草稿列表重新读取，旧请求不抢回页面焦点。
+    if(wechatFriendDraftSource !== source){
+      if(wechatFriendDrafts.open) void loadWechatFriendDrafts();
+      return;
+    }
+    updateWechatFriendDraft(data.draft);
+    clearWechatFriendDraftSource();
+    wechatFriendDrafts.open = true;
+    wechatFriendDraftListStatus.textContent = '';
+    renderWechatFriendDrafts(data.draft.draft_id);
+  }catch{
+    if(wechatFriendDraftSource === source){
+      wechatFriendDraftComposerStatus.textContent = '生成结果待确认。请先在好友申请草稿中查看。';
+    }
+  }finally{
+    source.busy = false;
+    if(wechatFriendDraftSource === source){
+      wechatFriendDraftPrepare.disabled = false;
+      wechatFriendDraftInstruction.disabled = false;
+    }
+  }
+}
+
+// 审批卡只展示后端持久化的目标和原样文案，按钮动作使用精确草稿编号。
+function validWechatFriendDraft(draft){
+  return draft && typeof draft.draft_id === 'string' && draft.draft_id &&
+    typeof draft.display_name === 'string' && typeof draft.greeting === 'string' &&
+    Object.hasOwn(wechatFriendDraftStates,draft.state);
+}
+
+// 一次更新使已经发出的旧列表读取失效，避免请求回执被较旧的待确认状态覆盖。
+function updateWechatFriendDraft(draft){
+  ++wechatFriendDraftRevision;
+  wechatFriendDraftRows = [draft,...wechatFriendDraftRows.filter(row => row.draft_id !== draft.draft_id)];
+}
+
+// 结果不明确时卡片只提供查询。确认按钮本身就是老板对当前文本和目标的批准。
+function renderWechatFriendDrafts(focusId){
+  wechatFriendDraftItems.replaceChildren();
+  for(const draft of wechatFriendDraftRows){
+    const card = document.createElement('article');
+    card.className = 'wechat-friend-card wechat-friend-draft-card';
+    const target = document.createElement('strong');
+    target.textContent = draft.display_name;
+    target.tabIndex = -1;
+    const greeting = document.createElement('p');
+    greeting.textContent = draft.greeting || '验证消息留空';
+    const state = document.createElement('p');
+    state.className = 'status';
+    const expires = draft.state === 'awaiting_confirmation' ? formatWechatTime(draft.expires_at) : '';
+    state.textContent = [wechatFriendDraftStates[draft.state],expires && `有效至 ${expires}`,draft.display_id]
+      .filter(Boolean).join(' · ');
+    card.append(target,greeting,state);
+    const canApprove = draft.state === 'awaiting_confirmation';
+    if(canApprove || recoverableWechatFriendDraftStates.has(draft.state)){
+      const actions = document.createElement('div');
+      actions.className = 'wechat-actions';
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = canApprove ? '' : 'secondary';
+      button.textContent = canApprove ? '确认发送申请' : '查询结果';
+      button.disabled = pendingWechatFriendDraftActions.has(draft.draft_id);
+      button.onclick = () => changeWechatFriendDraft(draft,canApprove ? 'approve' : 'status');
+      actions.append(button);
+      card.append(actions);
+    }
+    wechatFriendDraftItems.append(card);
+    if(draft.draft_id === focusId) target.focus();
+  }
+}
+
+// 打开草稿区后从 Runtime 读取持久记录，普通刷新不撤销仍待核对的发送。
+async function loadWechatFriendDrafts(){
+  if(wechatFriendDraftListBusy) return;
+  const revision = wechatFriendDraftRevision;
+  wechatFriendDraftListBusy = true;
+  wechatFriendDraftReload.disabled = true;
+  wechatFriendDraftListStatus.textContent = '正在读取好友申请草稿。';
+  try{
+    const response = await fetch('/api/wechat/friend-drafts',{cache:'no-store',redirect:'error'});
+    const data = await response.json();
+    if(revision !== wechatFriendDraftRevision) return;
+    if(!response.ok && ([401,403,404].includes(response.status) || data.error === 'friend_unsupported')){
+      wechatFriendDraftRows = [];
+      renderWechatFriendDrafts();
+    }
+    if(!response.ok || data.ok !== true || !Array.isArray(data.items)) throw new Error(wechatError(data,response.status));
+    const previous = new Map(wechatFriendDraftRows.map(draft => [draft.draft_id,draft]));
+    wechatFriendDraftRows = data.items.filter(validWechatFriendDraft).map(draft => {
+      const local = previous.get(draft.draft_id);
+      return draft.state === 'awaiting_confirmation' && recoverableWechatFriendDraftStates.has(local?.state) ? local : draft;
+    });
+    renderWechatFriendDrafts();
+    wechatFriendDraftListStatus.textContent = wechatFriendDraftRows.length ? '' : '暂无好友申请草稿。';
+  }catch(error){
+    if(revision === wechatFriendDraftRevision) wechatFriendDraftListStatus.textContent = error.message;
+  }finally{
+    wechatFriendDraftListBusy = false;
+    wechatFriendDraftReload.disabled = false;
+  }
+}
+
+// 发送前固定到当前草稿记录。断连或结果不明时留在原编号上，下一次操作只可查询。
+async function changeWechatFriendDraft(draft,action){
+  const {draft_id} = draft;
+  if(pendingWechatFriendDraftActions.has(draft_id) || !wechatFriendDraftRows.includes(draft)) return;
+  const approving = action === 'approve';
+  if(approving ? draft.state !== 'awaiting_confirmation' : !recoverableWechatFriendDraftStates.has(draft.state)) return;
+  pendingWechatFriendDraftActions.add(draft_id);
+  if(approving) updateWechatFriendDraft({...draft,state:'submitting'});
+  renderWechatFriendDrafts();
+  const payload = {action,draft_id,...(approving ? {confirmed:true} : {})};
+  try{
+    const {response,data} = await postWechatFriendDraft(payload);
+    if(!validWechatFriendDraft(data.draft) || data.draft.draft_id !== draft_id){
+      throw new Error(response.ok ? '草稿回执待核对。' : wechatError(data,response.status));
+    }
+    updateWechatFriendDraft(data.draft);
+    wechatFriendDraftListStatus.textContent = response.ok && data.ok === true ? '' : wechatError(data,response.status);
+  }catch(error){
+    if(approving) updateWechatFriendDraft({...draft,state:'unknown'});
+    wechatFriendDraftListStatus.textContent = error.message || '操作结果待确认。请查询原草稿。';
+  }finally{
+    pendingWechatFriendDraftActions.delete(draft_id);
+    renderWechatFriendDrafts();
+  }
+}
+
+// 工作台只调用通道合同。转发失败或回执缺失时保留原操作编号用于读回。
+async function requestWechatFriend(payload,signal){
+  const response = await fetch('/api/wechat/friend-requests',{
+    method:'POST',cache:'no-store',redirect:'error',signal,
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)
+  });
+  const data = await response.json();
+  if(!response.ok || data.ok !== true){
+    const error = new Error(wechatError(data,response.status));
+    error.httpStatus = response.status;
+    error.code = data.error;
+    throw error;
+  }
+  if(payload.scope && payload.scope !== data.scope){
+    const error = new Error('微信通道或账号已变化。');
+    error.code = 'friend_scope_mismatch';
+    throw error;
+  }
+  return data;
+}
+
+// 普通发送开关只负责立即暂停。重新启用须由同账号的好友能力确认，避免只读演练误开。
+async function refreshWechatFriendSendGate(revision,scope){
+  try{
+    const data = await requestWechatFriend({action:'capabilities'});
+    if(wechatFriends.gateRevision !== revision || wechatFriends.scope !== scope) return;
+    if(data.scope !== scope){
+      wechatFriends.send = wechatFriends.accept = false;
+      bindWechatFriendScope(typeof data.scope === 'string' ? data.scope : '');
+      wechatFriendPanelStatus.textContent = '微信通道或账号已变化，请刷新好友申请。';
+    }
+    wechatFriends.sendEnabled = data.scope === scope && data.capabilities?.send === true && data.send_enabled === true;
+    renderWechatFriendControls();
+  }catch{
+    // 失败时维持关闭，老板仍可主动刷新好友申请。
+  }
+}
+
+// 待核对的写操作只存通道范围和查询凭证，招呼语与好友资料仅留在当前页面内存。
+function rememberWechatFriendReceipt(receipt){
+  wechatFriends.receipt = receipt;
+  try{
+    if(receipt && wechatFriendNeedsStatus(receipt)){
+      const {scope,request_id,action,state,friend_confirmed} = receipt;
+      sessionStorage.setItem(wechatFriendReceiptKey,JSON.stringify({scope,request_id,action,state,friend_confirmed}));
+    }else{
+      sessionStorage.removeItem(wechatFriendReceiptKey);
+    }
+  }catch{
+    // 禁用浏览器存储时，本页仍保留待核对的回执。
+  }
+}
+
+// 重新打开页面时仅恢复必要回执，任何恢复都只允许查询操作状态。
+function restoreWechatFriendReceipt(){
+  if(wechatFriends.receipt !== undefined) return;
+  wechatFriends.receipt = null;
+  try{
+    const receipt = JSON.parse(sessionStorage.getItem(wechatFriendReceiptKey));
+    if(receipt && typeof receipt.scope === 'string' &&
+        /^friend_[a-f0-9-]{36}$/u.test(receipt.request_id) &&
+        ['send','accept'].includes(receipt.action) &&
+        ['pending','unknown','succeeded'].includes(receipt.state) && wechatFriendNeedsStatus(receipt)){
+      wechatFriends.receipt = receipt;
+    }
+  }catch{
+    // 过期或无法读取的浏览器数据不作为一次新操作。
+  }
+}
+
+// 未完成的回执保留查询机会，等待核实结果、关系同步或老板手动关闭。
+function wechatFriendNeedsStatus(receipt){
+  return ['pending','unknown'].includes(receipt.state) ||
+    receipt.action === 'accept' && receipt.state === 'succeeded' && receipt.friend_confirmed !== true;
+}
+
+// 通道能力、发送总闸与确认后的回执约束分别控制按钮。
+function renderWechatFriendControls(){
+  const {busy,send,accept,sendEnabled,search,detail,scope,receipt} = wechatFriends;
+  const canCheck = receipt && wechatFriendNeedsStatus(receipt);
+  wechatFriendSendPanel.hidden = !send;
+  wechatFriendSendGate.hidden = sendEnabled;
+  wechatFriendInboxPanel.hidden = !accept;
+  wechatFriendSearchButton.disabled = busy;
+  wechatFriendInboxRefresh.disabled = busy;
+  wechatFriendMore.disabled = busy;
+  wechatFriendReload.disabled = busy;
+  wechatFriendSend.disabled = busy || canCheck || !send || !sendEnabled || !search?.recipient_ref;
+  wechatFriendAccept.disabled = busy || canCheck || !accept || !detail?.actionable || !detail?.version;
+  wechatFriendStatus.hidden = !canCheck;
+  wechatFriendStatus.disabled = busy || scope !== receipt?.scope;
+  wechatFriendDismiss.hidden = !canCheck;
+  wechatFriendDismiss.disabled = busy;
+  wechatFriendReceipt.textContent = receipt ? wechatFriendReceiptText(receipt,scope) : '';
+}
+
+// 已受理和好友关系同步是不同事实，成功提示只显示回执确认的阶段。
+function wechatFriendReceiptText(receipt,scope){
+  if(receipt.scope !== scope) return '此回执属于另一个微信通道或账号。切回原账号后可查询。';
+  if(receipt.state === 'pending') return '微信正在处理。请查询操作结果。';
+  if(receipt.state === 'unknown') return '操作结果待核对。请查询原操作，或在微信中核对。';
+  if(receipt.state === 'failed') return receipt.error || '本次申请操作失败。';
+  if(receipt.action === 'send') return '好友申请已发出，等待对方通过。';
+  return receipt.friend_confirmed === true ? '已通过申请，好友关系已同步。'
+    : '已通过申请，好友关系待同步。请查询或关闭回执后再处理下一条。';
+}
+
+// 输入变化即撤销此前查找结果，避免把已有验证消息用到新目标。
+function clearWechatFriendSearch(){
+  wechatFriends.search = null;
+  wechatFriendSearchCard.hidden = true;
+  wechatFriendSearchStatus.textContent = '';
+  wechatFriendGreeting.value = '';
+  renderWechatFriendControls();
+}
+
+// 切换通道或账号立即清除旧引用和展示资料，原操作回执仍属于原账号。
+function bindWechatFriendScope(scope){
+  if(scope === wechatFriends.scope) return;
+  if(wechatGroupMemberRoster?.scope && wechatGroupMemberRoster.scope !== scope) setWechatGroupMemberRoom();
+  wechatFriends.scope = scope;
+  wechatFriends.sendEnabled = false;
+  wechatFriends.detail = null;
+  wechatFriendDetail.hidden = true;
+  wechatFriendInbox.replaceChildren();
+  wechatFriends.cursor = null;
+  wechatFriendMore.hidden = true;
+  wechatFriendInboxStatus.textContent = '';
+  clearWechatFriendSearch();
+}
+
+// 打开面板或主动刷新时读取能力，应用更新后加载当前账号的待处理申请。
+async function loadWechatFriendCapabilities(){
+  if(wechatFriends.busy) return;
+  restoreWechatFriendReceipt();
+  const gateRevision = ++wechatFriends.gateRevision;
+  wechatFriends.busy = true;
+  renderWechatFriendControls();
+  wechatFriendPanelStatus.textContent = '正在读取好友申请能力。';
+  try{
+    const data = await requestWechatFriend({action:'capabilities'});
+    const scope = typeof data.scope === 'string' ? data.scope : '';
+    bindWechatFriendScope(scope);
+    wechatFriends.send = Boolean(scope) && data.capabilities?.send === true;
+    wechatFriends.accept = Boolean(scope) && data.capabilities?.accept === true;
+    if(wechatFriends.gateRevision === gateRevision) wechatFriends.sendEnabled = data.send_enabled === true;
+    wechatFriendPanelStatus.textContent = wechatFriends.send || wechatFriends.accept
+      ? '' : '当前微信通道未提供好友申请操作。';
+  }catch(error){
+    wechatFriends.send = wechatFriends.accept = false;
+    wechatFriendPanelStatus.textContent = error.message || '暂时无法读取微信通道。';
+  }finally{
+    wechatFriends.busy = false;
+    renderWechatFriendControls();
+  }
+  if(wechatFriends.accept) await loadWechatFriendInbox();
+}
+
+// 搜索返回后仍需匹配当前查询，明确展示查找时使用的精确微信号。
+async function searchWechatFriend(event){
+  event.preventDefault();
+  if(wechatFriends.busy || !wechatFriends.send) return;
+  const query = wechatFriendQuery.value.trim();
+  if(!query || /\s/u.test(query)){
+    wechatFriendSearchStatus.textContent = '请输入一个完整的微信号。';
+    return;
+  }
+  clearWechatFriendSearch();
+  const scope = wechatFriends.scope;
+  wechatFriends.busy = true;
+  renderWechatFriendControls();
+  wechatFriendSearchStatus.textContent = '正在查找。';
+  try{
+    const {item} = await requestWechatFriend({action:'search',scope,query});
+    if(wechatFriends.scope !== scope || wechatFriendQuery.value.trim() !== query) return;
+    if(!item){
+      wechatFriendSearchStatus.textContent = '未找到这个微信号。';
+      return;
+    }
+    wechatFriends.search = {...item,query};
+    wechatFriendSearchTarget.textContent = item.display_name && item.display_name !== query
+      ? `${item.display_name}（${query}）` : query;
+    wechatFriendSearchCard.hidden = !item.recipient_ref;
+    wechatFriendSearchStatus.textContent = item.recipient_ref ? '' : '找到此人，当前无法发起申请。';
+  }catch(error){
+    if(wechatFriends.scope === scope && wechatFriendQuery.value.trim() === query){
+      wechatFriendSearchStatus.textContent = error.message;
+    }
+  }finally{
+    wechatFriends.busy = false;
+    renderWechatFriendControls();
+  }
+}
+
+// 收到的申请使用同一账号游标分页，刷新时关闭旧详情，确保重新选择精确申请。
+async function loadWechatFriendInbox(older = false){
+  if(wechatFriends.busy || !wechatFriends.accept || older && !wechatFriends.cursor) return;
+  if(!older){
+    wechatFriends.detail = null;
+    wechatFriendDetail.hidden = true;
+    wechatFriendInbox.replaceChildren();
+    wechatFriends.cursor = null;
+    wechatFriendMore.hidden = true;
+  }
+  const {scope,cursor} = wechatFriends;
+  wechatFriends.busy = true;
+  renderWechatFriendControls();
+  wechatFriendInboxStatus.textContent = '正在读取申请。';
+  try{
+    const {items,next_cursor} = await requestWechatFriend({action:'list',scope,
+      ...(cursor ? {cursor} : {})});
+    if(wechatFriends.scope !== scope) return;
+    for(const item of items){
+      const row = document.createElement('li');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = wechatFriendApplicantLabel(item);
+      button.onclick = () => readWechatFriendDetail(item.request_ref);
+      row.append(button);
+      wechatFriendInbox.append(row);
+    }
+    wechatFriends.cursor = next_cursor || null;
+    wechatFriendMore.hidden = !wechatFriends.cursor;
+    wechatFriendInboxStatus.textContent = wechatFriendInbox.childElementCount ? '' : '暂无收到的好友申请。';
+  }catch(error){
+    if(wechatFriends.scope === scope) wechatFriendInboxStatus.textContent = error.message;
+  }finally{
+    wechatFriends.busy = false;
+    renderWechatFriendControls();
+  }
+}
+
+// 同名申请显示适配器确认的识别信息，不把操作引用当作联系人名称。
+function wechatFriendApplicantLabel(item){
+  const time = item.updated_at || item.received_at;
+  return [item.display_name || '微信好友申请',item.display_id,formatWechatTime(time)].filter(Boolean).join(' · ');
+}
+
+// 读取详情后用当前申请版本确认，通过时不能复用旧版本或其他申请的信息。
+async function readWechatFriendDetail(request_ref){
+  if(wechatFriends.busy || !wechatFriends.accept) return;
+  const scope = wechatFriends.scope;
+  wechatFriends.busy = true;
+  wechatFriends.detail = null;
+  wechatFriendDetail.hidden = true;
+  renderWechatFriendControls();
+  wechatFriendInboxStatus.textContent = '正在读取申请详情。';
+  try{
+    const {item} = await requestWechatFriend({action:'get',scope,request_ref});
+    if(wechatFriends.scope !== scope) return;
+    if(item?.request_ref !== request_ref) throw new Error('申请详情与所选记录不一致。');
+    wechatFriends.detail = item;
+    wechatFriendApplicant.textContent = wechatFriendApplicantLabel(item);
+    wechatFriendVerification.textContent = item.message || '未填写验证消息。';
+    wechatFriendDetail.hidden = false;
+    wechatFriendInboxStatus.textContent = item.actionable ? '' : '这条申请当前不可通过。';
+  }catch(error){
+    if(wechatFriends.scope === scope) wechatFriendInboxStatus.textContent = error.message;
+  }finally{
+    wechatFriends.busy = false;
+    renderWechatFriendControls();
+  }
+}
+
+// 只有老板看到当前精确微信号、收件信息和验证消息并明确确认后才可以发送。
+async function sendWechatFriendRequest(){
+  if(wechatFriendSend.disabled) return;
+  const search = wechatFriends.search;
+  const {recipient_ref,query} = search;
+  if(wechatFriendQuery.value.trim() !== query) return;
+  const message = wechatFriendGreeting.value.trim();
+  if(!confirm(`确认向「${wechatFriendSearchTarget.textContent}」发送好友申请？${message ? `\n\n${message}` : ''}`)) return;
+  const receipt = await submitWechatFriendOperation({action:'send',recipient_ref,message});
+  if(receipt && receipt.state !== 'failed' && wechatFriends.search === search) clearWechatFriendSearch();
+}
+
+// 一次明确确认只提交选中详情中的申请编号和版本。
+function acceptWechatFriendRequest(){
+  if(wechatFriendAccept.disabled) return;
+  const {request_ref,version} = wechatFriends.detail;
+  if(!confirm(`确认通过「${wechatFriendApplicant.textContent}」的好友申请？\n\n${wechatFriendVerification.textContent}`)) return;
+  wechatFriends.detail = null;
+  wechatFriendDetail.hidden = true;
+  return submitWechatFriendOperation({action:'accept',request_ref,version});
+}
+
+// 写入发出前保留本次请求编号。缺失或不完整的回执只允许查原操作。
+async function submitWechatFriendOperation(payload){
+  const {scope,busy,receipt:current} = wechatFriends;
+  if(busy || !scope || current && wechatFriendNeedsStatus(current)) return;
+  let request_id;
+  try{
+    request_id = `friend_${globalThis.crypto.randomUUID()}`;
+  }catch{
+    wechatFriendPanelStatus.textContent = '无法生成操作编号。请在本机浏览器打开工作台。';
+    return;
+  }
+  const receipt = {scope,request_id,action:payload.action,state:'unknown'};
+  rememberWechatFriendReceipt(receipt);
+  await readWechatFriendOperation(receipt,{...payload,scope,request_id,confirmed:true});
+  return wechatFriends.receipt;
+}
+
+// 核对原操作时保留已经证实的成功和好友关系，后续读取失败不能推翻先前回执。
+async function readWechatFriendOperation(receipt,payload){
+  wechatFriends.busy = true;
+  renderWechatFriendControls();
+  try{
+    const {operation} = await requestWechatFriend(payload);
+    if(['pending','succeeded','failed','unknown'].includes(operation?.state)){
+      const state = receipt.state === 'succeeded' ? 'succeeded' : operation.state;
+      const friend_confirmed = receipt.friend_confirmed === true ||
+        operation.state === 'succeeded' && operation.friend_confirmed === true;
+      rememberWechatFriendReceipt({...receipt,state,friend_confirmed});
+      if(wechatFriends.scope === receipt.scope) wechatFriendPanelStatus.textContent = '';
+    }
+  }catch(error){
+    if(payload.action !== 'status' && error.httpStatus >= 400 && error.httpStatus < 500 && error.httpStatus !== 408){
+      rememberWechatFriendReceipt({...receipt,state:'failed',error:error.message});
+    }else{
+      wechatFriendPanelStatus.textContent = error.httpStatus ? error.message : '暂时无法查询结果。';
+    }
+  }finally{
+    wechatFriends.busy = false;
+    renderWechatFriendControls();
+  }
+}
+
+// 查询回执永远走状态读取，打开页面、刷新名单和网络失败均不产生第二次写入。
+function checkWechatFriendOperation(){
+  if(wechatFriendStatus.disabled || wechatFriendStatus.hidden) return;
+  const receipt = wechatFriends.receipt;
+  return readWechatFriendOperation(receipt,{action:'status',scope:receipt.scope,request_id:receipt.request_id});
+}
+
+// 老板也可在手机上核对后关闭待查询回执，关闭本身不触发微信操作。
+function dismissWechatFriendOperation(){
+  if(wechatFriendDismiss.disabled || wechatFriendDismiss.hidden) return;
+  if(!confirm('请先在微信中核对这次操作。确认已核对并关闭回执？')) return;
+  rememberWechatFriendReceipt(null);
+  renderWechatFriendControls();
 }
 
 // 开发者仅在明确交接时存下草稿，进入工作台立即取出，不绑定收件人或发送。

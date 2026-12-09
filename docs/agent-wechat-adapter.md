@@ -32,13 +32,20 @@
 [Releases](https://github.com/thisnick/agent-wechat/releases) 提供。适配器的 `contract-lock.json`
 基于 v2.5.0（commit `ce5c068`）的 OpenAPI。
 
+## 好友操作维护者决议（2026-12-07）
+
+维护者确认采用以下两项约定。
+
+- 老板逐笔确认招呼语。有正文时沿用现有客户可见内容审查的通用提示词和结果合同。Runtime 先筛查凭证，仅在审查明确批准原文、统一末端过滤通过后，才把原文交给适配器。
+- `send` 或 `accept` 缺少可信执行证据，或适配器以 HTTP `200` 返回 `operation.state: unknown` 时，Runtime 返回 HTTP `502`。响应包含 `ok: false`、`error: friend_operation_unknown`、`message`、原 `scope`、`operation: {state: unknown}` 和 `trace_id`。工作台保留原 `scope` 与 `request_id`，后续只调用 `status`。`status` 读到 `unknown` 时返回 HTTP `200`。状态查询通信失败时返回 HTTP `502` 和 `friend_adapter_unavailable`，可继续查询原操作。
+
 ## 端口与数据流
 
 | 端口 | 服务 | 用途 |
 | --- | --- | --- |
 | `6174` | 上游 agent-wechat daemon | 账号、消息、联系人、群、事件流、发送 |
 | `8790` | Python Runtime | `/api/channels/agent-wechat/raw` 与业务 API |
-| `8792` | Node 适配器控制面 | `/send`、`/send-channel`、`/auto-send`、`/resolve`、`/health` |
+| `8792` | Node 适配器控制面 | `/send`、`/send-channel`、`/auto-send`、`/resolve`、`/friend-requests`、`/health` |
 
 ### 入站
 
@@ -179,12 +186,40 @@ node src/main.mjs
 | 图片、表情包 | 微信工作台内可预览和打开原件。已授权的客户私聊可结合会话上下文识别。 |
 | 语音、视频、文件、引用 | 透传消息 ID、类型、可读正文和元数据。 |
 | 朋友圈 | 上游当前没有路由，不支持 |
-| 添加好友 | 本适配器未接入 |
-| 修改备注 | 上游当前没有写路由，不支持 |
+| 发起和通过好友申请 | 通过统一协议接入，由本机老板逐笔确认 |
+| 修改备注 | 本适配器未开放备注写入 |
 | 群管理 | 上游有部分路由，但适配器未开放 |
 
-朋友圈、加好友和修改备注都不是当前 MVP 的必需项。它们属于低频操作，后续可以用独立的
-Linux UI 自动化通道补齐，不应混入本适配器的可靠发送链路。
+## 好友操作协议
+
+老板工作台向本机 Runtime 的 `POST /api/wechat/friend-requests` 发送同源 JSON 请求。Runtime 负责本机鉴权、逐笔确认，以及发出前的招呼语审查和过滤，通过已配置的控制面调用适配器的 `POST /friend-requests`。适配器使用控制面令牌或 Runtime API 令牌鉴权，并负责平台字段映射、账号隔离和幂等回读。换通道时，新适配器实现同一个控制接口，工作台与 Runtime 复用原有流程。 [适配器配置](../integrations/agent-wechat-adapter/README.md#控制面)
+
+更换适配器时，按目标适配器的部署方式同时检查 `MAHJONG_WECHATY_OUTBOUND_BASE_URL`、控制传输配置和对应的控制令牌。
+
+请求以 `action` 选择操作。成功响应包含 `ok: true` 和 `scope`。`scope` 绑定当前适配器、上游服务和账号，后续请求原样带回。切换账号或通道后，重新获取能力和引用。查找结果、申请编号、申请版本和分页游标均由适配器给出，工作台原样回传。现有适配器缺少该路由时，Runtime 返回两项能力均不可用，省略 `scope`。
+
+| `action` | 请求字段 | 成功响应的其他字段 |
+| --- | --- | --- |
+| `capabilities` | 无 | `capabilities.send`、`capabilities.accept` 分别报告两项能力。可选的 `capabilities.group_members` 报告按群成员名单选人的能力。`send_enabled` 表示发送总闸状态 |
+| `search` | `scope`、`query`（微信号） | `item` 为 `null` 或含 `display_name`、`recipient_ref` 和可选的 `expires_at`（ISO 8601 时间）。`recipient_ref` 为空时该结果不可提交 |
+| `resolve_group_message` | `scope`、`room_id`、`message_id` | 只读解析精确群消息的发送者。有可用申请凭据时，`item` 含 `display_name`、`recipient_ref` 和 `expires_at`。上游缺少凭据时返回 `item: null` |
+| `list_group_members` | `scope`、`room_id`，可选 `cursor` | 分页读取获准查看的群的已保存成员名单。`items` 含 `member_ref`、`display_name`、`display_id`，`next_cursor` 为空表示没有下一页 |
+| `resolve_group_member` | `scope`、`room_id`、`member_ref` | 复核选中的成员并获取申请凭据，`item` 使用与 `resolve_group_message` 相同的字段。已经是好友时返回 `friend_already_contact` |
+| `list` | `scope`，可选 `cursor` | `items` 含 `request_ref`、`display_name`、`actionable`，及可选的验证消息 `message`、脱敏显示编号 `display_id`、更新时间 `updated_at`（ISO 8601）。`next_cursor` 为空表示没有下一页 |
+| `get` | `scope`、`request_ref` | `item` 包含上述申请字段和当前 `version` |
+| `send` | `scope`、`recipient_ref`、`request_id`、`confirmed: true`，可选 `message` | `operation` |
+| `accept` | `scope`、`request_ref`、`version`、`request_id`、`confirmed: true` | `operation` |
+| `status` | 原 `scope` 和 `request_id` | `operation` |
+
+`operation.state` 为 `pending`、`succeeded`、`failed` 或 `unknown`。`pending` 表示上游已受理，`succeeded` 表示该项操作已确认完成。实际好友关系以同步证据为准，适配器可用 `operation.friend_confirmed` 单独报告已核实的关系。`unknown` 表示结果待确认，适配器可在 HTTP `200` 响应中返回该状态。重复提交同一请求使用同一个幂等键。Runtime 为提交和回读响应附上同一 `trace_id`。发生明确错误时返回 `ok: false`、机器可读的 `error` 和可展示的 `message`。Runtime 的未知回执处理见[维护者决议](#好友操作维护者决议2026-12-07)。
+
+发送申请需要开启发送总闸。通过申请使用独立能力和老板确认，两项操作在只读演练模式下均禁止写入。好友关系、私聊白名单和自动回复授权分别核对。
+
+## 群消息好友申请草稿
+
+草稿入口仅对本机老板开放。在已授权查看的群中，从「群成员」选人，或从一条入站消息点击「拟好友申请」。群成员名单来自当前账号的本机微信缓存，成员可以没有群消息。适配器使用绑定当前账号和群的选择引用，核对成员身份并尝试向微信获取申请凭据。来源无法核实或微信未返回可用凭据时，Runtime 停在起草前。群消息正文、成员标识和申请引用留在可信执行层，Agent 只接收老板填写的这次说明。
+
+`GET /api/wechat/friend-drafts` 读取当前通道和账号的持久记录。`POST /api/wechat/friend-drafts` 执行 `prepare`、`approve` 或 `status`。`prepare` 接受一个来源 `message_id` 或 `member_ref`，保存绑定原账号、群、收件引用、有效期和验证消息的待确认草稿。老板在卡片上核对后确认，Runtime 原子领取该草稿，沿用现有 `send` 的招呼语审查、发送总闸和幂等合同。适配器在提交前复核原群的浏览授权，并复查从名单选出的目标仍在群内。凭据过期时重新选择目标起草。待核对的草稿保留原操作，用 `status` 查询。工作台重开后仍可从当前账号的草稿列表查回。
 
 ## 工作台媒体
 
@@ -231,3 +266,5 @@ node scripts/write-contract-lock.mjs --url <new-openapi-url> \
 当前已通过 Python 通道回归、Node 适配器单元测试和 OpenAPI 合同检查，但**尚未完成真实
 工作号的扫码、私聊/群聊收发和长期在线验收**。在真实灰度完成前，只能把本通道视为开发
 联调可用，不能对外承诺生产稳定性。
+
+真实好友申请待用两个自有测试号验收。范围包括按微信号查找、从群成员名单和群消息选人、草稿确认与回执恢复，以及发出、收到、通过到好友关系同步的完整过程。

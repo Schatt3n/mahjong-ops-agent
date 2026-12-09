@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from ...friend_request_drafts import FriendRequestDraft
 from ...models import (
     AgentRuntimeResult,
     ConversationCheckpoint,
@@ -33,6 +34,7 @@ from .channel_observations import InMemoryChannelObservationsStoreMixin
 from .conversation import InMemoryConversationStoreMixin
 from .customer import InMemoryCustomerStoreMixin
 from .drafts import InMemoryDraftsStoreMixin
+from .friend_request_drafts import InMemoryFriendRequestDraftsStoreMixin
 from .games import InMemoryGamesStoreMixin
 from .group_chat import InMemoryGroupChatStoreMixin
 from .group_topics import InMemoryGroupTopicStoreMixin
@@ -63,6 +65,7 @@ class InMemoryAgentStore(
     InMemoryGroupChatStoreMixin,
     InMemoryGroupTopicStoreMixin,
     InMemoryDraftsStoreMixin,
+    InMemoryFriendRequestDraftsStoreMixin,
     InMemoryWaitingDemandStoreMixin,
     InMemoryIdempotencyStoreMixin,
 ):
@@ -78,6 +81,7 @@ class InMemoryAgentStore(
     games: dict[str, Game] = field(default_factory=dict)
     invite_drafts: dict[str, InviteDraft] = field(default_factory=dict)
     outbound_message_drafts: dict[str, OutboundMessageDraft] = field(default_factory=dict)
+    _friend_request_drafts: dict[str, FriendRequestDraft] = field(default_factory=dict, init=False, repr=False)
     room_ids: list[str] = field(default_factory=list)
     room_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
     room_reservations: dict[str, RoomReservation] = field(default_factory=dict)

@@ -2,7 +2,7 @@
 import { isDirectContactId, isGroupPermissionId, permitsRecipientSend } from './contact-policy.mjs'
 import { deriveConversationAuthors } from './conversation-sends.mjs'
 import { mediaKindOf } from './media.mjs'
-import { displayNameOf, SYSTEM_MESSAGE_TYPE } from './normalize.mjs'
+import { displayNameOf, isPersonalContact, SYSTEM_MESSAGE_TYPE } from './normalize.mjs'
 
 const DIRECTORY_BUDGET_MS = 4000
 const HISTORY_BUDGET_MS = 5000
@@ -120,7 +120,7 @@ function savedText(row) {
 }
 
 /** 只接受和消息发件人完全相同的联系人记录，显示缓存也不能用昵称或别名猜测身份。 */
-function exactContact(row, id, accountId) {
+export function exactContact(row, id, accountId) {
   return row && row.deleted !== true && exactProfileId(row, id) &&
     (row.accountId === undefined || row.accountId === accountId) ? row : null
 }
@@ -129,6 +129,33 @@ function exactContact(row, id, accountId) {
 function exactProfileId(row, id) {
   return Boolean(row) && (row.username === id || row.id === id) &&
     (row.username === undefined || row.username === id) && (row.id === undefined || row.id === id)
+}
+
+/** 群成员资料只有与源账号、群和发件人一致时可使用，上游缓存缺行时不得猜测。 */
+function exactGroupMember(lookup, accountId, groupId, sender) {
+  return lookup?.state === 'present' && lookup.groupId === groupId && lookup.username === sender &&
+    (lookup.accountId === undefined || lookup.accountId === accountId) && exactProfileId(lookup.member, sender) &&
+    (lookup.member.accountId === undefined || lookup.member.accountId === accountId) ? lookup.member : null
+}
+
+/** 好友申请要求确定的普通微信个人身份，群名片以外的业务、群和企业标识不可寻址。 */
+export function friendGroupMember(lookup, accountId, groupId, sender) {
+  const member = exactGroupMember(lookup, accountId, groupId, sender)
+  return member && member.id === sender && member.username === sender && isPersonalContact(member) ? member : null
+}
+
+/** 群成员名单和消息入口共用普通个人标识规则，并排除当前账号本人。 */
+export function isFriendGroupIdentity(id, ownUsername) {
+  return isDirectContactId(id) && id !== ownUsername && !id.includes('@') && isPersonalContact({ id })
+}
+
+/** 只从真实入站消息提取好友草稿的精确发送者，撤回、系统和店主消息均不可发起草稿。 */
+export function friendGroupSender(message, ownUsername) {
+  const sender = message?.senderId
+  return message?.direction === 'incoming' && !message.recall && Number.isInteger(message.type) &&
+    message.type > 0 && message.type !== SYSTEM_MESSAGE_TYPE && message.type !== 10002 &&
+    isFriendGroupIdentity(sender, ownUsername)
+    ? sender : null
 }
 
 /** 名字只作工作台显示；去掉空白并限制可展示长度。 */
@@ -159,15 +186,16 @@ async function groupSpeakerProfiles({ client, directory, accountId, groupId, row
       const cached = current.status === 'rejected' && current.reason?.status !== 404
         ? exactContact(directory.contact?.(id), id, accountId) : null
       const memberReceipt = lookup.status === 'fulfilled' ? lookup.value : null
-      const member = memberReceipt?.groupId === groupId && memberReceipt.username === id &&
-        (memberReceipt.accountId === undefined || memberReceipt.accountId === accountId) &&
-        memberReceipt.state === 'present' && exactProfileId(memberReceipt.member, id)
-        ? memberReceipt.member : null
+      const member = exactGroupMember(memberReceipt, accountId, groupId, id)
       const savedContact = contact || cached
+      // 404 意味本地通讯录缺少这个人；其余读取失败或错人结果不能作为可用关系证据。
+      const relationRead = current.status === 'rejected' ? current.reason?.status === 404 : Boolean(contact)
       profiles.set(id, {
         speaker: speakerName(savedContact?.remark) || speakerName(member?.roomDisplayName) ||
           speakerName(savedContact?.nickname) || speakerName(member?.nickname),
         friend: contact?.relation === 'friend' ? contact : null,
+        canDraftFriend: relationRead && contact?.relation !== 'friend' &&
+          !!friendGroupMember(memberReceipt, accountId, groupId, id),
       })
     }
   }))
@@ -175,7 +203,7 @@ async function groupSpeakerProfiles({ client, directory, accountId, groupId, row
 }
 
 /** 读取一个已授权会话的一页已保存记录，外发身份只有在真实送达证据支持时才标记。 */
-export async function consoleConversation({ client, directory, ledgerPath, threadId, kind, cursor, limit }) {
+export async function consoleConversation({ client, directory, ledgerPath, threadId, kind, cursor, limit, ownUsername }) {
   const accountId = client.accountId
   const currentScope = () => consoleConversationScope(client, accountId)
   if ((await currentScope()).get(threadId)?.kind !== kind) {
@@ -226,6 +254,7 @@ export async function consoleConversation({ client, directory, ledgerPath, threa
       author: direction === 'inbound' ? 'contact' : authors.get(row.id) || 'outbound',
       speaker: profile?.speaker || null,
       ...(directRecipient ? { direct_recipient: directRecipient } : {}),
+      ...(profile?.canDraftFriend && friendGroupSender(row, ownUsername) ? { friend_draft_available: true } : {}),
     }
   })
   return { status: 200, payload: { ok: true, account_id: accountId, id: threadId, kind, items, nextCursor } }

@@ -110,6 +110,20 @@
   .owner-channel-actions{display:grid;gap:7px}
   .owner-channel-actions .wechat-actions{gap:6px}
   .owner-channel-actions button{font-size:13px;padding:7px 9px}
+  .wechat-friends summary{width:fit-content;font-size:15px;font-weight:680;cursor:pointer}
+  .wechat-friend-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:12px}
+  .wechat-friend-columns h3{margin-bottom:8px}
+  .wechat-friend-columns form{display:grid;gap:8px}
+  .wechat-friend-columns form label{display:grid;gap:4px;font-size:14px}
+  .wechat-friend-columns form button{justify-self:start}
+  .wechat-friend-card{margin:8px 0;padding:10px;border:1px solid var(--console-border);border-radius:8px;overflow-wrap:anywhere}
+  .wechat-friend-card p{white-space:pre-wrap}
+  .wechat-friend-card input{margin-bottom:6px}
+  .wechat-friend-draft-composer form{display:grid;gap:8px}
+  .wechat-friend-draft-card{display:grid;gap:7px}
+  .wechat-friend-draft-card .status{margin:0}
+  .wechat-friend-status:empty{display:none}
+  .wechat-friend-receipt{margin-top:10px}
   .owner-receipt{display:block;margin:10px 0 0;padding:9px 11px;border-radius:7px;background:var(--console-tint);color:#193f73;font:inherit;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
   .owner-receipt:empty{display:none}
   @media(max-width:920px){.owner-grid{grid-template-columns:minmax(0,1fr)}}
@@ -120,6 +134,7 @@
     .owner-metrics dd{font-size:26px}
     .owner-pane{padding:16px}
     .wechat-split{grid-template-columns:minmax(0,1fr);gap:14px}
+    .wechat-friend-columns{grid-template-columns:minmax(0,1fr)}
     .wechat-list{max-height:218px}
   }
 </style>
@@ -178,13 +193,38 @@
       <div class="wechat-dialog">
         <div class="wechat-history-top">
           <h3 id="wechatHistoryTitle" tabindex="-1">聊天记录</h3>
-          <button id="wechatHistoryRefresh" type="button" class="secondary" onclick="loadWechatConversation()" hidden>刷新消息</button>
+          <div class="wechat-actions">
+            <button id="wechatHistoryRefresh" type="button" class="secondary" onclick="loadWechatConversation()" hidden>刷新消息</button>
+            <button id="wechatGroupMembersToggle" type="button" class="secondary" onclick="toggleWechatGroupMembers()"
+                aria-controls="wechatGroupMembers" aria-expanded="false" hidden>群成员</button>
+          </div>
         </div>
         <div id="wechatHistoryWrap" class="wechat-history-wrap" tabindex="0" aria-label="聊天消息">
           <button id="wechatHistoryOlder" type="button" class="secondary wechat-older" onclick="loadWechatConversation({older:true})" hidden>加载更早消息</button>
           <p id="wechatHistoryStatus" class="status wechat-history-status" role="status">选择会话后查看聊天记录。</p>
           <ol id="wechatHistoryList" class="wechat-history"></ol>
         </div>
+        <section id="wechatGroupMembers" class="wechat-friend-card" aria-label="群成员" hidden>
+          <p id="wechatGroupMemberStatus" class="status wechat-friend-status" role="status"></p>
+          <ul id="wechatGroupMemberItems" class="wechat-list" aria-label="选择要添加的群成员"></ul>
+          <div class="wechat-actions">
+            <button id="wechatGroupMemberRefresh" type="button" class="secondary" onclick="loadWechatGroupMembers()">刷新群成员</button>
+            <button id="wechatGroupMemberMore" type="button" class="secondary" onclick="loadWechatGroupMembers(true)" hidden>加载更多群成员</button>
+          </div>
+        </section>
+        <section id="wechatFriendDraftComposer" class="wechat-friend-card wechat-friend-draft-composer" aria-labelledby="wechatFriendDraftComposerTitle" hidden>
+          <h3 id="wechatFriendDraftComposerTitle">让 Agent 拟好友申请</h3>
+          <p id="wechatFriendDraftTarget"></p>
+          <form onsubmit="prepareWechatFriendDraft(event)">
+            <label for="wechatFriendDraftInstruction">给 Agent 的私下说明</label>
+            <input id="wechatFriendDraftInstruction" type="text" autocomplete="off" maxlength="280" required>
+            <p id="wechatFriendDraftComposerStatus" class="status wechat-friend-status" role="status"></p>
+            <div class="wechat-actions">
+              <button id="wechatFriendDraftPrepare" type="submit">生成草稿</button>
+              <button type="button" class="secondary" onclick="clearWechatFriendDraftSource()">取消</button>
+            </div>
+          </form>
+        </section>
         <div class="wechat-composer">
           <h3 id="manualSendTitle">微信手动发送</h3>
           <div class="wechat-picker" onkeydown="navigateWechatRecipients(event)" onfocusout="dismissWechatRecipients(event)">
@@ -217,6 +257,55 @@
         </div>
       </div>
     </div>
+    <details id="wechatFriendDrafts" class="owner-channel wechat-friends" ontoggle="if(this.open) void loadWechatFriendDrafts()">
+      <summary>好友申请草稿</summary>
+      <p id="wechatFriendDraftListStatus" class="status wechat-friend-status" role="status"></p>
+      <button id="wechatFriendDraftReload" type="button" class="secondary" onclick="loadWechatFriendDrafts()">刷新草稿</button>
+      <div id="wechatFriendDraftItems"></div>
+    </details>
+    <details id="wechat-friends" class="owner-channel wechat-friends" ontoggle="if(this.open) void loadWechatFriendCapabilities()">
+      <summary>微信好友申请</summary>
+      <p id="wechatFriendPanelStatus" class="status wechat-friend-status" role="status"></p>
+      <button id="wechatFriendReload" type="button" class="secondary" onclick="loadWechatFriendCapabilities()">刷新好友申请</button>
+      <div class="wechat-friend-columns">
+        <section id="wechatFriendSendPanel" aria-labelledby="wechatFriendSendTitle" hidden>
+          <h3 id="wechatFriendSendTitle">添加好友</h3>
+          <form onsubmit="searchWechatFriend(event)">
+            <label>微信号<input id="wechatFriendQuery" type="search" autocomplete="off" maxlength="128" required oninput="clearWechatFriendSearch()"></label>
+            <button id="wechatFriendSearchButton" type="submit" class="secondary">查找</button>
+          </form>
+          <p id="wechatFriendSendGate" class="status" hidden>当前无法发送好友申请。请检查微信发送总闸。</p>
+          <p id="wechatFriendSearchStatus" class="status wechat-friend-status" role="status"></p>
+          <div id="wechatFriendSearchCard" class="wechat-friend-card" hidden>
+            <strong id="wechatFriendSearchTarget"></strong>
+            <label class="wechat-label" for="wechatFriendGreeting">验证消息（选填）</label>
+            <input id="wechatFriendGreeting" type="text" autocomplete="off" maxlength="256">
+            <button id="wechatFriendSend" type="button" onclick="sendWechatFriendRequest()" disabled>确认发送申请</button>
+          </div>
+        </section>
+        <section id="wechatFriendInboxPanel" aria-labelledby="wechatFriendInboxTitle" hidden>
+          <div class="wechat-history-top">
+            <h3 id="wechatFriendInboxTitle">收到的申请</h3>
+            <button id="wechatFriendInboxRefresh" type="button" class="secondary" onclick="loadWechatFriendInbox()">刷新申请</button>
+          </div>
+          <p id="wechatFriendInboxStatus" class="status wechat-friend-status" role="status"></p>
+          <ul id="wechatFriendInbox" class="wechat-list" aria-label="收到的好友申请"></ul>
+          <button id="wechatFriendMore" type="button" class="secondary" onclick="loadWechatFriendInbox(true)" hidden>加载更多申请</button>
+          <div id="wechatFriendDetail" class="wechat-friend-card" hidden>
+            <strong id="wechatFriendApplicant"></strong>
+            <p id="wechatFriendVerification"></p>
+            <button id="wechatFriendAccept" type="button" onclick="acceptWechatFriendRequest()" disabled>确认通过申请</button>
+          </div>
+        </section>
+      </div>
+      <div class="wechat-friend-receipt">
+        <pre id="wechatFriendReceipt" class="owner-receipt" role="status"></pre>
+        <div class="wechat-actions">
+          <button id="wechatFriendStatus" type="button" class="secondary" onclick="checkWechatFriendOperation()" hidden>查询操作结果</button>
+          <button id="wechatFriendDismiss" type="button" class="secondary" onclick="dismissWechatFriendOperation()" hidden>关闭回执</button>
+        </div>
+      </div>
+    </details>
     <div class="owner-channel">
       <h3>微信通道</h3>
       <p id="wechatChannelStatus" class="status" role="status">正在读取微信通道状态。</p>

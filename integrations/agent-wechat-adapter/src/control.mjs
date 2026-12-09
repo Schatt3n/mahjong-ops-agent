@@ -16,6 +16,7 @@ import { directAutomation, groupAutomation, groupPermissionMode, hasManualRecipi
   isGroupPermissionId, permitsRecipientSend, validAutomation } from './contact-policy.mjs'
 import { consoleConversation, consoleConversations, consoleConversationScope } from './conversation-console.mjs'
 import { recordConversationSend } from './conversation-sends.mjs'
+import { FriendRequestError, handleFriendRequests } from './friend-requests.mjs'
 
 const MAX_TEXT_LENGTH = 10_000
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -510,6 +511,18 @@ export async function startControlServer({ config, client, directory, switches, 
         return
       }
 
+      if (pathname === '/friend-requests' && request.method === 'POST') {
+        // 好友状态与写操作始终要求可信 Runtime 凭据，独立于其他回环控制路由的配置。
+        const token = config.controlToken || config.agentToken
+        if (!token || !tokenMatches(requestToken(request), token)) {
+          throw new FriendRequestError(401, 'friend_unauthorized')
+        }
+        const body = await readJsonBody(request, config.requestBodyLimitBytes)
+        const result = await handleFriendRequests({ body, client, config, switches, token })
+        sendJson(response, 200, result)
+        return
+      }
+
       if (config.controlToken && !tokenMatches(requestToken(request), config.controlToken)) {
         sendJson(response, 401, { ok: false, error: 'unauthorized' })
         return
@@ -659,7 +672,7 @@ export async function startControlServer({ config, client, directory, switches, 
           throw new HttpError(400, '请选择有效的微信会话。')
         }
         const { status, payload } = await consoleConversation({ client, directory, ledgerPath: config.deliveryLedgerPath,
-          threadId, kind, cursor, limit })
+          threadId, kind, cursor, limit, ownUsername: adapter?.selfUsername })
         sendJson(response, status, payload)
         return
       }
@@ -738,6 +751,13 @@ export async function startControlServer({ config, client, directory, switches, 
 
       sendJson(response, 404, { ok: false, error: 'not found' })
     } catch (error) {
+      if (pathname === '/friend-requests') {
+        const outcome = error instanceof FriendRequestError ? error : error instanceof HttpError
+          ? new FriendRequestError(error.status, 'invalid_friend_request')
+          : new FriendRequestError(503, 'friend_adapter_unavailable')
+        if (!response.destroyed) sendJson(response, outcome.status, outcome.payload())
+        return
+      }
       if (pathname === '/media') {
         if (response.destroyed) return
         const pending = ['AbortError', 'TimeoutError'].includes(error?.name)

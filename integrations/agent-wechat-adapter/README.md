@@ -19,8 +19,9 @@ Mahjong Agent Runtime 的原始通道合同。上游按发布版本独立部署�
 | 语音、视频、文件、引用等入站 | 透传消息 ID、类型、可读正文和元数据。 |
 | 联系人 / 群检索与消歧 | 支持，重名或仅前缀命中必须上层确认 |
 | 文本外发 | 支持，带幂等键；`needs_review` 只告警，禁止自动重试 |
-| 朋友圈、加好友 | 本适配器未接入 |
-| 修改备注、群管理 | 上游当前没有备注写路由；群管理仅有部分路由且本适配器未开放 |
+| 发起和通过好友申请 | 按精确微信号或已授权群消息的发送者发起，按申请版本通过。两项操作均由老板逐笔确认 |
+| 朋友圈 | 本适配器未接入 |
+| 修改备注、群管理 | 本适配器未开放备注写入和群管理 |
 
 本适配器只做协议翻译、可靠投递和本地闸门。用户画像、短期/长期记忆、会话状态、业务
 权限和客户可见文本审查全部留在 Python Runtime。
@@ -110,7 +111,7 @@ agent-wechat 灰度时客户消息不会被 `self_only` 拦截，也不会改变
 | `MAHJONG_AGENT_WECHAT_AGENT_TOKEN` | 空 | 投递 Runtime 的 token；回退 `MAHJONG_AGENT_API_TOKEN` 或 `data/runtime_api_token` |
 | `MAHJONG_AGENT_WECHAT_CONTROL_HOST` | `127.0.0.1` | 控制面监听地址，不要改成公网 |
 | `MAHJONG_AGENT_WECHAT_CONTROL_PORT` | `8792` | 控制面端口 |
-| `MAHJONG_AGENT_WECHAT_CONTROL_TOKEN` | 空 | 控制面 token；为空时仅依赖回环绑定 |
+| `MAHJONG_AGENT_WECHAT_CONTROL_TOKEN` | 空 | 控制面 token；留空时好友申请等要求令牌的接口使用 Runtime API 令牌 |
 | `MAHJONG_AGENT_WECHAT_STATE_DIR` | `data/agent_wechat_adapter` | 游标、账本、重放队列 |
 | `MAHJONG_AGENT_WECHAT_SEND_ENABLED` | `false` | 发送总闸初始值 |
 | `MAHJONG_AGENT_WECHAT_AUTO_SEND_REPLY` | `false` | 自动外发初始值 |
@@ -143,10 +144,13 @@ agent-wechat 灰度时客户消息不会被 `self_only` 拦截，也不会改变
 | `GET /permission-roster` | 按 `view` 分页浏览 `policy`、`contacts` 或 `groups`，支持 `query` 和 `cursor`，使用控制面令牌或 Runtime API 令牌。 |
 | `GET /console-conversations`、`GET /console-conversation` | 只读本机精确外发白名单内的会话摘要与分页聊天记录，使用控制面令牌或 Runtime API 令牌。权限在读取前后核对，送达回执支持已发送消息的归属标记。 |
 | `POST /group-permission` | 按精确群 `recipient_id` 保存 `mode`（`allowlist`、`observe` 或 `inherit`）及可选的 `managed`、`auto_reply` 布尔值，使用控制面令牌或 Runtime API 令牌。 |
+| `POST /friend-requests` | 查询能力、查找微信号、从已授权群成员名单或群消息选人、查看收到的申请、发起或通过申请及回读结果。始终使用控制面令牌或 Runtime API 令牌。 [好友操作协议](../../docs/agent-wechat-adapter.md#好友操作协议) |
 | `GET /resolve?query=&kind=` | 按名字消歧，排除已识别的非个人账号，返回候选与 `recommendedId` |
 | `POST /send` | 兼容 Runtime 的文本外发合同 |
 | `POST /deliver-ingress-reply` | Runtime 交回已审查的入站自动回复，使用控制面令牌或 Runtime API 令牌 |
 | `POST /replay-spool` | 手动重放原同步模式遗留的入站记录 |
+
+好友操作使用 `agent-wechat` v2.8.0 及更新版本的原生 Hub 公开 API。适配器把 `request_id` 映射为上游幂等键，用相同键查询原操作回执。查找联系人和读取申请需要上游账号的 `read` 权限，发起、通过及按幂等键查询操作回执需要 `admin` 权限。结果待确认时通过 `status` 回读。 [上游 v3.10.0 联系人接口](https://github.com/thisnick/agent-wechat/blob/v3.10.0/docs/src/content/docs/zh-cn/use/contacts.mdx)
 
 `POST /send` 示例：
 
