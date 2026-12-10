@@ -384,6 +384,68 @@ class SearXNGWebSearchProvider:
         return results
 
 
+class DeepSeekWebSearchProvider:
+    """DeepSeek 官方独立 Search API 适配器（``POST /v1/tools/search``）。
+
+    优先读取 ``MAHJONG_DEEPSEEK_SEARCH_API_KEY``；若未单独配置且当前主模型已直连
+    ``api.deepseek.com``，则自动复用 ``MAHJONG_LLM_API_KEY``，无需另注册第三方搜索平台。
+    """
+
+    provider_name = "deepseek_search"
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        base_url: str = "https://api.deepseek.com",
+        timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
+    ) -> None:
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.timeout_seconds = timeout_seconds
+
+    def search(self, query: str, *, topic: str, limit: int = _MAX_RESULTS) -> list[dict[str, str]]:
+        _ = topic
+        data = _http_json(
+            f"{self.base_url}/v1/tools/search",
+            method="POST",
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            body={
+                "query": query,
+                "count": max(1, min(limit, _MAX_RESULTS)),
+                "need_content": False,
+            },
+            timeout=self.timeout_seconds,
+        )
+        items = data.get("results") or []
+        results: list[dict[str, str]] = []
+        for item in items[:limit]:
+            if not isinstance(item, dict):
+                continue
+            title = clean_external_text(item.get("title"), max_chars=80)
+            # 优先使用 snippet（贴合查询词的浓缩片段），缺失时回退到 summary。
+            snippet = clean_external_text(item.get("snippet") or item.get("summary"))
+            source = clean_external_text(item.get("site_name") or "deepseek_search", max_chars=40)
+            if title or snippet:
+                results.append({"title": title, "snippet": snippet, "source": source})
+        return results
+
+
+def _resolve_deepseek_search_api_key() -> str:
+    """解析可用于 DeepSeek 官方 Search API 的密钥，避免把非官网代理 Key 发往官网接口。"""
+    dedicated = str(os.getenv("MAHJONG_DEEPSEEK_SEARCH_API_KEY", "") or "").strip()
+    if dedicated:
+        return dedicated
+    llm_key = str(os.getenv("MAHJONG_LLM_API_KEY", "") or "").strip()
+    if not llm_key:
+        return ""
+    base_url = str(os.getenv("MAHJONG_LLM_BASE_URL", "") or "").strip().lower()
+    provider = str(os.getenv("MAHJONG_LLM_PROVIDER", "") or "").strip().lower()
+    if "api.deepseek.com" in base_url or (provider == "deepseek" and not base_url):
+        return llm_key
+    return ""
+
+
 class PublicReferenceSearchProvider:
     """免 API Key 的公开百科与瞬时摘要兜底搜索源（中文维基百科 + DuckDuckGo Instant Answer）。"""
 
@@ -461,7 +523,10 @@ def default_web_search_provider() -> WebSearchProvider:
     tavily_key = str(os.getenv("MAHJONG_TAVILY_API_KEY", "") or "").strip()
     serper_key = str(os.getenv("MAHJONG_SERPER_API_KEY", "") or "").strip()
     searxng_url = str(os.getenv("MAHJONG_SEARXNG_BASE_URL", "") or "").strip()
+    deepseek_key = _resolve_deepseek_search_api_key()
 
+    if explicit == "deepseek" and deepseek_key:
+        return DeepSeekWebSearchProvider(deepseek_key)
     if explicit == "bocha" and bocha_key:
         return BochaWebSearchProvider(bocha_key)
     if explicit == "tavily" and tavily_key:
@@ -481,11 +546,14 @@ def default_web_search_provider() -> WebSearchProvider:
         return SerperWebSearchProvider(serper_key)
     if searxng_url:
         return SearXNGWebSearchProvider(searxng_url)
+    if deepseek_key:
+        return DeepSeekWebSearchProvider(deepseek_key)
     return PublicReferenceSearchProvider()
 
 
 __all__ = [
     "BochaWebSearchProvider",
+    "DeepSeekWebSearchProvider",
     "EXTERNAL_SEARCH_ENABLED_ENV",
     "OpenMeteoWeatherProvider",
     "PublicReferenceSearchProvider",

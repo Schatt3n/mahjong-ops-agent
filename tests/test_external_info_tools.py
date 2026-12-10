@@ -7,8 +7,10 @@ from typing import Any
 import pytest
 
 from mahjong_agent_runtime.domains.context_builders.tool_results import tool_result_for_context
+from mahjong_agent_runtime.domains import external_info
 from mahjong_agent_runtime.domains.external_info import (
     BochaWebSearchProvider,
+    DeepSeekWebSearchProvider,
     PublicReferenceSearchProvider,
     ResolvedLocation,
     SearXNGWebSearchProvider,
@@ -318,6 +320,10 @@ def test_clean_external_text_strips_html_and_truncates() -> None:
 def test_provider_selection_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
         "MAHJONG_WEB_SEARCH_PROVIDER",
+        "MAHJONG_DEEPSEEK_SEARCH_API_KEY",
+        "MAHJONG_LLM_API_KEY",
+        "MAHJONG_LLM_BASE_URL",
+        "MAHJONG_LLM_PROVIDER",
         "MAHJONG_BOCHA_API_KEY",
         "MAHJONG_TAVILY_API_KEY",
         "MAHJONG_SERPER_API_KEY",
@@ -326,6 +332,15 @@ def test_provider_selection_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(key, raising=False)
 
     assert isinstance(default_web_search_provider(), PublicReferenceSearchProvider)
+
+    # 非 DeepSeek 官网代理地址不得误复用 LLM Key 调官网 Search API。
+    monkeypatch.setenv("MAHJONG_LLM_API_KEY", "proxy-key")
+    monkeypatch.setenv("MAHJONG_LLM_BASE_URL", "https://opencode.ai/zen/go/v1")
+    assert isinstance(default_web_search_provider(), PublicReferenceSearchProvider)
+
+    # 直连 DeepSeek 官网时自动复用 LLM Key。
+    monkeypatch.setenv("MAHJONG_LLM_BASE_URL", "https://api.deepseek.com")
+    assert isinstance(default_web_search_provider(), DeepSeekWebSearchProvider)
 
     monkeypatch.setenv("MAHJONG_SEARXNG_BASE_URL", "http://127.0.0.1:8080")
     assert isinstance(default_web_search_provider(), SearXNGWebSearchProvider)
@@ -339,8 +354,42 @@ def test_provider_selection_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MAHJONG_BOCHA_API_KEY", "bocha-test-key")
     assert isinstance(default_web_search_provider(), BochaWebSearchProvider)
 
+    monkeypatch.setenv("MAHJONG_WEB_SEARCH_PROVIDER", "deepseek")
+    assert isinstance(default_web_search_provider(), DeepSeekWebSearchProvider)
+
     monkeypatch.setenv("MAHJONG_WEB_SEARCH_PROVIDER", "public_fallback")
     assert isinstance(default_web_search_provider(), PublicReferenceSearchProvider)
+
+
+def test_deepseek_search_provider_parses_and_cleans_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_http_json(url: str, **kwargs: Any) -> dict[str, Any]:
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return {
+            "results": [
+                {
+                    "title": "<b>长沙麻将</b>",
+                    "site_name": "百度百科",
+                    "snippet": "板板胡：起完牌后，玩家手上没有一张 2、5、8（将牌），即可胡牌。",
+                    "summary": "长摘要",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(external_info, "_http_json", fake_http_json)
+    provider = DeepSeekWebSearchProvider("ds-test-key")
+    items = provider.search("长沙麻将板板胡", topic="mahjong_gameplay", limit=2)
+    assert captured["url"] == "https://api.deepseek.com/v1/tools/search"
+    assert captured["kwargs"]["body"] == {"query": "长沙麻将板板胡", "count": 2, "need_content": False}
+    assert items == [
+        {
+            "title": "长沙麻将",
+            "snippet": "板板胡：起完牌后，玩家手上没有一张 2、5、8（将牌），即可胡牌。",
+            "source": "百度百科",
+        }
+    ]
 
 
 def test_tool_results_summary_preserves_external_fields() -> None:
