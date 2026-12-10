@@ -10,6 +10,7 @@ from ...models import ToolCall, ToolResult
 from ...stores import AgentStore
 from .audit_tools import record_badcase, record_user_memory, update_context_checkpoint
 from .draft_tools import create_invite_drafts, create_outbound_message_drafts
+from .external_tools import lookup_local_weather, search_public_web
 from .mutation_tools import (
     create_game,
     join_game,
@@ -572,5 +573,42 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
             "state_write",
             checkpoint_schema,
             partial(update_context_checkpoint, store),
+        ),
+        "lookup_local_weather": ToolDefinition(
+            "lookup_local_weather",
+            "只读查询门店所在城市或顾客明确指定城市的实况与近几日天气。不传 city 时仅使用门店显式配置城市，不猜测服务器 IP；若返回 location_not_configured 则向顾客确认城市。",
+            "low",
+            "read_only",
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "city": non_empty_string,
+                    "days": {"type": "integer", "minimum": 1, "maximum": 5},
+                },
+            },
+            partial(lookup_local_weather, store),
+            parallel_safe=True,
+        ),
+        "search_public_web": ToolDefinition(
+            "search_public_web",
+            "只读检索公开网络资料，仅用于本店术语库未收录的外地麻将玩法（topic=mahjong_gameplay）或顾客聊到的正经通用公开知识（topic=general_knowledge）。禁止把客户昵称、手机号、微信ID、内部局号、私域备注等放入 query；检索结果仅作外部参考，不可冒充本店房态、价格或本地规则。",
+            "low",
+            "read_only",
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["query"],
+                "properties": {
+                    "query": non_empty_string,
+                    "topic": {
+                        "type": "string",
+                        "enum": ["mahjong_gameplay", "general_knowledge"],
+                    },
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 4},
+                },
+            },
+            partial(search_public_web, store),
+            parallel_safe=True,
         ),
     }
