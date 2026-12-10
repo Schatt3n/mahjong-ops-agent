@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any
 
 from ...input_aggregation import aggregate_pending_input_batch
+from ...forwarded_reference import FORWARDED_ONLY, FORWARDED_SOURCE, normalize_forwarded_reference, private_reference_account
 from ...models import ConversationRole, MessageReference, PendingInputBatchStatus, UserMessage
 from ...stores import AgentStore
 from ..model_context import customer_visible_name
@@ -187,12 +188,16 @@ def sanitize_quoted_message_metadata_for_context(metadata: Any) -> dict[str, Any
 
 
 def sanitize_current_message_for_context(current_message: dict[str, Any]) -> dict[str, Any]:
-    """清洗current消息for上下文，移除不允许进入当前边界的字段。
-
-"""
+    """按当前会话投影消息；本轮私聊卡片不加入可复用于历史和引用的元数据清单。"""
 
     sanitized = dict(current_message)
-    sanitized["metadata"] = sanitize_message_metadata_for_context(sanitized.get("metadata"))
+    metadata = sanitized.get("metadata") or {}
+    sanitized["metadata"] = sanitize_message_metadata_for_context(metadata)
+    # 仅当前私聊调用附上受控卡片，历史、引用、系统事件沿用原有允许列表。
+    if (isinstance(metadata, dict) and type(metadata.get(FORWARDED_ONLY)) is bool
+            and private_reference_account(current_message)
+            and (reference := normalize_forwarded_reference(metadata.get(FORWARDED_SOURCE))) is not None):
+        sanitized["metadata"][FORWARDED_SOURCE] = reference
     quoted_message = sanitized.get("quoted_message")
     if isinstance(quoted_message, dict):
         quoted_payload = dict(quoted_message)

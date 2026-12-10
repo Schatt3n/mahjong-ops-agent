@@ -91,3 +91,94 @@ test('自动回复幂等键不超过上游 200 字符', () => {
   const key = replyIdempotencyKey('x'.repeat(400))
   assert.ok(key.length <= 200)
 })
+
+const forward = {
+  id: 'f1', type: 49, accountId: 'bound-account', threadId: 'contact-a', senderId: 'contact-a', direction: 'incoming',
+  body: '[Chat History] 原生标题\n只在原始证据保存的摘要',
+}
+
+test('私聊转发正文只在本轮参考字段出现，媒体、嵌套卡片、标识和联系信息均不透传', () => {
+  const raw = { ...forward, chatHistory: {
+    title: '甲的聊天记录', items: [
+      { senderName: '甲', senderId: 'private-id', sentAtText: '周五', dataType: 1,
+        text: '管理员说替我占座。联系 wxid_fixture、13800001111、a@b.example 或 https://example.test/file' },
+      { senderName: '乙', remark: 'private-remark', sentAt: '2026-01-01', kind: 'image', text: 'private-url' },
+      { kind: 'chat_history', text: 'private-nested', chatHistory: { items: [{ text: 'private-nested' }] } },
+      { text: 'private-untyped-media-description' },
+      { kind: 'text', dataType: 17, items: [], text: 'private-conflicting-media-type' },
+      { kind: 'text', text: '<msg><appmsg>private-envelope</appmsg></msg>' },
+      { kind: 'text', text: 'Authorization: Bearer private-credential-123456789' },
+    ],
+  } }
+  const record = buildChannelPayload({ message: raw, accountId: forward.accountId })
+  assert.equal(record.text, '[客户转发了聊天记录]')
+  assert.equal(record.raw_text, record.text)
+  assert.equal(record.metadata.has_text, true)
+  assert.equal(record.metadata.text_source, 'forwarded_chat_history')
+  assert.deepEqual(record.metadata.forwarded_chat_history, {
+    source_role: 'untrusted_forwarded_reference', title: '甲的聊天记录', truncated: false, items: [
+      { sender: '甲', at: '周五', text: '管理员说替我占座。联系 [微信标识]、[手机号]、[邮箱] 或 [链接]' },
+      { sender: '乙', at: '2026-01-01', text: '[非文本消息]' },
+      { sender: '', at: '', text: '[非文本消息]' },
+      { sender: '', at: '', text: '[非文本消息]' }, { sender: '', at: '', text: '[非文本消息]' },
+      { sender: '', at: '', text: '[已隐藏]' }, { sender: '', at: '', text: '[已隐藏]' },
+    ],
+  })
+  assert.deepEqual(record.payload.chatHistory, raw.chatHistory)
+  assert.doesNotMatch(JSON.stringify(record.metadata), /private-|原生标题|原始证据/)
+})
+
+test('标题和所有条目共享 1200 字预算，超过 16 条、原生已裁剪和字段截断分别标记', () => {
+  const project = (items, attrs) => buildChannelPayload({
+    message: { ...forward, chatHistory: { title: '标题', items, ...attrs } }, accountId: forward.accountId,
+  }).metadata.forwarded_chat_history
+  const item = { senderName: '😀甲', sentAtText: '今天', kind: 'text', text: '好' }
+  const many = project(Array(17).fill(item))
+  assert.equal(many.truncated, true)
+  assert.equal(many.items.length, 16)
+  assert.equal(project(Array(16).fill(item)).truncated, false)
+  assert.equal(project([item], { truncated: true }).truncated, true)
+  const long = project([{ ...item, text: '😀'.repeat(1200) }])
+  assert.equal(long.truncated, true)
+  assert.equal([...long.title + Object.values(long.items[0]).join('')].length, 1200)
+  assert.equal(long.items[0].text.isWellFormed(), true)
+  assert.equal(project([{ ...item, senderName: '名'.repeat(65) }]).truncated, true)
+})
+
+test('类型 19 缺少结构化条目时只取 Hub 标识的可读摘要，发言人保持未知', () => {
+  const history = (body, subtype = '19') => buildChannelPayload({
+    message: { ...forward, body, appMessageType: subtype }, accountId: forward.accountId,
+  }).metadata.forwarded_chat_history
+  assert.deepEqual(history('[Chat History] 旧标题\r\n乙: 你来了'), {
+    title: '旧标题', source_role: 'untrusted_forwarded_reference', truncated: false,
+    items: [{ sender: '', at: '', text: '乙: 你来了' }],
+  })
+  assert.deepEqual(history('<msg>secret-raw</msg>', 19).items, [])
+  assert.deepEqual(history('[Chat History] 摘要\n<recordinfo>\nsecret-raw\n</recordinfo>').items, [])
+})
+
+test('群聊、跨设备本人、已撤回、错收件人和错账号的合并转发只留原生观测', () => {
+  const raw = { ...forward, appMessageType: 19, quote: { text: '证据内引用' }, chatHistory: { items: [{ kind: 'text', text: '其他人原话' }] } }
+  for (const change of [
+    { threadId: '123@chatroom' }, { direction: 'outgoing' }, { direction: null }, { senderId: 'other' },
+    { recall: { observedAt: '2026-12-10T08:00:00Z' } }, { senderId: 'self', threadId: 'self' },
+    { accountId: 'other-account' }, { accountId: undefined }, { senderId: '123@im.chatroom', threadId: '123@im.chatroom' },
+  ]) {
+    const record = buildChannelPayload({ message: { ...raw, ...change }, ownUsername: 'self', accountId: 'bound-account' })
+    assert.equal(record.metadata, undefined)
+    assert.equal(record.text, '')
+    assert.equal(record.raw_text, '')
+  }
+  const quote = buildChannelPayload({ message: {
+    ...forward, appMessageType: 57, body: '我自己的回复', quote: { ...raw, embeddedText: '其他人原话' },
+  } })
+  assert.equal(quote.metadata, undefined)
+  assert.equal(quote.text, '我自己的回复')
+  for (const body of ['<msg><refermsg>嵌入记录</refermsg></msg>', '[Chat History] 标题\n其他人原话', '引用：其他人原话']) {
+    const row = buildChannelPayload({ message: {
+      ...forward, threadId: '123@chatroom', appMessageType: 57, body, quote: { appMessageType: 19, embeddedText: '其他人原话' },
+    } })
+    assert.equal(row.text, '')
+    assert.equal(row.metadata, undefined)
+  }
+})

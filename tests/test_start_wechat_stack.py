@@ -586,3 +586,43 @@ def test_stack_launches_runtime_and_adapter_with_local_wechat(
         assert get_health(runtime_port, "/api/health") is None
         assert get_health(adapter_port, "/health") is None
         assert get_health(wx_port, "/health") == {"status": "ok"}
+
+
+def test_reload_switch_snapshot_and_restore(monkeypatch) -> None:
+    """热重启仅恢复原已显式开启的开关，未开启或冷启动时不自动打开。"""
+    import scripts.start_wechat_stack as stack_mod
+
+    monkeypatch.setattr(
+        stack_mod,
+        "get_json",
+        lambda port, route, token="": (
+            200,
+            {
+                "adapter": "agent-wechat",
+                "send_channel_enabled": True,
+                "auto_send_reply": False,
+            },
+        ),
+    )
+    snap = stack_mod.snapshot_adapter_switches(8793)
+    assert snap == {"send_channel_enabled": True, "auto_send_reply": False}
+
+    calls: list[tuple[int, str, dict, str]] = []
+
+    def fake_post(port: int, route: str, body: dict, token: str = "") -> tuple[int, dict]:
+        calls.append((port, route, body, token))
+        if route == "/send-channel":
+            return 200, {"send_channel_enabled": True}
+        return 200, {"auto_send_reply": True}
+
+    monkeypatch.setattr(stack_mod, "post_json", fake_post)
+    restored = stack_mod.restore_adapter_switches(8793, snap, token="tok")
+    assert restored == {"send_channel_enabled": True, "auto_send_reply": False}
+    assert calls == [(8793, "/send-channel", {"enabled": True}, "tok")]
+
+    calls.clear()
+    restored_off = stack_mod.restore_adapter_switches(
+        8793, {"send_channel_enabled": False, "auto_send_reply": False}, token="tok"
+    )
+    assert restored_off == {"send_channel_enabled": False, "auto_send_reply": False}
+    assert calls == []

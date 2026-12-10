@@ -53,6 +53,10 @@ class TopicRoutingService:
                 receipt = self.store.record_group_topic_message(
                     channel=message.channel,room_id=message.room_id,customer_id=customer_id,
                     message_id=message.message_id,text=message.text,sent_at=message.sent_at,
+                    member_dm_external_id=(identity.external_user_id if identity and not message.quoted_message_id else None),
+                    member_dm_account=message.metadata.get('member_dm_account', ''),
+                    member_dm_sent_at=(datetime.fromisoformat(message.metadata['member_dm_sent_at'])
+                                       if message.metadata.get('member_dm_sent_at') else None),
                     intent=classification['intent'],topic_id=topic_id,
                     public_summary=classification['public_summary'],classification=classification,
                     expected_version=selected['version'] if selected is not None else None,
@@ -212,7 +216,9 @@ class TopicRoutingService:
                 for source in source_rows:
                     row['facts'].update(self._safe_facts(source.get('classification',{}).get('constraints',{})))
             row['condition_sources_omitted'] = max(0,len(unique_ids)-len(selected_ids))
-            checkpoint = self.store.get_task_context_checkpoint(task_id)
+            # 群中可凭原群发言定位本人同一任务；只合并本群本人会话的条件，私聊补充留在私聊。
+            checkpoint = (self.store.get_task_context_checkpoint(task_id)
+                          if context.conversation_id == f"group:{message.room_id}:customer:{customer_id}" else None)
             if checkpoint is not None:
                 row['facts'].update(self._safe_facts(checkpoint.facts))
             tasks.setdefault(task_id,row)

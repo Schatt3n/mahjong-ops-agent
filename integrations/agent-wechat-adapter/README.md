@@ -4,7 +4,7 @@
 Mahjong Agent Runtime 的原始通道合同。上游按发布版本独立部署、独立升级；本目录不
 修改、不 fork 上游源码，也不读取上游的数据库、锁文件或内部缓存。
 
-适配器的接口锁基于上游 `v2.5.0`（commit `ce5c068`）的 OpenAPI。
+适配器的接口锁基于上游 `v4.2.0`（commit `4078ab6`）的 OpenAPI。
 上游 daemon 从 [官方发布渠道](https://github.com/thisnick/agent-wechat/releases) 独立安装。
 
 > 个人微信接入属于非官方、灰度通道。请使用单独的运营测试号，先小范围验证，并保留店员
@@ -146,6 +146,8 @@ agent-wechat 灰度时客户消息不会被 `self_only` 拦截，也不会改变
 | `POST /group-permission` | 按精确群 `recipient_id` 保存 `mode`（`allowlist`、`observe` 或 `inherit`）及可选的 `managed`、`auto_reply` 布尔值，使用控制面令牌或 Runtime API 令牌。 |
 | `POST /friend-requests` | 查询能力、查找微信号、从已授权群成员名单或群消息选人、查看收到的申请、发起或通过申请及回读结果。始终使用控制面令牌或 Runtime API 令牌。 [好友操作协议](../../docs/agent-wechat-adapter.md#好友操作协议) |
 | `GET /resolve?query=&kind=` | 按名字消歧，排除已识别的非个人账号，返回候选与 `recommendedId` |
+| `GET /stickers`、`GET /stickers/preview?id=...` | 按微信收藏顺序读取表情包和指定表情的图片预览，使用控制面令牌或 Runtime API 令牌。 |
+| `POST /send-sticker` | 店主在工作台确认发送后，按白名单、精确会话和稳定的请求标识发送收藏表情。 |
 | `POST /send` | 兼容 Runtime 的文本外发合同 |
 | `POST /deliver-ingress-reply` | Runtime 交回已审查的入站自动回复，使用控制面令牌或 Runtime API 令牌 |
 | `POST /replay-spool` | 手动重放原同步模式遗留的入站记录 |
@@ -202,7 +204,7 @@ node scripts/write-contract-lock.mjs --url https://example.com/openapi.json \
 检查覆盖适配器依赖的路由、schema 必填项及所用字段、发送幂等头和
 发送状态集合。新增路由不会报警，删改依赖项会非零退出。
 
-不带参数运行 `npm run contract:check` 时，默认从上游 v2.5.0 tag 读取 OpenAPI。
+不带参数运行 `npm run contract:check` 时，默认从上游 v4.2.0 tag 读取 OpenAPI。
 
 ## 测试
 

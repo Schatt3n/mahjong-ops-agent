@@ -10,6 +10,7 @@ import http from 'node:http'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { UpstreamError } from './client.mjs'
 import { readObservedMedia } from './media.mjs'
+import { listSavedStickers, readSavedStickerPreview, sendSavedSticker, validStickerId } from './stickers.mjs'
 import { displayNameOf, isChatroomId, isPersonalContact, sendIdempotencyKey } from './normalize.mjs'
 import { filterListedGroups } from './group-directory.mjs'
 import { directAutomation, groupAutomation, groupPermissionMode, hasManualRecipientScope, isDirectContactId,
@@ -102,12 +103,16 @@ async function readJsonBody(request, limitBytes, { privateBody = false } = {}) {
   }
 }
 
-/** 图片只接受固定 MIME 和标准 Base64，错误与回执均不回显剪贴板内容。 */
-function readImageSendBody(body) {
+/** 媒体手动发送必须绑定已选的精确会话及稳定的人工请求标识。 */
+function requireManualMediaEnvelope(body) {
   if ('text' in body || body.source != null || body.exact_target !== true ||
       typeof body.source_trace_id !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(body.source_trace_id)) {
-    throw new HttpError(400, 'image sends require an exact, manually selected recipient and request identity')
+    throw new HttpError(400, 'media sends require an exact, manually selected recipient and request identity')
   }
+}
+
+/** 图片只接受固定 MIME 和标准 Base64，错误与回执均不回显剪贴板内容。 */
+function readImageSendBody(body) {
   const { content_type: contentType, content_base64: base64 } = body.image || {}
   const signature = IMAGE_SIGNATURES.get(contentType)
   if (!signature || typeof base64 !== 'string' || !base64) {
@@ -535,6 +540,26 @@ export async function startControlServer({ config, client, directory, switches, 
         return
       }
 
+      if (['/stickers', '/stickers/preview'].includes(pathname) && request.method === 'GET') {
+        // 收藏属于当前账号的私有资料，回环调用也须带 Runtime 的凭证。
+        const token = config.controlToken || config.agentToken
+        if (!token || !tokenMatches(requestToken(request), token)) {
+          sendJson(response, 401, { ok: false, error: 'unauthorized' })
+          return
+        }
+        if (pathname === '/stickers') {
+          sendJson(response, 200, await listSavedStickers(client))
+        } else {
+          const ids = new URL(request.url, 'http://127.0.0.1').searchParams.getAll('id')
+          if (ids.length !== 1 || !validStickerId(ids[0])) throw new HttpError(400, 'invalid sticker id')
+          const controller = new AbortController()
+          response.once('close', () => controller.abort())
+          const media = await readSavedStickerPreview(client, ids[0], controller.signal)
+          if (!response.destroyed) sendMedia(response, media)
+        }
+        return
+      }
+
       if (pathname === '/media' && request.method === 'GET') {
         // Unlike ordinary loopback controls, media always requires a trusted Runtime credential.
         const token = config.controlToken || config.agentToken
@@ -717,16 +742,17 @@ export async function startControlServer({ config, client, directory, switches, 
         return
       }
 
-      if ((pathname === '/send' || pathname === '/send-image') && request.method === 'POST') {
+      if (['/send', '/send-image', '/send-sticker'].includes(pathname) && request.method === 'POST') {
         const imageSend = pathname === '/send-image'
+        const stickerSend = pathname === '/send-sticker'
         const token = config.controlToken || config.agentToken
-        if (imageSend && (!token || !tokenMatches(requestToken(request), token))) {
+        if ((imageSend || stickerSend) && (!token || !tokenMatches(requestToken(request), token))) {
           sendJson(response, 401, { ok: false, error: 'unauthorized' })
           return
         }
         const body = await readJsonBody(request, imageSend ? IMAGE_BODY_LIMIT : config.requestBodyLimitBytes,
-          { privateBody: imageSend })
-        const result = await handleSend({ body, config, client, directory, switches, logger, imageSend })
+          { privateBody: imageSend || stickerSend })
+        const result = await handleSend({ body, config, client, directory, switches, logger, imageSend, stickerSend })
         sendJson(response, 200, result)
         return
       }
@@ -756,6 +782,11 @@ export async function startControlServer({ config, client, directory, switches, 
           ? new FriendRequestError(error.status, 'invalid_friend_request')
           : new FriendRequestError(503, 'friend_adapter_unavailable')
         if (!response.destroyed) sendJson(response, outcome.status, outcome.payload())
+        return
+      }
+      if (['/stickers', '/stickers/preview'].includes(pathname)) {
+        const status = [400, 403, 404, 409, 413, 415].includes(error.status) ? error.status : 502
+        if (!response.destroyed) sendJson(response, status, { ok: false, error: 'sticker_unavailable' })
         return
       }
       if (pathname === '/media') {
@@ -819,7 +850,7 @@ async function deliverIngressReply(adapter, payload, result) {
 }
 
 /** 执行一次外发；仅在控制面调用，业务权限和内容审查已在 Runtime 完成。 */
-async function handleSend({ body, config, client, directory, switches, logger, imageSend }) {
+async function handleSend({ body, config, client, directory, switches, logger, imageSend, stickerSend }) {
   // 备用桥接的账号及接入版本只在该桥接有效，延迟回复也不能跨传输外发。
   if ('agent_wechat_account' in body || 'agent_wechat_revision' in body) {
     throw new HttpError(409, 'WeChat transport changed; select the recipient again')
@@ -833,9 +864,14 @@ async function handleSend({ body, config, client, directory, switches, logger, i
     // 定向模式只单独放开手动发送及人工审批；自动路径仍须经过自动回复开关。
     throw new HttpError(409, 'auto send switch is disabled')
   }
+  const mediaSend = imageSend || stickerSend
+  if (mediaSend) requireManualMediaEnvelope(body)
   const image = imageSend ? readImageSendBody(body) : null
-  const text = image ? '' : String(body.text || '')
-  if (!image && !text.trim()) throw new HttpError(400, 'text is required')
+  if (stickerSend && (!validStickerId(body.sticker_id) || 'image' in body)) {
+    throw new HttpError(400, 'a saved sticker id is required')
+  }
+  const text = mediaSend ? '' : String(body.text || '')
+  if (!mediaSend && !text.trim()) throw new HttpError(400, 'text is required')
   if (text.length > MAX_TEXT_LENGTH) throw new HttpError(413, `text exceeds ${MAX_TEXT_LENGTH} characters`)
 
   const targetType = String(body.target_type || body.targetType || '').toLowerCase()
@@ -867,20 +903,24 @@ async function handleSend({ body, config, client, directory, switches, logger, i
     throw new HttpError(403, 'recipient is outside the outbound allowlist')
   }
   const scoped = hasManualRecipientScope(policy, resolved.threadId)
+  if (stickerSend && !scoped) throw new HttpError(403, 'recipient is outside the outbound allowlist')
   if (!switches.autoSendReply && !(manual && scoped)) {
     throw new HttpError(409, 'auto send switch is disabled')
   }
 
   const anchor = String(body.source_trace_id || body.sourceTraceId || body.trace_id || body.source_message_id || '').trim()
-  // 图片重试只认同一会话和同一份内容，不能与文字任务共用回执。
+  // 媒体重试只认同一会话和同一份内容，不能与文字任务共用回执。
+  let sourceTraceId = anchor
+  if (image) sourceTraceId = `image:${anchor}:${image.sha256}`
+  if (stickerSend) sourceTraceId = `sticker:${anchor}:${body.sticker_id}`
   const idempotencyKey = sendIdempotencyKey({
-    sourceTraceId: image ? `image:${anchor}:${image.sha256}` : anchor, target: resolved.threadId,
+    sourceTraceId, target: resolved.threadId,
   })
   // 只有现有控制面明确知道来源的发送才标识为店主或 Agent，回执须经原生确认。
   const author = manual ? 'owner' : ['delayed_input_batch_reply', 'recovered_agent_run_reply', 'managed_group_domain']
     .includes(body.source) ? 'agent' : null
 
-  if (!image && anchor) {
+  if (!mediaSend && anchor) {
     // 上游按幂等键保存发送意图；重试时直接复用已接受的结果。
     try {
       const existing = await client.getSendByKey(idempotencyKey)
@@ -917,7 +957,7 @@ async function handleSend({ body, config, client, directory, switches, logger, i
   const requireManualScope = checkSwitches()
   let quote = null
   if (body.quote != null) {
-    if (!manual || image) throw new HttpError(400, 'quote is only supported for manual text sends')
+    if (!manual || mediaSend) throw new HttpError(400, 'quote is only supported for manual text sends')
     const rawQuote = body.quote
     const messageId = typeof rawQuote?.message_id === 'string' ? rawQuote.message_id.trim() : ''
     const serverId = typeof rawQuote?.server_id === 'string' ? rawQuote.server_id.trim() : ''
@@ -941,15 +981,19 @@ async function handleSend({ body, config, client, directory, switches, logger, i
   }
   let intent
   try {
-    intent = image
-      ? await client.sendImage({ ...image, threadId: resolved.threadId, idempotencyKey,
-        timeoutMs: config.sendWaitTimeoutMs, checkSwitches })
-      : await client.sendText({
+    const mediaOptions = { threadId: resolved.threadId, idempotencyKey, timeoutMs: config.sendWaitTimeoutMs, checkSwitches }
+    if (stickerSend) {
+      intent = await sendSavedSticker(client, { ...mediaOptions, stickerId: body.sticker_id })
+    } else if (image) {
+      intent = await client.sendImage({ ...mediaOptions, ...image })
+    } else {
+      intent = await client.sendText({
         threadId: resolved.threadId, text, idempotencyKey, manual, requireManualScope,
         ...(quote ? { quote } : {}),
         ...(incomingReply ? { incomingReply, legacyManagedGroupReply } : {}),
         ...(!manual && body.native_reply_source ? { replySource: body.native_reply_source } : {}),
       })
+    }
   } catch (error) {
     if (error?.code === 'owner_already_replied') {
       // 抑制结果是正常终态，调用方不用重试，也不能把它记为已投递。
@@ -957,14 +1001,17 @@ async function handleSend({ body, config, client, directory, switches, logger, i
     }
     if (error?.code === 'outbound_recipient_denied') throw new HttpError(403, error.message)
     if (error?.code === 'auto_send_required') throw new HttpError(409, error.message)
+    if (stickerSend && error instanceof UpstreamError) {
+      throw new HttpError([400, 403, 404, 409].includes(error.status) ? error.status : 502, '微信通道暂时无法发送所选收藏表情。')
+    }
     if (image && error instanceof UpstreamError && error.status === 404) {
       throw new HttpError(501, '当前 AgentWeChat 不支持手动发送图片。', { code: 'wechat_image_send_unsupported' })
     }
     if (image && error instanceof UpstreamError) throw new HttpError(502, '微信通道暂时无法处理这张图片。')
     throw error
   }
-  if (!image && !intent?.id) throw new HttpError(502, 'upstream returned no send id', { send: intent })
-  const state = image ? intent : await client.waitForSend(intent.id, { timeoutMs: config.sendWaitTimeoutMs })
+  if (!mediaSend && !intent?.id) throw new HttpError(502, 'upstream returned no send id', { send: intent })
+  const state = mediaSend ? intent : await client.waitForSend(intent.id, { timeoutMs: config.sendWaitTimeoutMs })
   const payload = statePayload(state || intent)
   logger.info?.(
     `manual send target=${resolved.threadId} kind=${resolved.kind} state=${payload.state || '-'} send=${payload.send_id || '-'}`,
@@ -977,7 +1024,7 @@ async function handleSend({ body, config, client, directory, switches, logger, i
       to: target,
       target_type: resolved.kind,
       thread_id: resolved.threadId,
-      deduplicated: image ? intent.deduplicated : false,
+      deduplicated: mediaSend ? intent.deduplicated : false,
       ...payload,
       reference_pending: false,
     }

@@ -8,6 +8,8 @@ from copy import deepcopy
 from time import time
 from typing import Any
 
+from ...group_chat.topic_models import GroupReferenceRecall
+
 
 class InMemoryChannelObservationsStoreMixin:
     """镜像持久化观察API，且不将其混入Agent轮次。"""
@@ -30,14 +32,19 @@ class InMemoryChannelObservationsStoreMixin:
             self.channel_observations[f"{channel}:{source_message_id}"] = record
         return dict(record)
 
-    def enqueue_channel_ingress(self, observation: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    def enqueue_channel_ingress(
+        self, observation: dict[str, Any], *, group_recall: GroupReferenceRecall | None = None,
+    ) -> tuple[dict[str, Any], bool]:
         """用相同消息键保留首次入站观察及原有插入顺序。"""
         key = f'{observation["channel"]}:{observation["source_message_id"]}'
         with self._lock:
             existing = self.channel_observations.get(key)
             if existing is not None:
                 return deepcopy(existing), False
-            return self.upsert_channel_observation(deepcopy(observation)), True
+            saved = self.upsert_channel_observation(deepcopy(observation))
+            if group_recall is not None:
+                self.revoke_group_topic_reference(group_recall)
+            return saved, True
 
     def next_channel_ingress(
         self, excluded_conversations: set[str], *, route_mode: str | None = None,
@@ -79,6 +86,23 @@ class InMemoryChannelObservationsStoreMixin:
                 and row["route_mode"] == "ingress_queue"
                 for row in self.channel_observations.values()
             )
+
+    def latest_channel_room_topic(self, channel: str, room_id: str, *, account: str) -> str:
+        """与持久库按首次接收顺序核对最近群标题；旧消息完成后台路由不会改变这一顺序。"""
+        with self._lock:
+            for row in reversed(self.channel_observations.values()):
+                if row.get("channel") != channel or row.get("room_id") != room_id or not row.get("is_room"):
+                    continue
+                raw = row.get("payload", {}).get("raw_payload", {})
+                if not isinstance(raw, dict):
+                    continue
+                binding = raw.get("agent_wechat_account")
+                if channel == "agent-wechat":
+                    native = raw.get("payload")
+                    binding = native.get("account_id") if isinstance(native, dict) else None
+                if (binding or "") == account:
+                    return str(row.get("room_topic") or "")
+            return ""
 
     def list_channel_observations(
         self,

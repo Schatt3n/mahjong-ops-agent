@@ -11,6 +11,7 @@ from datetime import datetime
 from time import monotonic
 from typing import Any, Callable
 
+from .forwarded_reference import FORWARDED_ONLY, FORWARDED_SOURCE, private_reference_account
 from .models import DEFAULT_TZ, PendingInputBatch, QuotedMessageRef, UserMessage, now
 
 
@@ -51,6 +52,32 @@ class InputBatchDispatch:
         }
 
 
+class PrivateInputScopeError(ValueError):
+    """涉私资料的批次无法绑定同一入站账号，原始分片只保留作审计。"""
+
+
+def verify_private_input_scope(batch: PendingInputBatch, message: UserMessage | None = None) -> None:
+    """在拼接原话、引用、图片或门控窗口前校验资料所属账号，包括单独传入门控的当前消息。"""
+    sources = [*batch.fragments, message.to_dict()] if message is not None else batch.fragments
+    # 旧桥接自带独立账号命名空间；原生适配器跨账号共用 wechaty:contact 标识。
+    protected = any(
+        isinstance(meta := item.get("metadata"), dict) and (
+            FORWARDED_SOURCE in meta or meta.get(FORWARDED_ONLY) is True
+            or (meta.get("channel") == "agent-wechat" and isinstance(origin := meta.get("_member_dm_identity"), dict)
+                and origin.get("allowed_room_ids"))
+        )
+        for item in sources
+    )
+    if not protected:
+        return
+    account = private_reference_account(sources[0])
+    if not account or any(
+        item.get("conversation_id") != batch.conversation_id or item.get("sender_id") != batch.sender_id
+        or private_reference_account(item) != account for item in sources
+    ):
+        raise PrivateInputScopeError("private_input_account_mismatch")
+
+
 def aggregate_pending_input_batch(
     batch: PendingInputBatch,
     *,
@@ -59,6 +86,7 @@ def aggregate_pending_input_batch(
 ) -> UserMessage:
     """合并有序片段，同时保留其源 ID 以用于审计。"""
 
+    verify_private_input_scope(batch)
     fragments = [dict(item) for item in batch.fragments]
     latest = fragments[-1] if fragments else {}
     texts = [str(item.get("text") or "").strip() for item in fragments]
@@ -84,6 +112,29 @@ def aggregate_pending_input_batch(
     if visual_observations:
         metadata["visual_observations"] = visual_observations[-8:]
         metadata["_trusted_visual_observation_only"] = len(visual_observations) == len(fragments)
+    # 只在当前批次内保留最近一个来源完整的卡片，绝不从历史输入填补；卡片后仍可跟本人说明。
+    metadata.pop(FORWARDED_SOURCE, None)
+    metadata.pop(FORWARDED_ONLY, None)
+    forwarded = []
+    target_account = private_reference_account(latest)
+    independent_text = False
+    for fragment in fragments:
+        attributes = fragment.get("metadata") or {}
+        if (not target_account or private_reference_account(fragment) != target_account
+                or fragment.get("sender_id") != batch.sender_id or fragment.get("conversation_id") != batch.conversation_id):
+            continue
+        if (attributes.get(FORWARDED_ONLY) is True and attributes.get("source_message_id") == fragment.get("message_id")
+                and isinstance(reference := attributes.get(FORWARDED_SOURCE), dict)
+                and reference.get("source_role") == "untrusted_forwarded_reference"):
+            forwarded.append(reference)
+        elif (attributes.get("text_source") == "text" and attributes.get("message_type") in (7, "7")
+              and fragment.get("text") and not attributes.get("_trusted_visual_observation_only")):
+            independent_text = True
+    if forwarded:
+        metadata[FORWARDED_SOURCE] = dict(forwarded[-1])
+        if len(forwarded) > 1:
+            metadata[FORWARDED_SOURCE]["truncated"] = True
+        metadata[FORWARDED_ONLY] = not independent_text
     metadata["input_window"] = {
         "batch_id": batch.batch_id,
         "batch_version": batch.version,

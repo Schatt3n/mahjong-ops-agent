@@ -2,7 +2,7 @@
 /**
  * 检查上游合同是否漂移。
  *
- * 默认检查固定发布的 v2.5.0 OpenAPI；要预检新版本时传 `--url` 或先下载后用 `--file`。
+ * 默认检查固定发布的 v4.2.0 OpenAPI；要预检新版本时传 `--url` 或先下载后用 `--file`。
  * 有破坏性变化时输出 JSON 并非零退出，供 CI 或人工升级前检查使用。
  */
 import fs from 'node:fs/promises'

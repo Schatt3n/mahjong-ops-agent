@@ -95,6 +95,39 @@ const okFetch = async () =>
     headers: { 'Content-Type': 'application/json' },
   })
 
+test('群撤回重新核对原件，通知与历史重播使用同一事件键，独立于原消息且不带回复授权', async () => {
+  const row = incoming('group-original', { accountId: 'acc', body: '[Message recalled]',
+    recall: { observedAt: '2026-12-09T08:00:00Z' } })
+  const requests = []
+  const { adapter } = makeAdapter({
+    dir: tempDir(), messages: new Map([[row.id, row]]), deferAutomaticReplies: true,
+    switches: { autoSendReply: true, sendChannelEnabled: true }, fetchImpl: async (_, request) => {
+      requests.push(request)
+      return Response.json({ ok: true, accepted: true }, { status: 202 })
+    },
+  })
+  const data = { messageId: row.id, threadId: row.threadId }
+  for (const kind of ['message.recalled', 'message.committed']) await adapter.handleEvent({ kind, data, cursor: '8' })
+  assert.equal(requests.length, 2)
+  const payload = JSON.parse(requests[0].body)
+  assert.equal(payload.message_id, JSON.parse(requests[1].body).message_id)
+  assert.notEqual(payload.message_id, row.id)
+  assert.equal(payload.source_message_id, payload.message_id)
+  assert.deepEqual([payload.event_type, payload.target_message_id, payload.sender_id, payload.room.id],
+    ['message_recalled', row.id, row.senderId, row.threadId])
+  assert.equal(payload.payload.id, row.id)
+  assert.equal(payload.payload.recall.observedAt, row.recall.observedAt)
+  assert.equal(payload.native_reply_source, undefined)
+  assert.equal(requests[0].headers.Prefer, 'respond-async')
+  assert.equal(requests[0].headers['X-Mahjong-Agent-Wechat-Deferred-Reply'], undefined)
+  assert.deepEqual(adapter.ingressDeliveryOptions(payload), { respondAsync: true, deferredReply: false })
+  assert.equal(await adapter.maybeSendReply(payload, { route_result: { agent_result: { final_reply: '模拟异常回执' } } }), null)
+  await assert.rejects(adapter.handleEvent({ kind: 'message.recalled', data: { ...data, threadId: 'other@chatroom' } }))
+  row.direction = 'outgoing'
+  await adapter.handleEvent({ kind: 'message.recalled', data })
+  assert.equal(requests.length, 2)
+})
+
 test('正常入站投递到 Runtime', async () => {
   const calls = []
   const { adapter } = makeAdapter({

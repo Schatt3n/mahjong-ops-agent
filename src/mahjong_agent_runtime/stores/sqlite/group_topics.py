@@ -1,6 +1,8 @@
 """持久保存群话题、不可变来源与个人目标关联；Redis 不参与事实提交事务。"""
 
-from ...group_chat.topic_models import prepare_topic_record, prepare_topic_binding, topic_source_key, topic_is_hot
+import json
+
+from ...group_chat.topic_models import GroupReferenceRecall, prepare_topic_record, prepare_topic_binding, topic_source_key, topic_is_hot
 from ...models import DEFAULT_TZ, now
 from .serialization import _dumps, _loads
 
@@ -49,6 +51,53 @@ class SQLiteGroupTopicStoreMixin:
             self._connection.execute('''INSERT INTO runtime_group_topic_messages(source_key,channel,room_id,customer_id,message_id,topic_id,sent_at,payload)
                 VALUES(?,?,?,?,?,?,?,?)''',(message['source_key'],message['channel'],message['room_id'],message['customer_id'],message['message_id'],
                                           message['topic_id'],message['sent_at'],_dumps(message)))
+            return result
+
+    def revoke_group_topic_reference(self, source: GroupReferenceRecall):
+        """按物理消息来源幂等记下撤回，也覆盖尚在分类或重新绑定客户的消息。"""
+        with self._write_transaction():
+            self._revoke_group_topic_reference_in_transaction(source)
+
+    def _revoke_group_topic_reference_in_transaction(self, source: GroupReferenceRecall):
+        """复用调用方的事务，使撤回与异步入站记录同时可见。"""
+        self._connection.execute("""
+            INSERT OR IGNORE INTO runtime_group_topic_reference_revocations
+            (channel,room_id,external_user_id,message_id,account) VALUES (?,?,?,?,?)
+        """, source)
+
+    def list_member_dm_reference_sources(self, identity, *, since, until, allowed_rooms, account):
+        """在同一查询中按渠道身份、现行群授权和撤回凭据筛选，再取最近三条。"""
+        with self._lock:
+            rows = self._connection.execute("""
+                SELECT m.channel,m.room_id,m.message_id,json_extract(m.payload, '$.intent') AS intent,
+                       json_extract(m.payload, '$.member_dm_sent_at') AS member_dm_sent_at,
+                       json_extract(m.payload, '$.member_dm_discussed_subject') AS discussed_subject,
+                       CASE WHEN json_type(m.payload, '$.classification.constraints')='object'
+                            THEN json_extract(m.payload, '$.classification.constraints') ELSE '{}' END AS constraints
+                FROM runtime_group_topic_messages m
+                JOIN runtime_group_room_policies p ON p.room_id=m.room_id AND p.channel=m.channel
+                JOIN runtime_channel_identities i ON i.channel=m.channel AND i.customer_id=m.customer_id
+                WHERE m.channel=? AND m.customer_id=? AND i.external_user_id=?
+                  AND json_extract(i.payload, '$.private_conversation_id')=?
+                  AND p.managed=1 AND p.allow_member_dm_reference=1
+                  AND json_extract(m.payload, '$.member_dm_external_id')=i.external_user_id
+                  AND json_extract(m.payload, '$.member_dm_account')=?
+                  AND json_extract(m.payload, '$.member_dm_sent_at') BETWEEN ? AND ?
+                  AND m.room_id IN (SELECT value FROM json_each(?))
+                  AND NOT EXISTS (SELECT 1 FROM runtime_group_topic_reference_revocations r
+                                  WHERE r.channel=m.channel AND r.room_id=m.room_id AND r.message_id=m.message_id
+                                    AND r.external_user_id=i.external_user_id
+                                    AND r.account=json_extract(m.payload, '$.member_dm_account'))
+                ORDER BY json_extract(m.payload, '$.member_dm_sent_at') DESC, m.source_key DESC LIMIT 3
+            """, (identity.channel, identity.customer_id, identity.external_user_id, identity.private_conversation_id, account,
+                  since.astimezone(DEFAULT_TZ).isoformat(), until.astimezone(DEFAULT_TZ).isoformat(),
+                  json.dumps(allowed_rooms))).fetchall()
+            result = []
+            for row in rows:
+                source = dict(row)
+                source['discussed_subject'] = _loads(source['discussed_subject']) if source['discussed_subject'] else {}
+                source['classification'] = {'constraints': _loads(source.pop('constraints'))}
+                result.append(source)
             return result
 
     def list_group_topics(self, *, room_id, customer_id=None, at=None, limit=5, include_cold=False):

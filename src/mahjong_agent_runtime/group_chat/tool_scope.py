@@ -52,7 +52,10 @@ def tool_execution_scope(store, message):
         return "full_table_notice_read_only"
     if waiting_match_notice_game(message) is not None:
         return "waiting_match_notice_read_only"
-    # Private media has observations but carries no independently typed authorization.
+    # 只有合并转发卡片时，卡片中的第三人没有以当前客户身份调用任何工具的权限。
+    if message.metadata.get("_trusted_forwarded_reference_only") is True:
+        return "forwarded_reference_only"
+    # 图片或表情单独发来时只提供观察资料。
     if message.metadata.get("_trusted_visual_observation_only") is True:
         return "visual_read_only"
     record = verified_topic_message(store, message)

@@ -28,12 +28,18 @@ def build_customer_context(
     conversation_id: str,
     sender_id: str,
     task_context: ConversationTaskContext | None,
+    private_visibility: bool = True,
 ) -> CustomerContextBundle:
     """只读客户专属事实，并按 ``task_context_id`` 隔离任务期内草稿。
 
     正式画像与根据实际到店推导的偏好各自保留来源。待审候选仅作为当前范围内证据。
     """
 
+    task_memories = store.task_memory_context(conversation_id, sender_id)
+    pending_memory_candidates = store.pending_memory_candidates_for_context(conversation_id, sender_id)
+    if not private_visibility:
+        # 群内本人会话可以续接该会话的条件。跨会话画像、到店偏好和私发草稿留在私聊。
+        return CustomerContextBundle(None, {}, task_memories, pending_memory_candidates, [])
     profile = store.customers.get(sender_id)
     profile_context = profile.to_model_context() if profile else None
     preference = store.completed_game_preference(sender_id) if profile is not None else None
@@ -42,8 +48,6 @@ def build_customer_context(
     party_history = dict(
         customer_party_history(store, sender_id, completed_preference=preference)
     )
-    task_memories = store.task_memory_context(conversation_id, sender_id)
-    pending_memory_candidates = store.pending_memory_candidates_for_context(conversation_id, sender_id)
     outbound_message_drafts = [
         outbound_message_draft_for_model_context(item, store.customers)
         for item in store.outbound_message_drafts.values()

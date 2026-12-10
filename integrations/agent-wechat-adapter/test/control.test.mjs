@@ -1656,3 +1656,50 @@ test('手动文字发送支持同会话引用并拒绝跨会话伪造引用', as
     assert.equal(sent.length, 1)
   })
 })
+
+test('表情包控制面要求凭证、单条精确选择、手动白名单、总闸和人工请求幂等身份', async () => {
+  const stickerId = 'abcdef0123456789abcdef0123456789'
+  const request = { to: IMAGE_REQUEST.to, target_type: 'direct', exact_target: true, source_trace_id: 'manual_sticker_fixture', sticker_id: stickerId }
+  const calls = []
+  const result = { id: 'job_saved', kind: 'sticker_send', accountId: 'acc', threadId: request.to, state: 'available',
+    result: { serverAcceptance: 'accepted', profileWriteback: 'complete', messageId: 'out-1', serverMessageId: '4321' } }
+  const allowed = { direct: true, group: true, observed: [], groupPermissions: [], recipients: [{ thread_id: request.to, label: '李姐' }] }
+  await withServer({ autoSendReply: false, sendChannelEnabled: false, configOverrides: { agentToken: 'runtime-fixture' },
+    clientOverrides: {
+      contactPolicy: async () => allowed,
+      accountRequest: async () => ({ items: [{ id: stickerId, caption: '笑', original: null }] }),
+      getSendByKey: async key => {
+        if (key === calls[0]?.idempotencyKey) return result
+        throw Object.assign(new Error('not found'), { status: 404 })
+      },
+      submitSavedSticker: async opts => { calls.push(opts); return result },
+    },
+  }, async ({ call, switches, config }) => {
+    const post = (changes = {}, headers = IMAGE_HEADERS) =>
+      call('/send-sticker', { method: 'POST', headers, body: JSON.stringify({ ...request, ...changes }) })
+    assert.equal((await call('/stickers')).status, 401)
+    assert.equal((await call('/stickers/preview?id=bad')).status, 401)
+    assert.deepEqual((await call('/stickers', { headers: IMAGE_HEADERS })).body.items, [{ id: stickerId, caption: '笑' }])
+    assert.equal((await call('/stickers/preview?id=../other', { headers: IMAGE_HEADERS })).status, 400)
+    assert.equal((await post({}, {})).status, 401)
+    assert.equal((await post()).status, 409)
+    switches.sendChannelEnabled = true
+    config.dryRun = true
+    assert.equal((await post()).status, 409)
+    config.dryRun = false
+    assert.equal((await post({ source: 'auto' })).status, 409)
+    switches.autoSendReply = true
+    for (const change of [{ exact_target: false }, { text: '甲' }, { image: {} }, { source: 'auto' }, { source: 'human_approved_invite' },
+      { source_trace_id: '' }, { sticker_id: '../file' }, { quote: { message_id: 'm', server_id: '123' } }]) {
+      assert.equal((await post(change)).status, 400)
+    }
+    assert.equal((await post({ to: 'wxid_other' })).status, 403)
+    switches.autoSendReply = false
+    assert.equal(calls.length, 0)
+    assert.equal((await post()).body.server_message_id, '4321')
+    assert.equal((await post()).body.deduplicated, true)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].stickerId, stickerId)
+    assert.match(calls[0].idempotencyKey, /sticker:manual_sticker_fixture/)
+  })
+})

@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from ...friend_request_drafts import FriendRequestDraft
+from ...group_chat.topic_models import GroupReferenceRecall
 from ...models import (
     AgentRuntimeResult,
     ConversationCheckpoint,
@@ -109,6 +110,7 @@ class InMemoryAgentStore(
     channel_switches: dict[str, Any] = field(default_factory=dict)
     group_topics: dict[str, dict] = field(default_factory=dict)
     group_topic_messages: dict[str, dict] = field(default_factory=dict)
+    group_topic_reference_revocations: set[GroupReferenceRecall] = field(default_factory=set)
     group_topic_bindings: dict[str, dict] = field(default_factory=dict)
     channel_observations: dict[str, dict[str, Any]] = field(default_factory=dict)
     agent_runs: dict[str, Any] = field(default_factory=dict)

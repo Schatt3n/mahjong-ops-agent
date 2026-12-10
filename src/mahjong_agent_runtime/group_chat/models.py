@@ -91,6 +91,7 @@ class GroupRoomPolicy:
     board_min_publish_interval_seconds: int = 0
     board_max_publish_interval_seconds: int = 0
     board_skip_published_game_updates: bool = False
+    allow_member_dm_reference: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """转换为只包含可序列化字段的字典表示。"""

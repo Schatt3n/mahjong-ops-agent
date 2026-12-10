@@ -1263,6 +1263,119 @@ def owner_console_image_request(local_agent_http):
     return draft, send
 
 
+def test_owner_console_favorite_sticker_uses_exact_manual_intent(monkeypatch):
+    """收藏标识加入幂等身份，混合草稿和缺少平台回执的结果均不会被记作已送达。"""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    app = load_app_module()
+    runtime = SimpleNamespace(store=InMemoryAgentStore(), trace_recorder=InMemoryTraceRecorder())
+    draft = {"recipient_id": "wxid_sample", "kind": "direct", "request_id": "sticker-attempt",
+             "sticker_id": "0123456789abcdef" * 2}
+    bridge = Mock(return_value=({"ok": True, "state": "accepted", "thread_id": "wxid_sample",
+                                 "server_message_id": "1234"}, 200))
+    monkeypatch.setattr(app, "wechat_console_bridge", bridge)
+    for extra in ({"sticker_id": "../file"}, {"sticker_id": None}, {"text": "另一条草稿"},
+                  {"image": {}}, {"quote": {}}, {"kind": "group"}):
+        assert app.send_wechat_console_message(runtime, draft | extra)[1] == 400
+    bridge.assert_not_called()
+    for _ in range(2):
+        result, status = app.send_wechat_console_message(runtime, draft)
+        assert status == 200 and result["sent"] and result["context_recorded"]
+    first, retry = bridge.call_args_list
+    assert first == retry and first.args == ("/send-sticker",)
+    assert first.kwargs["payload"] == {"to": "wxid_sample", "target_type": "direct", "exact_target": True,
+                                        "sticker_id": draft["sticker_id"], "source_trace_id": result["trace_id"]}
+    turns = runtime.store.recent_turns("wechaty:contact:wxid_sample")
+    assert len(turns) == 1 and turns[0].content == "[老板发送了一条非文字消息]"
+    bridge.return_value = ({"ok": True, "state": "accepted", "thread_id": "wxid_sample"}, 200)
+    changed, status = app.send_wechat_console_message(runtime, draft | {"sticker_id": "a" * 32})
+    assert status == 502 and changed["delivery_uncertain"] and not changed["context_recorded"]
+    assert changed["trace_id"] != result["trace_id"]
+
+
+def test_owner_console_favorite_sticker_read_routes(monkeypatch):
+    """读取走老板鉴权和本地固定路由，浏览器只能取得题注和大小、格式合格的图片。"""
+    import io
+    import json
+    from email.message import Message
+    from unittest.mock import Mock
+
+    app = load_app_module()
+    sticker = "a" * 32
+    base = "/api/wechat/stickers"
+    monkeypatch.setattr(app, "_API_TOKEN", "fixture-token")
+    bridge = Mock(return_value=({"ok": True, "items": [
+        {"id": sticker, "caption": "合成收藏", "original": {"path": "/private/image"}},
+        {"id": "https://example.invalid/x"},
+    ]}, 200))
+    monkeypatch.setattr(app, "wechat_console_bridge", bridge)
+    control = Mock()
+    monkeypatch.setattr(app, "open_local_control_request", control)
+
+    def get(path, *, token="fixture-token", host="localhost"):
+        handler = object.__new__(app.AgentRuntimeHandler)
+        handler.path = path
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.headers = {"Authorization": f"Bearer {token}", "Host": host}
+        handler.send_response = Mock()
+        headers = {}
+        handler.send_header = headers.__setitem__
+        handler.end_headers = Mock()
+        handler.wfile = io.BytesIO()
+        handler.do_GET()
+        return handler.send_response.call_args.args[0], headers, handler.wfile.getvalue()
+
+    preview = f"{base}/preview?id={sticker}"
+    assert get(base, token="invalid")[0] == 401
+    assert get(preview, host="external.invalid")[0] == 403
+    assert get(base + "?path=elsewhere")[0] == 400
+    assert get(preview + "&id=" + sticker)[0] == 400
+    assert get(base + "/preview?id=..%2fprivate")[0] == 400
+    bridge.assert_not_called()
+    control.assert_not_called()
+    status, headers, body = get(base)
+    assert status == 200 and headers["Cache-Control"] == "no-store"
+    assert json.loads(body) == {"ok": True, "items": [{"id": sticker, "caption": "合成收藏"}]}
+    bridge.assert_called_once_with("/stickers", timeout_seconds=12)
+    png = b"\x89PNG\r\n\x1a\nfixture"
+    monkeypatch.setattr(app, "WECHAT_STICKER_PREVIEW_MAX_BYTES", len(png))
+    for mime, content, expected in (("image/png", png, 200), ("image/svg+xml", b"<svg/>", 415),
+                                    ("image/png", b"wrong", 415), ("image/png", png + b"x", 413)):
+        upstream = io.BytesIO(content)
+        upstream.headers = Message()
+        upstream.headers["Content-Type"] = mime
+        control.return_value = upstream
+        status, headers, body = get(preview)
+        assert status == expected
+        control.assert_called_with(f"/stickers/preview?id={sticker}", timeout_seconds=25)
+        if expected == 200:
+            assert body == png and headers["Content-Type"] == mime
+            assert headers["X-Content-Type-Options"] == "nosniff" and "no-store" in headers["Cache-Control"]
+
+
+def test_owner_console_forwarded_history_projects_only_display_fields(monkeypatch):
+    """老板历史页单独投影限长的转发子项，丢弃微信内部账号、附件地址和原始记录。"""
+    app = load_app_module()
+    child = {"sender": "客人", "at": "2026-12-10 16:29", "text": "好" * 1001, "sender_id": "private"}
+    history = {"title": "两位客人的聊天记录", "items": [child] * 33, "total": 33, "summary": "重复正文"}
+    row = {"id": "forward1", "at": "2026-12-10T16:30:00+08:00", "direction": "inbound", "author": "contact",
+           "text": "原始正文", "chat_history": history}
+    page = {"ok": True, "id": "wxid_sample", "kind": "direct", "items": [row], "nextCursor": None}
+    monkeypatch.setattr(app, "wechat_console_bridge", lambda *args, **kwargs: (page, 200))
+    data, status = app.wechat_console_conversation("wxid_sample", "direct", "", "40")
+    assert status == 200
+    visible = data["items"][0]
+    assert visible["text"] == history["title"]
+    assert visible["chat_history"] == {"title": history["title"], "total": 33,
+                                       "items": [{"sender": "客人", "at": child["at"], "text": "好" * 1000}] * 32}
+    history.update(items=[], total=0, summary="客人说好。", truncated=True)
+    data, status = app.wechat_console_conversation("wxid_sample", "direct", "", "40")
+    assert status == 200 and data["items"][0]["chat_history"] == {
+        "title": history["title"], "items": [], "total": 0, "summary": "客人说好。", "truncated": True,
+    }
+
+
 def test_wechat_console_rejects_invalid_images_and_retains_the_text_body_limit(
     local_agent_http, local_wechat_bridge, owner_console_image_request, monkeypatch,
 ) -> None:

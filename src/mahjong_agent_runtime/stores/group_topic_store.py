@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from ..group_chat.topic_models import GroupReferenceRecall
 
 
 class GroupTopicStore(Protocol):
@@ -26,9 +29,19 @@ class GroupTopicStore(Protocol):
         text: str, sent_at: datetime, intent: str, topic_id: str | None = None,
         public_summary: dict | None = None, classification: dict | None = None,
         expected_version: int | None = None, trace_id: str = '', idle_seconds: int = 1800,
-        create_topic: bool = True,
+        create_topic: bool = True, member_dm_external_id: str | None = None,
+        member_dm_sent_at: datetime | None = None, member_dm_account: str = "",
     ) -> dict:
         """原子记录来源与话题 CAS；重放返回原分类且不更新活跃时间。"""
+        ...
+
+    def revoke_group_topic_reference(self, source: GroupReferenceRecall) -> None:
+        """撤销唯一群来源的私聊引用资格，撤回先于分类落库也有效。"""
+        ...
+
+    def list_member_dm_reference_sources(self, identity, *, since: datetime, until: datetime,
+                                         allowed_rooms: list[str], account: str) -> list[dict]:
+        """只查询同一已绑定身份在当前授权群内、时间窗中最近三条有效来源。"""
         ...
 
     def list_group_topics(self, *, room_id: str, customer_id: str | None = None,

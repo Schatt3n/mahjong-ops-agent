@@ -1,9 +1,9 @@
-"""加载并渲染可选的本机老板口吻档案，供主 Agent 静态系统前缀复用。
+"""为主 Agent 和微信闲聊装配稳定的互动原则与可选门店口吻档案。
 
 职责边界：
-- 仅负责从本机配置文件读取语气习惯与口吻样例，生成字节稳定的中文参考段落；
+- 两个生成入口共享表达方式，各自保留原有的任务和输出合同；
 - 明确声明该段落只影响表达风格，不改变任何业务事实、权限、隐私或工具合同；
-- 文件缺失、为空或格式异常时静默返回空串，避免影响主流程与默认测试。
+- 可选档案缺失、为空或格式异常时只使用通用互动原则。
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 OWNER_STYLE_PROFILE_ENV_VAR = "MAHJONG_WECHAT_OWNER_STYLE_PROFILE_PATH"
+_INTERACTION_PATH = Path(__file__).resolve().parents[2] / "prompts" / "owner_interaction.md"
 
 _MAX_HABITS = 12
 _MAX_TONE_RULES = 8
@@ -129,8 +130,16 @@ def render_owner_style_profile_section(path: Path | None) -> str:
     return rendered
 
 
+def owner_system_prompt(prompt_path: Path, profile_path: Path | None) -> str:
+    """只拼接静态文本以复用前缀缓存，来话、关系和实时处境由各入口的动态消息提供。"""
+    task = prompt_path.read_text(encoding="utf-8")
+    interaction = _INTERACTION_PATH.read_text(encoding="utf-8").strip()
+    return f"{task}\n\n{interaction}" + render_owner_style_profile_section(profile_path)
+
+
 __all__ = [
     "OWNER_STYLE_PROFILE_ENV_VAR",
+    "owner_system_prompt",
     "render_owner_style_profile_section",
     "resolve_owner_style_profile_path",
 ]

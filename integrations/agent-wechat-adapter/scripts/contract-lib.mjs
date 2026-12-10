@@ -7,8 +7,8 @@
 import { createHash } from 'node:crypto'
 
 /** 适配器当前对齐并验证过的上游发布版本。 */
-export const PINNED_UPSTREAM_VERSION = 'v2.5.0'
-export const PINNED_UPSTREAM_COMMIT = 'ce5c0687c0e99e3f93fd85266baa3fad26d63a11'
+export const PINNED_UPSTREAM_VERSION = 'v4.2.0'
+export const PINNED_UPSTREAM_COMMIT = '4078ab6c25e97cbd0b18bef9b1d2751f872c552e'
 export const PINNED_OPENAPI_URL =
   `https://raw.githubusercontent.com/thisnick/agent-wechat/${PINNED_UPSTREAM_VERSION}/interfaces/http/openapi.json`
 export const PINNED_SOURCE_LABEL =
@@ -27,6 +27,9 @@ export const CRITICAL_PATHS = {
   '/v1/accounts/{a}/sends': ['post'],
   '/v1/accounts/{a}/sends/{id}': ['get'],
   '/v1/accounts/{a}/sends/by-idempotency-key': ['get'],
+  '/v1/accounts/{a}/custom-stickers': ['get'],
+  '/v1/accounts/{a}/custom-stickers/{id}': ['get'],
+  '/v1/accounts/{a}/sticker-downloads': ['post'],
   '/v1/accounts/{a}/uploads': ['post'],
   '/v1/accounts/{a}/uploads/{id}': ['delete'],
   '/v1/accounts/{a}/contacts': ['get'],
@@ -43,7 +46,13 @@ export const CRITICAL_PATHS = {
 
 /** 适配器读取的 schema 字段。`required` 变化视为破坏性漂移。 */
 export const CRITICAL_SCHEMAS = {
-  NativeMessage: ['id', 'accountId', 'threadId', 'senderId', 'body', 'type', 'appMessageType', 'direction', 'createdAt', 'serverId', 'mentions', 'quote', 'media', 'recall'],
+  NativeMessage: ['id', 'accountId', 'threadId', 'senderId', 'body', 'type', 'appMessageType', 'direction', 'createdAt', 'serverId', 'mentions', 'quote', 'media', 'recall', 'chatHistory'],
+  ChatHistory: ['title', 'items', 'truncated'],
+  ChatHistoryItem: ['kind', 'senderName', 'sentAtText', 'sentAt', 'text', 'dataType'],
+  CustomSticker: ['id', 'caption', 'original'],
+  CustomStickerList: ['items', 'freshness'],
+  StickerSendRequest: ['threadId', 'kind', 'source'],
+  StickerDownloadRequest: ['stickerId'],
   NativeMessagePage: ['items', 'nextCursor'],
   NativeEvent: ['kind', 'data', 'cursor', 'createdAt'],
   NativeSendIntent: ['id', 'accountId', 'destination', 'state', 'localMessageId', 'serverId', 'errorCode'],

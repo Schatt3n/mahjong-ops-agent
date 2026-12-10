@@ -7,6 +7,7 @@
  * - 外发默认关闭，且 needs_review 一律不自动重发。
  */
 import { readFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { buildChannelPayload, isChatroomId, isOwnerMessageEvent, replyIdempotencyKey, shouldForwardMessage, SYSTEM_MESSAGE_TYPE } from './normalize.mjs'
 import { appendDelivery, loadCursor, loadDeliveryLedger, persistToSpool, listSpool, removeSpoolFile, saveCursor } from './state.mjs'
 import { groupPermissionRule } from './contact-policy.mjs'
@@ -268,6 +269,7 @@ export class AgentWechatAdapter {
       sender,
       thread,
       accountId: this.account?.id || '',
+      ownUsername: this.selfUsername,
     })
   }
 
@@ -286,16 +288,26 @@ export class AgentWechatAdapter {
       if (data?.kind === 'contacts' || data?.kind === 'contact_catalog') this.directory.invalidateContacts()
       return
     }
-    if (kind !== 'message.committed') return
+    if (kind !== 'message.committed' && kind !== 'message.recalled') return
     const messageId = String(data?.messageId || '').trim()
     if (!messageId) return
 
     const message = await this.client.getMessage(messageId)
-    if (!message?.id) throw new Error(`message details unavailable for ${messageId}`)
+    if (message?.id !== messageId || (data.threadId != null && message.threadId !== data.threadId)) {
+      throw new Error(`message details unavailable for ${messageId}`)
+    }
+    // 撤回通知和重放时已撤回的群消息共用一条幂等事件；以当前账号重新读取的原件绑定群和作者。
+    const roomRecall = isChatroomId(message.threadId) && (kind === 'message.recalled' || Boolean(message.recall))
+    if (kind === 'message.recalled' && !roomRecall) return
+    if (roomRecall) {
+      if (message.accountId !== this.account.id) throw new Error('group recall scope mismatch')
+      if (message.direction !== 'incoming' || !message.senderId || message.senderId === this.selfUsername) return
+      if (!message.recall?.observedAt) throw new Error('group recall not yet confirmed')
+    }
     const ownerMessage = message.direction === 'outgoing' &&
       isOwnerMessageEvent(event, message.threadId) && !message.recall && Number(message.type) !== SYSTEM_MESSAGE_TYPE
     if (
-      !shouldForwardMessage(message, {
+      !roomRecall && !shouldForwardMessage(message, {
         forwardSelfMessages: ownerMessage || this.config.forwardSelfMessages,
         forwardSystemMessages: this.config.forwardSystemMessages,
       })
@@ -305,8 +317,13 @@ export class AgentWechatAdapter {
     }
 
     const payload = await this.buildPayload(message)
-    if (ownerMessage) payload.message_origin = 'owner'
-    if (message.direction === 'incoming' && event.cursor) {
+    if (roomRecall) {
+      const scope = JSON.stringify([message.accountId, message.threadId, message.id])
+      const recallId = 'agent-wechat-recall:' + createHash('sha256').update(scope).digest('hex')
+      Object.assign(payload, { event_type: 'message_recalled', target_message_id: message.id,
+        message_id: recallId, source_message_id: recallId, text: '', raw_text: '' })
+    } else if (ownerMessage) payload.message_origin = 'owner'
+    if (!roomRecall && message.direction === 'incoming' && event.cursor) {
       // 将原生游标和账号锚点随消息落库，延迟/恢复的回复也能按同一条消息复查。
       payload.native_reply_source = {
         cursor: String(event.cursor),
@@ -350,6 +367,8 @@ export class AgentWechatAdapter {
 
   /** 运行进程只等待持久接收，并将可能发送的回复交给 Runtime 后台回调。 */
   ingressDeliveryOptions(payload) {
+    // 撤回通知及其重播只更新原话可见性，持久接收后推进游标，不登记延迟回复。
+    if (payload.event_type === 'message_recalled') return { respondAsync: true, deferredReply: false }
     return {
       respondAsync: this.deferAutomaticReplies || this.durableIngressOnly(),
       deferredReply: Boolean(this.deferAutomaticReplies && !payload.self_message &&
@@ -370,7 +389,7 @@ export class AgentWechatAdapter {
 
   /** 回发 Runtime 的最终回复；默认关闭，失败只记录不重发。 */
   async maybeSendReply(payload, result) {
-    if (payload?.self_message) return null
+    if (payload?.self_message || payload?.event_type === 'message_recalled') return null
     if (this.config.dryRun || !this.switches.sendChannelEnabled || !this.switches.autoSendReply) {
       this.logger.info(`reply withheld because send switches are off trace=${result?.trace_id || '-'}`)
       return null

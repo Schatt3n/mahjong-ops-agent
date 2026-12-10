@@ -302,6 +302,49 @@ def get_json(port: int, route: str, token: str = "") -> tuple[int, dict]:
         conn.close()
 
 
+def post_json(port: int, route: str, body: dict, token: str = "") -> tuple[int, dict]:
+    """向本机回环控制面发送 JSON POST 请求，用于热重启后恢复外发开关。"""
+    conn = http.client.HTTPConnection(HOST, port, timeout=2)
+    payload = json.dumps(body).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Content-Length": str(len(payload))}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        conn.request("POST", route, body=payload, headers=headers)
+        with conn.getresponse() as response:
+            status = response.status
+            raw = response.read()
+            data = json.loads(raw) if raw and status == 200 else {}
+        return status, data if isinstance(data, dict) else {}
+    except (OSError, ValueError, http.client.HTTPException):
+        return 0, {}
+    finally:
+        conn.close()
+
+
+def snapshot_adapter_switches(adapter_port: int) -> dict[str, bool]:
+    """热重启前读取当前在线适配器的外发开关快照，未在线或未开启时均为 False。"""
+    status, health = get_json(adapter_port, "/health")
+    if status != 200 or health.get("adapter") != "agent-wechat":
+        return {"send_channel_enabled": False, "auto_send_reply": False}
+    return {
+        "send_channel_enabled": health.get("send_channel_enabled") is True,
+        "auto_send_reply": health.get("auto_send_reply") is True,
+    }
+
+
+def restore_adapter_switches(adapter_port: int, switches: dict[str, bool], token: str = "") -> dict[str, bool]:
+    """仅在热重启且原状态已显式开启时恢复适配器外发开关，冷启动绝不自动打开。"""
+    restored = {"send_channel_enabled": False, "auto_send_reply": False}
+    if switches.get("send_channel_enabled") is True:
+        status, data = post_json(adapter_port, "/send-channel", {"enabled": True}, token=token)
+        restored["send_channel_enabled"] = status == 200 and data.get("send_channel_enabled") is True
+    if switches.get("auto_send_reply") is True:
+        status, data = post_json(adapter_port, "/auto-send", {"enabled": True}, token=token)
+        restored["auto_send_reply"] = status == 200 and data.get("auto_send_reply") is True
+    return restored
+
+
 def existing_listener(port: int, route: str, expected: tuple[str, str]) -> dict:
     """只接入符合项目健康接口的服务，端口冲突时保留原进程。"""
     try:
@@ -527,7 +570,7 @@ class Stack:
                     raise KeyboardInterrupt
 
 
-def start(stack: Stack) -> None:
+def start(stack: Stack, *, restore_switches: dict[str, bool] | None = None) -> None:
     """校验回环配置，并按账号在线、Runtime 就绪、适配器就绪的顺序启动。"""
     upstream = urlsplit(os.getenv("MAHJONG_AGENT_WECHAT_BASE_URL") or f"http://{HOST}:6174")
     if upstream.scheme != "http" or upstream.netloc != f"{HOST}:{upstream.port}" or upstream.path not in {"", "/"} or upstream.query or upstream.fragment:
@@ -650,6 +693,16 @@ def start(stack: Stack) -> None:
     if not adapter_existing:
         stack.spawn("微信适配器", [node, ADAPTER])
         stack.wait_ready("微信适配器", lambda: get_json(adapter_port, "/health")[1].get("account_id") == account_id)
+        if restore_switches and (
+            restore_switches.get("send_channel_enabled") or restore_switches.get("auto_send_reply")
+        ):
+            control_token = os.getenv("MAHJONG_AGENT_WECHAT_CONTROL_TOKEN", "").strip()
+            restored = restore_adapter_switches(adapter_port, restore_switches, token=control_token)
+            print(
+                f"已按热重启前状态恢复外发开关：send_channel_enabled={restored['send_channel_enabled']}，"
+                f"auto_send_reply={restored['auto_send_reply']}。",
+                flush=True,
+            )
 
     workspace_url = f"{runtime_url}/"
     print(f"项目已就绪。老板工作台 {workspace_url}", flush=True)
@@ -685,8 +738,13 @@ def shutdown_notice(message: str) -> None:
 
 def main() -> int:
     """加载项目配置、持有启动锁，并在中断或失败时回收本次启动的服务。"""
-    parser = argparse.ArgumentParser(description="启动或停止棋牌室运营服务。")
+    parser = argparse.ArgumentParser(description="启动、停止或热重启棋牌室运营服务。")
     parser.add_argument("--stop", action="store_true", help="通知当前启动器有序停止本次启动的服务。")
+    parser.add_argument(
+        "--reload",
+        action="store_true",
+        help="热重启主 Agent 与微信适配器，并在重启后自动恢复原已开启的外发开关（冷启动仍默认关闭）。",
+    )
     args = parser.parse_args()
     os.chdir(ROOT)
     os.umask(0o077)
@@ -695,6 +753,11 @@ def main() -> int:
 
     load_dotenv_defaults(ROOT / ".env.wechat-stack.local")
     load_dotenv_defaults(ROOT / ".env")
+    restore_switches: dict[str, bool] | None = None
+    if args.reload:
+        adapter_port = int(os.getenv("MAHJONG_AGENT_WECHAT_CONTROL_PORT") or 8792)
+        restore_switches = snapshot_adapter_switches(adapter_port)
+        stop_running_stack()
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     stack = Stack()
     control = StopControl()
@@ -708,7 +771,7 @@ def main() -> int:
             return 0
         try:
             control.start()
-            start(stack)
+            start(stack, restore_switches=restore_switches)
             exit_code = 0
         except KeyboardInterrupt:
             exit_code = 130

@@ -20,6 +20,7 @@ from .customer_visible_contract import (
     customer_visible_text_contract_violations,
 )
 from .models import AgentAction, ToolResult, UserMessage, now
+from .forwarded_reference import FORWARDED_ONLY, FORWARDED_SOURCE
 from .domains.delivered_game_offer import DELIVERED_GAME_OFFER, ordinary_private_message
 from .domains.invitation_policy import (
     INVITE_AGREED_DURATION_REQUIRED, INVITE_DECLINE_NOT_WITHDRAWAL,
@@ -1107,8 +1108,23 @@ def build_reply_self_review_payload(
         and any("我" in str(src.get("text") or "") for src in attribution_context["sources"])
     )
     objective_state = action.objective_state
+    current_message = message.to_dict()
+    for key in (FORWARDED_SOURCE, FORWARDED_ONLY, "_member_dm_identity"):
+        current_message["metadata"].pop(key, None)
+    # 资料只供审查当前本人的私聊答复；邀约、群聊和第三方草稿与此资料隔离。
+    reviewing_private_reference = (
+        review_scope in {"reply_to_user", "casual_chat_reply"} and bool(review_items)
+        and all(item.get("recipient_id") == message.sender_id and item.get("channel") != "group" for item in review_items)
+        and metadata.get("is_room") is False and metadata.get("source") != "group" and not metadata.get("room_id")
+    )
+    if reviewing_private_reference:
+        projected = context_payload.get("current_message")
+        if isinstance(projected, dict) and (reference := (projected.get("metadata") or {}).get(FORWARDED_SOURCE)):
+            current_message["metadata"][FORWARDED_SOURCE] = reference
     payload = {
-        "current_message": message.to_dict(),
+        "current_message": current_message,
+        **({"member_dm_reference": context_payload["member_dm_reference"]}
+           if reviewing_private_reference and context_payload.get("member_dm_reference") else {}),
         **({"current_invite_decline_without_seat_release": True} if decline_without_seat_release else {}),
         **({DELIVERED_GAME_OFFER: context_payload[DELIVERED_GAME_OFFER]}
            if private_customer_reply and context_payload.get(DELIVERED_GAME_OFFER) else {}),

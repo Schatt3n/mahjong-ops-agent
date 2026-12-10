@@ -600,6 +600,18 @@ async function buildPayload(message) {
     payload: rawPayload,
     raw_observation: rawObservation(message, rawPayload, text, type),
   }
+  if (roomId && payload.self_message === false && type === bot.Message.Type.Recalled) {
+    // 只信协议解析到的同群本人原消息，撤回通知的自由文本不参与寻址。
+    const original = await message.toRecalled()
+    if (original && (await original.room())?.id === roomId && original.talker().id === senderId) {
+      payload.event_type = 'message_recalled'
+      payload.target_message_id = original.id
+    }
+  }
+  if (roomId && type === bot.Message.Type.Text) {
+    const stamp = message.date()
+    if (stamp instanceof Date && Number.isFinite(stamp.getTime())) payload.member_dm_source_at = stamp.toISOString()
+  }
   rememberContact(payload.talker)
   rememberContact(payload.listener)
   return payload

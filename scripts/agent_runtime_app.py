@@ -25,7 +25,9 @@ import time
 import xml.etree.ElementTree as ET
 from contextlib import nullcontext
 from dataclasses import asdict, replace
+from functools import partial
 from datetime import datetime, timedelta
+from http.client import HTTPException, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -88,6 +90,7 @@ from mahjong_agent_runtime import (  # noqa: E402
     next_waiting_expiry_due,
 )
 from mahjong_agent_runtime.domains.context_builders.owner_style_profile import (  # noqa: E402
+    owner_system_prompt,
     resolve_owner_style_profile_path,
 )
 from mahjong_agent_runtime.llm import (  # noqa: E402
@@ -95,6 +98,10 @@ from mahjong_agent_runtime.llm import (  # noqa: E402
     is_completion_transport_timeout, llm_conversation_scope,
 )
 from mahjong_agent_runtime.domains.context_builders import turn_payload_for_context  # noqa: E402
+from mahjong_agent_runtime.domains.context_builders.sanitization import sanitize_current_message_for_context
+from mahjong_agent_runtime.forwarded_reference import (
+    FORWARDED_ONLY, FORWARDED_SOURCE, FORWARDED_TEXT, normalize_forwarded_reference,
+)
 from mahjong_agent_runtime.domains.model_context import (  # noqa: E402
     has_agreed_game_duration, public_game_lookup_projection,
 )
@@ -127,7 +134,9 @@ from mahjong_agent_runtime.group_chat.table_departure import TABLE_GROUP_LINK, h
 from mahjong_agent_runtime.group_chat.board_trigger import schedule_board_start_boundary  # noqa: E402
 from mahjong_agent_runtime.hooks import HookEvent  # noqa: E402
 from mahjong_agent_runtime.late_arrival import late_arrival_context  # noqa: E402
-from mahjong_agent_runtime.input_aggregation import NATIVE_CASUAL_QUIET_MODE  # noqa: E402
+from mahjong_agent_runtime.input_aggregation import (  # noqa: E402
+    NATIVE_CASUAL_QUIET_MODE, PrivateInputScopeError, verify_private_input_scope,
+)
 from mahjong_agent_runtime.summary import ContextSummaryManager, ContextSummaryPolicy  # noqa: E402
 from mahjong_agent_runtime.review_config import (  # noqa: E402
     build_reply_review_client, reply_review_timeout_seconds, reply_review_runtime_config,
@@ -159,7 +168,7 @@ from mahjong_agent_runtime.group_chat.topic_service import TopicRoutingService  
 from mahjong_agent_runtime.group_chat.topic_recovery import (  # noqa: E402
     GROUP_TOPIC_RECOVERY_ROUTE, load_group_topic_recovery,
 )
-from mahjong_agent_runtime.group_chat.topic_models import validate_public_topic_summary  # noqa: E402
+from mahjong_agent_runtime.group_chat.topic_models import GroupReferenceRecall, validate_public_topic_summary  # noqa: E402
 from mahjong_agent_runtime.tracing import validate_trace  # noqa: E402
 from test_observability import observability_payload, run_fixed_suite  # noqa: E402
 from agent_wechat_media import (  # noqa: E402
@@ -214,6 +223,8 @@ WECHAT_MANUAL_IMAGE_MAX_BYTES = 5 * 1024 * 1024
 WECHAT_MANUAL_IMAGE_MAX_BASE64 = 4 * ((WECHAT_MANUAL_IMAGE_MAX_BYTES + 2) // 3)
 WECHAT_MANUAL_IMAGE_REQUEST_BYTES = WECHAT_MANUAL_IMAGE_MAX_BASE64 + 8192
 WECHAT_MANUAL_IMAGE_SIGNATURES = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
+WECHAT_STICKER_ID = re.compile(r"[0-9a-f]{32}")
+WECHAT_STICKER_PREVIEW_MAX_BYTES = 8 * 1024 * 1024
 MAX_CONCURRENT_REQUESTS = 8
 REQUESTS_PER_MINUTE = 120
 REQUEST_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
@@ -435,7 +446,7 @@ def assemble_live_runtime(
         max_tokens_per_call=env_int("MAHJONG_AGENT_MAX_TOKENS_PER_CALL", env_int("MAHJONG_LLM_MAX_TOKENS_PER_CALL", 64_000)),
         max_calls_per_turn=env_int("MAHJONG_AGENT_MAX_CALLS_PER_TURN", 8),
     )
-    return AgentRuntime(
+    runtime = AgentRuntime(
         llm_client=llm_client,
         store=store,
         tool_gateway=tool_gateway if tool_gateway is not None else ToolGateway(store=store, trace_recorder=trace),
@@ -471,6 +482,8 @@ def assemble_live_runtime(
         context_summary_manager=summary_manager,
         coordination_manager=coordination_manager,
     )
+    runtime.context_builder.member_dm_allowed_rooms = partial(allowed_member_dm_room_ids, store=store)
+    return runtime
 
 
 def build_customer_visible_text_generation_client(primary: AgentLLMConfig | None = None) -> OpenAICompatibleAgentClient | None:
@@ -572,6 +585,7 @@ def runtime_manifest(runtime: AgentRuntime) -> dict:
             "reset_state": ["/api/reset-state"],
             "wechat_console": ["/api/wechat/health", "/api/wechat/recipients", "/api/wechat/recipients/refresh",
                                "/api/wechat/conversations", "/api/wechat/conversation",
+                               "/api/wechat/stickers", "/api/wechat/stickers/preview",
                                "/wechat-permissions", "/api/wechat/permission-roster", "/api/wechat/contact-policy",
                                "/api/wechat/contact-policy/refresh",
                                "/api/wechat/group-permission", "/api/wechat/send",
@@ -1025,7 +1039,9 @@ def queue_agent_wechat_raw(runtime: AgentRuntime, payload: dict, *, deferred_rep
     observation.update(route_mode="ingress_queue", conversation_id=wechat_conversation_id(payload, channel=channel))
     if deferred_reply:
         observation["payload"]["deferred_reply_requested"] = True
-    saved, inserted = runtime.store.enqueue_channel_ingress(observation)
+    # 同事务撤回参考，私聊工作线程无需等待群事件的后续路由。
+    recall = _verified_group_reference_recall(payload, channel) if payload.get("event_type") == "message_recalled" else None
+    saved, inserted = runtime.store.enqueue_channel_ingress(observation, group_recall=recall)
     if inserted:
         try:
             append_channel_raw_evidence(
@@ -1357,6 +1373,44 @@ def text_from_wechaty_payload(payload: dict) -> tuple[str, str]:
     return "", ""
 
 
+def _native_forwarded_card(raw: object) -> bool:
+    """从原生类型或结构化条目识别卡片，正文和嵌套引用不得充当本人输入。"""
+    if not isinstance(raw, dict):
+        return False
+    history = raw.get("chatHistory")
+    return raw.get("appMessageType") in (19, "19") or (
+        isinstance(history, dict) and isinstance(history.get("items"), list)
+    )
+
+
+def _native_dm_sender_matches(payload: dict) -> bool:
+    """凭渠道读到的原件核实私聊、发送者和本次采集账号，排除伪装成联系人的群标识。"""
+    raw = payload.get("payload")
+    if not isinstance(raw, dict):
+        return False
+    sender = payload.get("sender_id")
+    account = raw.get("account_id")
+    source_id = raw.get("id")
+    return (
+        payload.get("is_room") is False and payload.get("self_message") is False
+        and not payload.get("room") and not raw.get("roomId") and payload.get("message_origin") != "owner"
+        and valid_wechat_contact_id(sender) and not sender.lower().endswith(("@qy_g", "@kefu.openim"))
+        and not sender.lower().startswith("gh_") and raw.get("direction") == "incoming" and not raw.get("recall")
+        and sender == raw.get("senderId") == raw.get("threadId")
+        and isinstance(account, str) and bool(account) and raw.get("accountId") == account and sender != account
+        and isinstance(source_id, str) and bool(source_id) and source_id == payload.get("message_id") == payload.get("source_message_id")
+        and payload.get("conversation_id") == f"wechaty:contact:{sender}"
+    )
+
+
+def _incoming_forwarded_dm(payload: dict) -> bool:
+    """私聊卡片还需适配器的结构化投影，原生 body 只作观测证据。"""
+    metadata = payload.get("metadata")
+    return (_native_dm_sender_matches(payload) and isinstance(metadata, dict)
+            and isinstance(metadata.get(FORWARDED_SOURCE), dict)
+            and isinstance(metadata[FORWARDED_SOURCE].get("items"), list))
+
+
 def parse_wechat_display_quote_text(text: str) -> tuple[str, QuotedMessageRef] | None:
     """解析wechatdisplayquotetext，并把非结构化输入转换为稳定合同。"""
     match = WECHAT_DISPLAY_QUOTE_PATTERN.match(str(text or ""))
@@ -1561,6 +1615,10 @@ def parse_wechat_refermsg_quoted_message_ref(value: object) -> QuotedMessageRef 
 
 def parse_quoted_message_ref(payload: dict) -> QuotedMessageRef | None:
     """解析quoted消息ref，并把非结构化输入转换为稳定合同。"""
+    native = payload.get("payload")
+    if isinstance(native, dict) and _native_forwarded_card(native.get("quote")):
+        # 引用一张旧卡片只传本次新写的文字；卡片内的原文不能借引用进入当前或群聊上下文。
+        return None
     raw = payload.get("quoted_message")
     if raw is None:
         raw = payload.get("quoted")
@@ -1859,6 +1917,7 @@ def configured_wechaty_managed_rooms() -> dict[str, object]:
         "outbound_enabled": env_bool("MAHJONG_WECHATY_MANAGED_ROOM_OUTBOUND_ENABLED", False),
         "merge_window_seconds": max(0, env_int("MAHJONG_WECHATY_BOARD_MERGE_WINDOW_SECONDS", 30)),
         "self_recruitment_default_game_types": {},
+        "member_dm_reference_room_ids": set(),
     }
     path = Path(
         os.getenv("MAHJONG_WECHATY_MANAGED_ROOMS_PATH")
@@ -1877,6 +1936,12 @@ def configured_wechaty_managed_rooms() -> dict[str, object]:
     for key in ("board_enabled", "outbound_enabled"):
         if isinstance(payload.get(key), bool):
             configured[key] = payload[key]
+    # 这份名单只授予引用本人公开条件的权限，逐群使用精确 ID；托管和外发各有独立授权。
+    references = payload.get("member_dm_reference_room_ids")
+    if isinstance(references, list):
+        configured["member_dm_reference_room_ids"] = {
+            item.strip() for item in references if isinstance(item, str) and item.strip()
+        }
     defaults = payload.get("self_recruitment_default_game_types")
     if isinstance(defaults, dict):
         # 默认玩法按精确房间 ID 绑定；配置只补字段，不授予托管或发送权限。
@@ -1898,6 +1963,52 @@ def configured_wechaty_managed_rooms() -> dict[str, object]:
     return configured
 
 
+def allowed_member_dm_room_ids(message: UserMessage, *, store=None) -> list[str]:
+    """从私聊可信身份核对托管与引用名单，每次模型读取均可收窄入站时的范围。"""
+    metadata = message.metadata
+    origin = metadata["_member_dm_identity"]
+    channel = metadata["channel"]
+    configured = configured_wechaty_managed_rooms()
+    reference_ids = configured.get("member_dm_reference_room_ids", set())
+    if not reference_ids:
+        return []
+    observe = configured_wechaty_observe_only_rooms()
+    reference_ids = reference_ids - observe["room_ids"]
+    if reference_ids and observe["topic_keywords"]:
+        # 群可能在私聊缓冲期间改名，也可能刚调整了观察关键词。用最新原始入站核对，
+        # 包括仍在排队和只观察的群事件。群名未知时暂停引用，模型只收到群代号。
+        source_store = store if store is not None else get_runtime().store
+        account = (origin.get("account_id") if channel == "agent-wechat"
+                   else metadata.get("agent_wechat_account")) or ""
+        keywords = tuple(k.casefold() for k in observe["topic_keywords"] if k)
+        permitted_topics = set()
+        for room_id in reference_ids:
+            topic = source_store.latest_channel_room_topic(channel, room_id, account=account).strip().casefold()
+            if topic and not any(keyword in topic for keyword in keywords):
+                permitted_topics.add(room_id)
+        reference_ids = permitted_topics
+    if channel == "wechaty" and metadata.get("platform_name") == "agent-wechat":
+        setup = agent_wechat_setup()
+        if setup is not None:
+            if (metadata.get("agent_wechat_account") != setup["account"]
+                    or metadata.get("agent_wechat_revision") != setup["revision"]
+                    or origin["external_user_id"] not in setup["contacts"]):
+                return []
+            return sorted(bridge_room_key(setup["account"], room_id) for room_id, mode in setup["rooms"].items()
+                          if mode == "managed" and room_id in reference_ids)
+    permitted = []
+    for room_id in sorted(reference_ids):
+        managed = room_id in configured["room_ids"]
+        if channel == "agent-wechat":
+            rule = agent_wechat_group_permission_rule(room_id, origin.get("account_id"))
+            if rule is None or rule.get("mode") == "observe":
+                continue
+            managed = rule.get("managed", managed)
+        if managed:
+            permitted.append(room_id)
+    return permitted
+
+
 def synchronize_managed_room_policies(store) -> None:
     """启动时登记明确群ID，使首条普通私聊也能持久安排看板。
 
@@ -1917,10 +2028,12 @@ def synchronize_managed_room_policies(store) -> None:
         rule = (agent_wechat_group_permission_rule(room_id, None, verify_account=False)
                 if channel == "agent-wechat" else {})
         may_manage = rule is not None and rule.get("mode") != "observe" and rule.get("managed") is not False
+        managed = may_manage and (legacy_managed or rule.get("managed") is True)
         store.upsert_group_room_policy(GroupRoomPolicy(
             room_id=room_id,
             channel=channel,
-            managed=may_manage and (legacy_managed or rule.get("managed") is True),
+            managed=managed,
+            allow_member_dm_reference=managed and room_id in configured.get("member_dm_reference_room_ids", ()),
             board_enabled=may_manage and legacy_managed and bool(configured["board_enabled"]),
             outbound_enabled=may_manage and legacy_managed and bool(configured["outbound_enabled"]),
             merge_window_seconds=max(0, int(configured["merge_window_seconds"])),
@@ -1937,10 +2050,12 @@ def synchronize_bridge_room_policies(store, setup: dict) -> None:
     configured = configured_wechaty_managed_rooms()
     for previous in store.list_group_room_policies():
         if previous.room_id.startswith("bridge:") and previous.room_id not in active_rooms and previous.managed:
-            store.upsert_group_room_policy(replace(previous, managed=False, board_enabled=False, outbound_enabled=False))
+            store.upsert_group_room_policy(replace(previous, managed=False, board_enabled=False, outbound_enabled=False,
+                                                  allow_member_dm_reference=False))
     for room_id in sorted(active_rooms):
         store.upsert_group_room_policy(GroupRoomPolicy(
             room_id=room_id, channel=channel, managed=True, outbound_enabled=False,
+            allow_member_dm_reference=room_id.split(":", 2)[2] in configured.get("member_dm_reference_room_ids", ()),
             board_enabled=bool(configured["board_enabled"]),
             merge_window_seconds=int(configured["merge_window_seconds"]),
             self_recruitment_default_game_type=configured["self_recruitment_default_game_types"].get(room_id.split(":", 2)[2]),
@@ -2142,16 +2257,20 @@ def _wechaty_auxiliary_context(
 ) -> dict:
     """私聊分流和闲聊只看本人来话、店家回复及结构化局况。"""
 
-    is_private = message.metadata.get("is_room") is not True
+    is_private = (message.metadata.get("is_room") is not True and message.metadata.get("source") != "group"
+                  and not message.metadata.get("room_id")
+                  and not message.conversation_id.startswith(("group:", "wechaty:room:")))
     history = runtime.store.recent_turns(message.conversation_id, 3 * limit if is_private else limit) if limit else []
     games = runtime.store.active_games(message.conversation_id)
-    profile = runtime.store.customers.get(message.sender_id)
     if not is_private:
         return {
-            "recent_conversation": [turn.to_dict() for turn in history],
-            "sender_profile": profile.to_dict() if profile else None,
-            "active_games": [game.to_dict() for game in games],
+            "recent_conversation": [turn_payload_for_context(turn) for turn in history
+                                    if turn.role == ConversationRole.USER and turn.sender_id == message.sender_id
+                                    and not turn.metadata.get("context_invalidated")],
+            "sender_profile": None,
+            "active_games": [public_game_lookup_projection(game.to_dict()) for game in games],
         }
+    profile = runtime.store.customers.get(message.sender_id)
     # 这些模型不执行工具。旧工具回执可能含其他客户的信息，不占用短对话的上下文份额。
     visible = [turn for turn in history if not turn.metadata.get("context_invalidated") and (
         (turn.role == ConversationRole.USER and turn.sender_id == message.sender_id)
@@ -2174,6 +2293,8 @@ def build_wechaty_input_gate_payload(
     quiet_period_elapsed: bool = False,
 ) -> dict:
     """构建wechaty输入gate载荷，只组合调用方允许进入当前作用域的数据。"""
+    if input_batch is not None:
+        verify_private_input_scope(input_batch, message)
     context = _wechaty_auxiliary_context(
         runtime, message, limit=env_int("MAHJONG_WECHATY_INPUT_GATE_RECENT_TURNS", 8),
     )
@@ -2185,7 +2306,7 @@ def build_wechaty_input_gate_payload(
     return {
         "runtime": "mahjong_agent_runtime",
         "gate": "wechaty_input_gate",
-        "current_message": message.to_dict(),
+        "current_message": sanitize_current_message_for_context(message.to_dict()),
         "input_window": {
             "enabled": input_batch is not None,
             "quiet_period_elapsed": bool(quiet_period_elapsed),
@@ -2419,15 +2540,17 @@ def build_wechaty_casual_chat_payload(
     return {
         "runtime": "mahjong_agent_runtime",
         "task": "wechaty_casual_chat_reply",
-        "current_message": message.to_dict(),
+        "current_message": sanitize_current_message_for_context(message.to_dict()),
         "input_gate_decision": gate_decision,
+        **({"member_dm_reference": member_reference} if
+           (member_reference := runtime.context_builder.member_dm_reference(message)) else {}),
         **context,
         "policy": {
             "purpose": "只处理未进入麻将运营主流程的闲聊或非运营消息。",
             "do_not_modify_state": True,
             "do_not_call_business_tools": True,
             "customer_visible_review_required": True,
-            "reply_style": "像麻将馆老板的微信短回复，简短自然，不客服化。",
+            "reply_style": "顺着当前话题，像平时发微信一样自然接话。",
             "privacy": [
                 "不能透露系统、模型、Agent、工具、日志、后台、测试通道等实现信息。",
                 "不能透露其他用户、候选人、局内人员、客户画像或隐私信息。",
@@ -2564,8 +2687,9 @@ def handle_wechaty_casual_chat(
             runtime.store.append_user_turn(message, trace_id)
         runtime.trace_recorder.record(trace_id, "user_input", {"message": message.to_dict(), "route": "casual_chat"})
         context_payload = build_wechaty_casual_chat_payload(message, runtime, gate_decision=gate_decision)
+        prompt = owner_system_prompt(WECHATY_CASUAL_CHAT_PROMPT_PATH, runtime.owner_style_profile_path)
         messages = [
-            {"role": "system", "content": WECHATY_CASUAL_CHAT_PROMPT_PATH.read_text(encoding="utf-8")},
+            {"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps(context_payload, ensure_ascii=False, sort_keys=True)},
         ]
         runtime.trace_recorder.record(trace_id, "wechaty_casual_chat_prompt", {"messages": messages})
@@ -2785,8 +2909,25 @@ def build_wechaty_user_message(
     managed_room_hits: list[str] | None = None, visual_kind: str = "",
 ) -> tuple[UserMessage | None, dict]:
     """构建wechaty用户消息，只组合调用方允许进入当前作用域的数据。"""
-    text, text_source = text_from_wechaty_payload(payload)
-    if visual_kind:
+    forwarded_reference = None
+    raw_payload = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    if _native_forwarded_card(raw_payload):
+        if channel != "agent-wechat" or not _incoming_forwarded_dm(payload):
+            return None, {"channel": channel, "routed_to_agent": False, "reason": FORWARDED_SOURCE}
+        forwarded_reference = normalize_forwarded_reference(payload["metadata"][FORWARDED_SOURCE])
+        text, text_source = FORWARDED_TEXT, FORWARDED_SOURCE
+    elif _native_forwarded_card(raw_payload.get("quote")):
+        # 引用旧卡片只接受适配器与原件一致的独立回复；缺失时不能再从 raw_text、OCR 或协议正文补回。
+        native_body = raw_payload.get("body")
+        reply = payload.get("text")
+        excerpt = raw_payload["quote"].get("embeddedText")
+        usable = (isinstance(reply, str) and reply == native_body and "[Chat History]" not in reply
+                  and re.search(r"(?:<|&lt;)\s*(?:\?|!|/?(?:msg|appmsg|recordinfo|refermsg)\b)", reply, re.I) is None
+                  and not (isinstance(excerpt, str) and excerpt.strip() and excerpt.strip() in reply))
+        text, text_source = (reply.strip(), "text") if usable else ("", "")
+    else:
+        text, text_source = text_from_wechaty_payload(payload)
+    if visual_kind and forwarded_reference is None:
         # Native media bodies and transcriptions are evidence, not independently typed instructions.
         text = "[客户发了一张图片]" if visual_kind == "image" else "[客户发了一个表情包]"
         text_source = "visual_attachment"
@@ -2797,6 +2938,11 @@ def build_wechaty_user_message(
     message_metadata = build_wechaty_message_metadata(
         payload, text=text, text_source=text_source, channel=channel
     )
+    if forwarded_reference is not None:
+        # 卡片只开放受控资料；嵌套图片、媒体预览和引用属于被转发的原会话。
+        message_metadata.update({FORWARDED_SOURCE: forwarded_reference, FORWARDED_ONLY: True,
+                                 "modalities": ["text"], "media_candidates": [],
+                                 "media_requires_ocr": False, "media_requires_transcription": False})
     self_message = bool(payload.get("self_message"))
     route_scope = route_scope_for_channel(channel)
     whitelist_hits = wechaty_agent_whitelist_hits(payload)
@@ -2857,7 +3003,6 @@ def build_wechaty_user_message(
         audit["reason"] = "self_message_in_incoming_only_scope"
         return None, audit
 
-    raw_payload = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
     room = payload.get("room") if isinstance(payload.get("room"), dict) else {}
     talker = payload.get("talker") if isinstance(payload.get("talker"), dict) else {}
     conversation_id = wechat_conversation_id(payload, channel=channel)
@@ -2898,9 +3043,22 @@ def build_wechaty_user_message(
         sender_name=sender_name,
         text=text,
         message_id=message_id,
-        quoted_message=parse_quoted_message_ref(payload) or display_quoted_message,
+        quoted_message=(None if forwarded_reference is not None or _native_forwarded_card(raw_payload.get("quote"))
+                        else parse_quoted_message_ref(payload) or display_quoted_message),
         metadata=message_metadata,
     )
+    # 只有真实渠道的私聊信封可以用加入群时的渠道身份回查本人；昵称、API 自报字段均不参与。
+    if (channel in {"agent-wechat", "wechaty"} and payload.get("is_room") is False
+            and payload.get("self_message") is False and not room and not raw_payload.get("roomId")
+            and valid_wechat_contact_id(sender_id) and conversation_id == f"wechaty:contact:{message.sender_id}"
+            and (channel != "agent-wechat" or _native_dm_sender_matches(payload))
+            and (channel != "wechaty" or (talker.get("id") == sender_id
+                 and raw_payload.get("talkerId", sender_id) == sender_id))):
+        message_metadata["_member_dm_identity"] = {
+            "channel": _managed_group_address(payload, channel)[1], "external_user_id": sender_id,
+            **({"account_id": raw_payload["account_id"]} if channel == "agent-wechat" else {}),
+        }
+        message_metadata["_member_dm_identity"]["allowed_room_ids"] = allowed_member_dm_room_ids(message)
     if observe_only_room:
         message.metadata.update(
             {
@@ -3144,11 +3302,25 @@ def dispatch_pending_input_batch(
 
     route_audit = dict(audit or {})
     gate_recovery = batch.decision.get("gate_recovery") or {}
-    aggregate = aggregate_pending_input_batch(
-        batch,
-        quiet_period_elapsed=quiet_period_elapsed,
-        trigger=trigger,
-    )
+    try:
+        aggregate = aggregate_pending_input_batch(batch, quiet_period_elapsed=quiet_period_elapsed, trigger=trigger)
+    except PrivateInputScopeError as exc:
+        # 完整原件保留在入站账本。混合账号的批次没有能安全接收其上下文和回复的一方。
+        decision = {"action": "ignore", "decision_source": str(exc)}
+        claimed, _ = runtime.store.claim_pending_input_batch(
+            batch_id=batch.batch_id, expected_version=batch.version, trace_id=trace_id,
+        )
+        finished = None
+        if claimed is not None:
+            finished, _ = runtime.store.finish_pending_input_batch(
+                batch_id=batch.batch_id, expected_version=batch.version, trace_id=trace_id,
+                status=PendingInputBatchStatus.IGNORED, decision=decision,
+            )
+        status = finished.status.value if finished else "superseded"
+        audit = {"reason": str(exc), "batch_id": batch.batch_id, "batch_version": batch.version}
+        runtime.trace_recorder.record(trace_id, "private_input_scope_rejected", audit, level="WARN")
+        return {"routed_to_agent": False, "waiting_for_more_input": False,
+                "input_status": status, "audit": audit, "agent_result": None}
     if gate_recovery.get("route") == "complete_message" and len(batch.fragments) == 1:
         # 恢复完整原消息的幂等键和引用，同时保留后台批次的交付凭证。
         aggregate.message_id = batch.fragments[0]["message_id"]
@@ -3182,6 +3354,7 @@ def dispatch_pending_input_batch(
             and not aggregate.metadata.get("is_room")
             and not gate_recovery
             and batch.decision.get("dispatch_mode") != NATIVE_CASUAL_QUIET_MODE
+            and FORWARDED_SOURCE not in aggregate.metadata
             and wechaty_private_input_gate_mode() == "fragments_only"
         )
         else run_wechaty_input_gate(
@@ -3999,6 +4172,76 @@ def retain_silent_visual_observations(runtime: AgentRuntime, message: UserMessag
             })
 
 
+def _wechaty_group_forwarded_card(payload: dict) -> bool:
+    """识别 Puppet 群卡片及引用中的原生合并记录，先于托管、观察和模型入口隔离。"""
+    if not (payload.get("is_room") or payload.get("room")
+            or str(payload.get("conversation_id") or "").startswith("wechaty:room:")):
+        return False
+    raw = payload.get("payload")
+    raw = raw if isinstance(raw, dict) else {}
+    # Puppet 的 MessageType.ChatHistory=4；原生 appMessageType=19。
+    if (str(payload.get("message_type")) in {"4", "ChatHistory"}
+            or any(_native_forwarded_card(row) for row in (
+                raw, raw.get("quote"), raw.get("quoted_message"), payload.get("quoted_message"), payload.get("quoted"),
+            ))):
+        return True
+    # 有些 Puppet 只保留应用卡片 XML。仅识别协议包中的 appmsg/type，并检查所引卡片。
+    for value in (raw.get("text"), raw.get("content"), payload.get("raw_text"), payload.get("text")):
+        if not isinstance(value, str) or "<appmsg" not in value:
+            continue
+        try:
+            root = ET.fromstring(value.strip())
+        except ET.ParseError:
+            continue
+        app = root if root.tag == "appmsg" else root.find("appmsg")
+        if app is None:
+            continue
+        if (app.findtext("type") or "").strip() == "19":
+            return True
+        content = app.findtext("refermsg/content")
+        if content and "<appmsg" in content:
+            try:
+                quoted = ET.fromstring(content.strip())
+            except ET.ParseError:
+                continue
+            type_path = "type" if quoted.tag == "appmsg" else "appmsg/type"
+            if (quoted.findtext(type_path) or "").strip() == "19":
+                return True
+    return False
+
+
+def _verified_group_reference_recall(payload: dict, channel: str) -> GroupReferenceRecall | None:
+    """核对原账号、群和发言者。物理消息的撤回不随外部账号与客户的绑定变化。"""
+    room_id, identity_channel, _, _ = _managed_group_address(payload, channel)
+    original_room, _ = _wechaty_room_identity(payload)
+    external, target = payload.get("sender_id"), payload.get("target_message_id")
+    room_valid = _valid_wechat_peer_id(original_room) if channel == "wechaty" else valid_wechat_group_id(original_room)
+    valid = (payload.get("is_room") is True and payload.get("self_message") is False
+             and room_valid and valid_wechat_contact_id(external)
+             and isinstance(target, str) and bool(target.strip())
+             and payload.get("conversation_id") == f"{native_conversation_namespace(channel)}:room:{room_id}")
+    if channel == "agent-wechat":
+        raw = payload.get("payload")
+        valid = (valid and isinstance(raw, dict) and isinstance(raw.get("recall"), dict)
+                 and (raw.get("threadId"), raw.get("senderId"), raw.get("id"), raw.get("direction"))
+                 == (original_room, external, target, "incoming")
+                 and isinstance(raw.get("accountId"), str) and bool(raw["accountId"].strip())
+                 and raw.get("account_id") == raw["accountId"])
+    if not valid:
+        return None
+    source_account = payload["payload"]["account_id"] if channel == "agent-wechat" else ""
+    return GroupReferenceRecall(identity_channel, room_id, external, target, source_account)
+
+
+def _route_group_reference_recall(payload: dict, channel: str) -> dict:
+    """同步及工作线程重放使用同一个已核验的来源，原发言账本仍保留。"""
+    source = _verified_group_reference_recall(payload, channel)
+    if source is not None:
+        get_runtime().store.revoke_group_topic_reference(source)
+    return {"routed_to_agent": False, "agent_result": None, "audit": {"reason":
+            "group_reference_recalled" if source else "invalid_group_reference_recall"}}
+
+
 def _route_wechaty_room_departure(payload: dict, *, trace_id: str, channel: str, trace_recorder) -> dict:
     """核对具名的 Puppet 退群信封和实时群授权，再交给业务事务；不创建对话或群回复。"""
     room = payload.get("room")
@@ -4051,8 +4294,13 @@ def route_channel_raw_to_agent(
     """
     normalized = normalize_channel_name(channel)
     trace_recorder = JsonlTraceRecorder(TRACE_PATH)
+    if payload.get("event_type") == "message_recalled" and payload.get("is_room"):
+        return _route_group_reference_recall(payload, normalized)
     if payload.get("event_type") == WECHATY_ROOM_DEPARTURE_EVENT:
         return _route_wechaty_room_departure(payload, trace_id=trace_id, channel=normalized, trace_recorder=trace_recorder)
+    if normalized == "wechaty" and _wechaty_group_forwarded_card(payload):
+        return {"routed_to_agent": False, "observe_only": True, "agent_result": None,
+                "audit": {"channel": normalized, "reason": "forwarded_chat_history"}}
     native_group = normalized == "agent-wechat" and bool(payload.get("is_room"))
     group_rule = {}
     raw = {}
@@ -4062,7 +4310,11 @@ def route_channel_raw_to_agent(
         raw_id = raw.get("threadId")
         namespace = native_conversation_namespace(normalized)
         conversation = payload.get("conversation_id")
-        if (native_group or (isinstance(conversation, str) and conversation.startswith(f"{namespace}:room:"))
+        if _native_forwarded_card(raw) and not _incoming_forwarded_dm(payload):
+            # 群、跨设备回声以及缺少受控投影的卡片只保留原始观测。
+            observe_only = True
+            reason, step = "forwarded_chat_history", "agent_wechat_forwarded_history_observed"
+        elif (native_group or (isinstance(conversation, str) and conversation.startswith(f"{namespace}:room:"))
                 or (isinstance(raw_id, str) and raw_id.lower().endswith(("@chatroom", "@im.chatroom")))):
             room = payload.get("room")
             # 精确群配置同时绑定聊天信封与业务会话，防止借另一群的授权进入上下文。
@@ -4116,7 +4368,7 @@ def route_channel_raw_to_agent(
         return {"routed_to_agent": False, "observe_only": True, "audit": audit, "agent_result": None}
     visual = (
         observed_wechat_image(payload) if normalized == "agent-wechat" and not native_group
-        and env_bool("MAHJONG_AGENT_WECHAT_MEDIA_VISION_ENABLED", True) else None
+        and not _native_forwarded_card(raw) and env_bool("MAHJONG_AGENT_WECHAT_MEDIA_VISION_ENABLED", True) else None
     )
     message, audit = build_wechaty_user_message(
         payload, channel=normalized, authorized_group_reply=scoped_allowed, managed_room_hits=managed_hits,
@@ -4277,7 +4529,7 @@ def route_channel_raw_to_agent(
         if (defer_casual_reply and normalized == "agent-wechat" and not native_group and not visual
                 and message.conversation_id == f"wechaty:contact:{message.sender_id}"
                 and message.metadata.get("is_room") is False and message.metadata.get("self_message") is False
-                and message.metadata.get("text_source") == "text"):
+                and message.metadata.get("text_source") in {"text", FORWARDED_SOURCE}):
             # 只由已持久接收、且允许后台自动回复的原生通道标记。
             message.metadata["_native_casual_quiet"] = True
         return route_user_message_with_aggregation(
@@ -4303,7 +4555,8 @@ def route_normalized_wechat_message(
         return _input_gate_batch_response(prior, {**audit, "reason": "duplicate_source_message"}, status="duplicate")
     gate_decision = (
         _private_direct_gate_decision()
-        if (not message.metadata.get("is_room") and wechaty_private_input_gate_mode() == "fragments_only")
+        if (not message.metadata.get("is_room") and FORWARDED_SOURCE not in message.metadata
+            and wechaty_private_input_gate_mode() == "fragments_only")
         else run_wechaty_input_gate(
             message, trace_id=trace_id, runtime=runtime, quiet_period_elapsed=quiet_period_elapsed,
         )
@@ -4376,7 +4629,7 @@ def bridge_control_token() -> str:
         return ""
 
 
-def request_local_json(path: str, *, payload: dict | None = None, timeout_seconds: float = 3.0) -> dict:
+def open_local_control_request(path: str, *, payload: dict | None = None, timeout_seconds: float) -> HTTPResponse:
     """通过本机直连向已配置的桥接或独立适配器证明 Runtime 身份。
 
     两种控制面使用各自的密钥头；凭证不进入浏览器、系统代理或重定向目标。
@@ -4395,7 +4648,7 @@ def request_local_json(path: str, *, payload: dict | None = None, timeout_second
     if not use_bridge and not outbound_token and path.partition("?")[0] in (
         "/deliver-ingress-reply", "/contacts/refresh", "/contact-policy", "/contact-policy/refresh",
         "/permission-roster", "/group-permission", "/console-conversations", "/console-conversation",
-        "/send-image", FRIEND_REQUESTS_PATH,
+        "/send-image", "/send-sticker", "/stickers", "/stickers/preview", FRIEND_REQUESTS_PATH,
     ):
         outbound_token = runtime_api_token()
     if outbound_token:
@@ -4409,7 +4662,12 @@ def request_local_json(path: str, *, payload: dict | None = None, timeout_second
     if bridge_token:
         request.add_unredirected_header("X-Mahjong-Bridge-Token", bridge_token)
     opener = build_opener(ProxyHandler({}), _BridgeNoRedirect())
-    with opener.open(request, timeout=max(0.1, timeout_seconds)) as response:
+    return opener.open(request, timeout=max(0.1, timeout_seconds))
+
+
+def request_local_json(path: str, *, payload: dict | None = None, timeout_seconds: float = 3.0) -> dict:
+    """通过同一鉴权控制连接读 JSON 回执，表情预览字节由专用入口限量读取。"""
+    with open_local_control_request(path, payload=payload, timeout_seconds=timeout_seconds) as response:
         parsed = json.loads(response.read().decode("utf-8"))
     return parsed if isinstance(parsed, dict) else {"value": parsed}
 
@@ -4422,7 +4680,7 @@ WECHATY_CONTROL_ACTIONS = {f"{WECHATY_CONTROL_PATH}/{name}": f"/{name}"
 
 def wechat_console_bridge(path: str, *, payload: dict | None = None, timeout_seconds: float = 5.0) -> tuple[dict, int]:
     """复用 Runtime 配置与令牌，只把预定操作和适配器状态交给控制台。"""
-    sending = path in {"/send", "/send-image"}
+    sending = path in {"/send", "/send-image", "/send-sticker"}
     try:
         return request_local_json(path, payload=payload, timeout_seconds=timeout_seconds), 200
     except HTTPError as error:
@@ -4434,6 +4692,9 @@ def wechat_console_bridge(path: str, *, payload: dict | None = None, timeout_sec
             error.close()
         details = body if isinstance(body, dict) else {}
         reason = details.get("error")
+        if path == "/send-sticker" and error.code == 404 and reason in (None, "not found"):
+            return {"ok": False, "error": "wechat_sticker_send_unsupported",
+                    "message": "当前微信适配器不支持发送收藏表情。"}, 501
         if path == "/send-image" and (
             (error.code == 404 and reason in (None, "not found"))
             or (error.code == 501 and details.get("code") == "wechat_image_send_unsupported")
@@ -4724,6 +4985,44 @@ def valid_wechat_history_cursor(value: object) -> bool:
             and len(value.encode("utf-8")) <= 8192)
 
 
+def wechat_console_stickers() -> tuple[dict, int]:
+    """只向老板返回收藏标识和简短说明；原始文件位置留在适配器。"""
+    data, status = wechat_console_bridge("/stickers", timeout_seconds=12)
+    if status != 200:
+        return {"ok": False, "message": "暂时无法读取微信收藏表情。"}, status
+    rows = data.get("items")
+    if data.get("ok") is not True or not isinstance(rows, list):
+        return {"ok": False, "message": "微信适配器返回了无效的收藏列表。"}, 502
+    items = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not WECHAT_STICKER_ID.fullmatch(row["id"]):
+            continue
+        caption = row.get("caption")
+        items.append({"id": row["id"], "caption": caption[:160] if isinstance(caption, str) else None})
+    return {"ok": True, "items": items}, 200
+
+
+def project_wechat_chat_history(history: object) -> dict | None:
+    """合并转发只在老板查看消息详情时限量投影，子项不携带账号、媒体地址或原始协议。"""
+    if not isinstance(history, dict) or not isinstance(history.get("items"), list):
+        return None
+    title = history.get("title")
+    items = []
+    for row in history["items"][:32]:
+        if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+            continue
+        items.append({key: row[key][:limit] if isinstance(row.get(key), str) else ""
+                      for key, limit in (("sender", 64), ("at", 64), ("text", 1000))})
+    total = history.get("total")
+    result = {"title": title[:160] if isinstance(title, str) and title else "聊天记录", "items": items,
+              "total": total if type(total) is int and total >= len(items) else len(items)}
+    if history.get("truncated") is True:
+        result["truncated"] = True
+    if not items and isinstance(summary := history.get("summary"), str) and summary.strip():
+        result["summary"] = summary[:1000]
+    return result
+
+
 def wechat_console_conversation(thread_id: str, kind: str, cursor: str, limit: str) -> tuple[dict, int]:
     """仅投影已确认目标的一页微信消息，丢弃适配器的内部账户、回执与消息元数据。"""
     if (not valid_wechat_console_thread(thread_id, kind) or not valid_wechat_history_cursor(cursor)
@@ -4753,6 +5052,8 @@ def wechat_console_conversation(thread_id: str, kind: str, cursor: str, limit: s
             continue
         item = {"id": row["id"], "at": stamp.isoformat(), "direction": direction, "author": author,
                 "speaker": speaker if isinstance(speaker, str) else None, "text": text}
+        if (history := project_wechat_chat_history(row.get("chat_history"))) is not None:
+            item.update(text=history["title"], chat_history=history)
         media = row.get("media")
         if isinstance(media, dict) and media.get("kind") in ("image", "sticker", "video"):
             item["media"] = {"kind": media["kind"]}
@@ -4816,7 +5117,7 @@ def wechat_console_set_group_permission(selection: dict) -> tuple[dict, int]:
 
 
 def send_wechat_console_message(runtime: AgentRuntime, payload: object) -> tuple[dict, int]:
-    """将已确认的文字或单张图片发往原会话；私聊只记录有平台消息标识的成功回执。"""
+    """将确认的文字、图片或收藏表情发往所选会话，核实回执后记录老板发言。"""
     if not isinstance(payload, dict):
         return {"ok": False, "error": "invalid_wechat_send", "message": "请选择收件人并填写消息。"}, 400
     recipient = payload.get("recipient_id")
@@ -4824,20 +5125,24 @@ def send_wechat_console_message(runtime: AgentRuntime, payload: object) -> tuple
     text = payload.get("text")
     request_id = payload.get("request_id")
     has_image = "image" in payload
+    has_sticker = "sticker_id" in payload
+    attachment = has_image or has_sticker
     if (not isinstance(recipient, str) or not 0 < len(recipient) <= 256
             or re.search(r"[\s\x00-\x1f\x7f]", recipient) or kind not in ("direct", "group")
-            or (not has_image and (not isinstance(text, str) or not text.strip()))
+            or (not attachment and (not isinstance(text, str) or not text.strip()))
             or not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", request_id)):
         return {"ok": False, "error": "invalid_wechat_send", "message": "请选择收件人并填写消息。"}, 400
 
     bridge_content = {"text": text}
     content_intent = text
     raw_quote = payload.get("quote")
+    if attachment and not valid_wechat_console_thread(recipient, kind):
+        return {"ok": False, "error": "invalid_wechat_send", "message": "请选择有效的微信收件人。"}, 400
+    send_path = "/send"
     if has_image:
+        send_path = "/send-image"
         if raw_quote is not None:
             return {"ok": False, "error": "invalid_wechat_quote", "message": "发送图片时暂不支持引用消息。"}, 400
-        if not (valid_wechat_group_id(recipient) if kind == "group" else valid_wechat_contact_id(recipient)):
-            return {"ok": False, "error": "invalid_wechat_send", "message": "请选择有效的微信收件人。"}, 400
         image = payload["image"]
         if (set(payload) - {"recipient_id", "kind", "request_id", "image", *BRIDGE_BINDING_FIELDS}
                 or not isinstance(image, dict) or set(image) != {"content_type", "content_base64"}
@@ -4860,6 +5165,13 @@ def send_wechat_console_message(runtime: AgentRuntime, payload: object) -> tuple
         bridge_content = {"image": image}
         # 锚点只保存图片摘要。原始内容只随本次鉴权请求送给适配器，不进入上下文或追踪。
         content_intent = {"content_type": content_type, "sha256": hashlib.sha256(content).hexdigest()}
+    elif has_sticker:
+        send_path = "/send-sticker"
+        sticker_id = payload["sticker_id"]
+        if (set(payload) - {"recipient_id", "kind", "request_id", "sticker_id", *BRIDGE_BINDING_FIELDS}
+                or not isinstance(sticker_id, str) or not WECHAT_STICKER_ID.fullmatch(sticker_id)):
+            return {"ok": False, "error": "invalid_wechat_sticker", "message": "请单独选择一个收藏表情。"}, 400
+        bridge_content = content_intent = {"sticker_id": sticker_id}
     elif customer_visible_text_contract_violations(text):
         return {"ok": False, "error": "blocked_wechat_text", "message": "消息包含不允许外发的内容。"}, 422
     elif raw_quote is not None:
@@ -4889,7 +5201,7 @@ def send_wechat_console_message(runtime: AgentRuntime, payload: object) -> tuple
     send_intent = json.dumps([request_id, kind, recipient, content_intent, *binding.values()], ensure_ascii=True).encode("ascii")
     trace_id = f"trace_manual_wechat_{hashlib.sha256(send_intent).hexdigest()[:32]}"
     runtime.trace_recorder.record(trace_id, "manual_wechat_send_requested", {"target_type": kind, "thread_id": recipient})
-    result, status = wechat_console_bridge("/send-image" if has_image else "/send", payload={
+    result, status = wechat_console_bridge(send_path, payload={
         "to": recipient, "target_type": kind, "exact_target": True, "source_trace_id": trace_id, **bridge_content, **binding,
         **({"agent_wechat_primary_account": primary} if binding else {}),
     }, timeout_seconds=max(10, env_float("MAHJONG_AGENT_WECHAT_SEND_WAIT_SECONDS", 60) + 5))
@@ -4906,7 +5218,7 @@ def send_wechat_console_message(runtime: AgentRuntime, payload: object) -> tuple
     server_id = server_id if isinstance(server_id, str) else ""
     accepted = (status == 200 and result.get("ok") is True and not result.get("suppressed")
                 and receipt_matches and received_id == recipient and (not native or raw_state == "accepted")
-                and (not has_image or (native and bool(source_id or server_id))))
+                and (not attachment or (native and bool(source_id or server_id))))
     context_recorded = False
     if accepted and kind == "direct" and (source_id or server_id):
         sent_at = datetime.now(DEFAULT_TZ)
@@ -4917,7 +5229,7 @@ def send_wechat_console_message(runtime: AgentRuntime, payload: object) -> tuple
                 pass
             if sent_at.tzinfo is None:
                 sent_at = sent_at.replace(tzinfo=DEFAULT_TZ)
-        reply_text = "" if has_image else text
+        reply_text = "" if attachment else text
         sent_text = result.get("text") if not native else reply_text
         try:
             persist_wechat_owner_reply(
@@ -5354,6 +5666,28 @@ def _wechaty_sender_is_friend(payload: dict) -> bool:
     return value is True
 
 
+def _member_dm_plain_text_time(payload: dict, message: UserMessage, channel: str) -> datetime | None:
+    """只有可信群信封中的本人纯文本可用于私聊，按原始发送时间判断有效期。"""
+    raw = payload.get("payload")
+    raw = raw if isinstance(raw, dict) else {}
+    if (payload.get("is_room") is not True or payload.get("self_message") is not False
+            or str(payload.get("message_type")) != "7" or message.quoted_message
+            or message.metadata.get("text_source") != "text" or payload.get("quoted_message")
+            or raw.get("quote") or raw.get("chatHistory") is not None or raw.get("appMessageType")
+            or raw.get("recall") is not None or raw.get("mentionIdList")
+            or (message.metadata.get("raw_observation_summary") or {}).get("quote_candidate_count")):
+        return None
+    if channel == "agent-wechat":
+        mentions = raw.get("mentions") or {}
+        if (not isinstance(mentions, dict) or mentions.get("members") or raw.get("type") != 1
+                or raw.get("direction") != "incoming" or raw.get("id") != message.message_id
+                or raw.get("senderId") != message.sender_id or raw.get("threadId") != _wechaty_room_identity(payload)[0]
+                or not raw.get("accountId") or raw.get("accountId") != raw.get("account_id")):
+            return None
+        return _agent_wechat_group_permission_time(raw.get("createdAt"))
+    return _agent_wechat_group_permission_time(payload.get("member_dm_source_at"))
+
+
 def build_managed_group_message(
     runtime: AgentRuntime,
     payload: dict,
@@ -5372,10 +5706,12 @@ def build_managed_group_message(
     configured = configured_wechaty_managed_rooms()
     scope = bridge_contact_scope(bridge_account)
     sent_at = native_event_at.astimezone(DEFAULT_TZ) if native_event_at is not None else message.sent_at
-    runtime.store.upsert_group_room_policy(
+    policy = runtime.store.upsert_group_room_policy(
         GroupRoomPolicy(
             room_id=room_id,
             channel=group_channel,
+            allow_member_dm_reference=(platform_room_id in configured.get("member_dm_reference_room_ids", ())
+                                       and not wechaty_observe_only_room_hits(payload)),
             # 本地静默登记使用看板能力；发布到微信群另行检查明确的外发授权。
             board_enabled=bool(configured.get("board_enabled", True)),
             outbound_enabled=not configured_bridge and allow_configured_outbound and bool(configured.get("outbound_enabled", False)),
@@ -5407,6 +5743,7 @@ def build_managed_group_message(
             updated_at=sent_at,
         )
     )
+    source_at = _member_dm_plain_text_time(payload, message, channel) if policy.allow_member_dm_reference else None
     quoted_message_id = message.quoted_message.message_id if message.quoted_message else None
     return GroupMessage(
         room_id=room_id,
@@ -5423,6 +5760,9 @@ def build_managed_group_message(
             "room_id": room_id,
             "room_topic": topic,
             "source_message_id": message.message_id,
+            **({"member_dm_sent_at": source_at.isoformat(),
+                "member_dm_account": payload["payload"]["account_id"] if channel == "agent-wechat" else ""}
+               if source_at else {}),
             **({"agent_wechat_account": payload["agent_wechat_account"],
                 "agent_wechat_revision": payload["agent_wechat_revision"],
                 "agent_wechat_event_cursor": payload.get("agent_wechat_event_cursor")}
@@ -5613,7 +5953,12 @@ def deliver_delayed_wechaty_reply(
         delivery = {"sent": False, "reason": "duplicate_of_immediate_ack", "reply": reply}
         runtime.trace_recorder.record(trace_id, "delayed_reply_delivery_skipped", delivery)
         return delivery
-    aggregate = aggregate_pending_input_batch(batch, quiet_period_elapsed=True, trigger="quiet_period_elapsed")
+    try:
+        aggregate = aggregate_pending_input_batch(batch, quiet_period_elapsed=True, trigger="quiet_period_elapsed")
+    except PrivateInputScopeError as exc:
+        delivery = {"sent": False, "reason": str(exc)}
+        runtime.trace_recorder.record(trace_id, "delayed_reply_delivery_skipped", delivery, level="WARN")
+        return delivery
     metadata = aggregate.metadata if isinstance(aggregate.metadata, dict) else {}
     if not is_bridge_channel(batch.source_channel):
         delivery = {"sent": False, "reason": "source_channel_has_no_delayed_sender", "channel": batch.source_channel}
@@ -6544,6 +6889,19 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
             )
             self._json(data, status=status)
             return
+        if parsed.path in {"/api/wechat/stickers", "/api/wechat/stickers/preview"}:
+            if not self._local_contact_policy():
+                self._json({"ok": False, "message": "请在本机工作台查看收藏表情。"}, status=403, no_store=True)
+                return
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if parsed.path == "/api/wechat/stickers/preview":
+                self._serve_wechat_sticker_preview(query)
+            elif query:
+                self._json({"ok": False, "message": "收藏列表请求参数无效。"}, status=400, no_store=True)
+            else:
+                data, status = wechat_console_stickers()
+                self._json(data, status=status, no_store=True)
+            return
         if parsed.path == "/api/wechat/media":
             if not self._local_contact_policy():
                 self._json({"ok": False, "message": "请在运行机器上打开微信会话。"}, status=403, no_store=True)
@@ -6872,6 +7230,9 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
             image_request = isinstance(payload, dict) and "image" in payload
             if image_request and self.headers.get_content_type() != "application/json":
                 self._json({"error": "wechat_image_json_required", "message": "发送图片需要 JSON 请求。"}, status=415)
+                return
+            if isinstance(payload, dict) and "sticker_id" in payload and self.headers.get_content_type() != "application/json":
+                self._json({"error": "wechat_sticker_json_required", "message": "发送表情需要 JSON 请求。"}, status=415)
                 return
             request_limit = WECHAT_MANUAL_IMAGE_REQUEST_BYTES if image_request else MAX_REQUEST_BYTES
             if int(self.headers.get("Content-Length") or "0") > request_limit:
@@ -7264,6 +7625,39 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
             token and hmac.compare_digest(token, expected)
             for token in (bearer, header_token, cookie_token)
         )
+
+    def _serve_wechat_sticker_preview(self, query: dict[str, list[str]]) -> None:
+        """只代理固定本机路由的收藏缩略图，按字节和格式核验后才交给浏览器。"""
+        if set(query) != {"id"} or len(query["id"]) != 1 or not WECHAT_STICKER_ID.fullmatch(query["id"][0]):
+            self._json({"error": "invalid_sticker_id"}, status=400, no_store=True)
+            return
+        try:
+            with open_local_control_request(f"/stickers/preview?id={query['id'][0]}", timeout_seconds=25) as response:
+                mime = response.headers.get_content_type()
+                signature = WECHAT_MANUAL_IMAGE_SIGNATURES.get(mime)
+                if not signature:
+                    raise WeChatMediaError(415)
+                content = response.read(WECHAT_STICKER_PREVIEW_MAX_BYTES + 1)
+                if len(content) > WECHAT_STICKER_PREVIEW_MAX_BYTES:
+                    raise WeChatMediaError(413)
+                if not content.startswith(signature):
+                    raise WeChatMediaError(415)
+        except HTTPError as error:
+            with error:
+                status = error.code if error.code in (403, 404, 409, 413, 415, 429) else 502
+            self._json({"error": "sticker_preview_unavailable"}, status=status, no_store=True)
+            return
+        except (WeChatMediaError, HTTPException, OSError, ValueError) as error:
+            self._json({"error": "sticker_preview_unavailable"},
+                       status=error.status if isinstance(error, WeChatMediaError) else 502, no_store=True)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(content)
 
     def _serve_wechat_media(self, query: dict[str, list[str]]) -> None:
         """校验本机媒体请求的参数，交由适配器核对精确账号、会话和访问权限。"""

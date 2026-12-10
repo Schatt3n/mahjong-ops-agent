@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
+import hashlib
 
-from ..models import Game
+from ..models import Game, now
 from .projections import public_group_game_summary
 from .topic_models import PUBLIC_TOPIC_FIELDS, validate_public_topic_summary
 
@@ -102,6 +103,57 @@ def _own_constraints(row):
     if value.get('source_message_id') == row['message_id']:
         result['source_message_id'] = row['message_id']
     return result
+
+
+def member_dm_reference_projection(store, message, *, at=None, room_policy=None):
+    """本人私聊才可按可信身份读取群来源，投影仅用于辨别指代，不进入授权证据。"""
+    meta = message.metadata or {}
+    origin = meta.get('_member_dm_identity')
+    if (not isinstance(origin, dict) or meta.get('is_room') is not False or meta.get('self_message') is not False
+            or meta.get('source') == 'group' or meta.get('group_topic_source') or meta.get('internal_event')
+            or meta.get('system_trigger') or meta.get('input_source') == 'system_trigger'):
+        return None
+    allowed_rooms = origin.get('allowed_room_ids')
+    if not isinstance(allowed_rooms, list) or not allowed_rooms or not all(isinstance(r, str) for r in allowed_rooms):
+        return None
+    if room_policy is not None:
+        allowed_rooms = sorted(set(allowed_rooms).intersection(room_policy(message)))
+        if not allowed_rooms:
+            return None
+    identity = store.get_channel_identity(origin.get('channel'), origin.get('external_user_id'))
+    # 渠道入站可能仍用外部账号作 sender_id。查询始终使用持久映射中的稳定客户 ID。
+    if identity is None or identity.private_conversation_id != message.conversation_id:
+        return None
+    bridge_scope = identity.channel.removeprefix('wechaty:bridge:') if identity.channel.startswith('wechaty:bridge:') else ''
+    channel_sender = f'{bridge_scope}:{identity.external_user_id}' if bridge_scope else identity.external_user_id
+    if message.sender_id not in (identity.customer_id, channel_sender):
+        return None
+    account = origin.get('account_id', '')
+    if not isinstance(account, str) or (identity.channel == 'agent-wechat' and not account):
+        return None
+    clock = at or now()
+    rows = store.list_member_dm_reference_sources(identity, since=clock-timedelta(hours=24),
+                                                  until=min(clock, message.sent_at), allowed_rooms=allowed_rooms, account=account)
+    items = []
+    for row in rows:
+        # 群名可能是成员名拼接的自动标题，用稳定群代号区分来源，原消息号只留在审计账本。
+        room_ref = hashlib.sha256(f"{row['channel']}\0{row['room_id']}".encode()).hexdigest()[:16]
+        # 群友交流只说明提到的玩法，即使分类结果附带时间等字段，也不能变成本人意向。
+        discussion = row['intent'] == 'member_discussion'
+        facts = {} if discussion else _own_constraints(row)
+        facts.pop('source_message_id', None)
+        for key in ('planned_start_at', 'latest_arrival_at', 'latest_wait_at', 'end_at'):
+            if key in facts:
+                facts[key] = datetime.fromisoformat(facts[key]).isoformat()
+        items.append({'room_ref': room_ref, 'sent_at': row['member_dm_sent_at'], 'topic': row['intent'],
+                      'conditions': facts,
+                      **({'discussed_subject': row['discussed_subject']} if discussion and row['discussed_subject'] else {})})
+    if not items:
+        return None
+    return {'source_role': 'own_public_group_reference', 'items': items,
+            'contract': '仅供理解本人当前私聊的指代。discussed_subject 只说明本人公开提到的玩法。'
+                        '不同群代号代表不同来源，指代不清先问本人。'
+                        '任何来源均不授予占座、建局、改局或外发权限。'}
 
 
 def _own_goal_sources(store, record, selected, at):

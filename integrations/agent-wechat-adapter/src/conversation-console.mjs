@@ -9,6 +9,12 @@ const HISTORY_BUDGET_MS = 5000
 const MEMBER_BUDGET_MS = 2400
 const ACTIVE_WINDOW_MS = 2 * 60 * 60_000
 const HISTORY_MEDIA_LABELS = new Map([[3, '图片'], [34, '语音'], [43, '视频'], [47, '表情'], [48, '位置'], [49, '分享消息']])
+const FORWARDED_KIND_LABELS = new Map([
+  ['text', '文本'], ['image', '图片'], ['voice', '语音'], ['video', '视频'], ['sticker', '表情'],
+  ['link', '链接'], ['location', '位置'], ['music', '音乐'], ['file', '文件'], ['contact_card', '名片'],
+  ['chat_history', '聊天记录'], ['mini_program', '小程序'], ['note', '笔记'],
+  ['channels', '视频号'], ['channels_live', '视频号直播'],
+])
 
 /** 只从显式出站资格派生可浏览范围；未限定的旧手动通道不构成聊天记录授权。 */
 function conversationCandidates(policy) {
@@ -117,6 +123,40 @@ function savedText(row) {
     return visible.toWellFormed()
   }
   return `[${quote ? '引用回复' : HISTORY_MEDIA_LABELS.get(type) || '消息'}]`
+}
+
+/** 限制单个展示字段的长度，保留完整的 Unicode 字符和可见的截断标记。 */
+function forwardedText(value, limit) {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  if (trimmed.length <= limit) return trimmed.toWellFormed()
+  return trimmed.slice(0, limit - 1).replace(/[\ud800-\udbff]$/u, '').toWellFormed() + '…'
+}
+
+/** 仅为老板当前打开的会话展开合并转发，附件、嵌套卡片和其他原生字段只显示类型。 */
+function savedChatHistory(row) {
+  const source = row.chatHistory
+  const entries = Array.isArray(source?.items) ? source.items : null
+  if (row.recall || (row.appMessageType !== 19 && row.appMessageType !== '19' && !entries)) return null
+  const body = typeof row.body === 'string' && row.body.startsWith('[Chat History]') ? row.body : ''
+  const firstBreak = body.search(/[\r\n]/u)
+  const heading = body.slice('[Chat History]'.length, firstBreak < 0 ? undefined : firstBreak)
+  const title = forwardedText(source?.title, 160) || forwardedText(heading, 160) || '合并转发的聊天记录'
+  const items = []
+  for (const entry of (entries || []).slice(0, 32)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const kind = entry.kind || (entry.dataType === 1 ? 'text' : '')
+    const text = kind === 'text' ? forwardedText(entry.text, 1000) : ''
+    items.push({
+      sender: forwardedText(entry.senderName, 64),
+      at: forwardedText(entry.sentAtText, 64) || forwardedText(entry.sentAt, 64),
+      text: text || '[' + (FORWARDED_KIND_LABELS.get(kind) || '消息') + ']',
+    })
+  }
+  // 部分原生消息只有 Hub 生成的多行摘要，保留其格式，不从冒号推测发送者或递归解析 XML。
+  const summary = !entries?.length && firstBreak >= 0 ? forwardedText(body.slice(firstBreak), 1000) : ''
+  return { title, items, total: entries?.length || 0, ...(summary ? { summary } : {}),
+    ...(source?.truncated === true ? { truncated: true } : {}) }
 }
 
 /** 投影原消息的引用块摘要（仅保留公开昵称、文本摘要与服务端 ID），供工作台展示。 */
@@ -263,7 +303,8 @@ export async function consoleConversation({ client, directory, ledgerPath, threa
   const latest = await currentScope()
   if (latest.get(threadId)?.kind !== kind) return { status: 404, payload: { ok: false, error: '当前本机白名单中没有这个会话。' } }
   const items = rows.map(({ row, at, direction }) => {
-    const mediaKind = mediaKindOf(row)
+    const chatHistory = savedChatHistory(row)
+    const mediaKind = chatHistory ? null : mediaKindOf(row)
     const quote = savedQuote(row)
     const quoteRef = quoteRefOf(row)
     const profile = direction === 'inbound' ? profiles.get(row.senderId) : null
@@ -271,7 +312,8 @@ export async function consoleConversation({ client, directory, ledgerPath, threa
     const directRecipient = privateScope ? { id: row.senderId, kind: 'direct',
       displayName: speakerName(displayNameOf(profile.friend, row.senderId)) } : null
     return {
-      id: row.id, at, direction, text: mediaKind === 'sticker' ? '[表情]' : savedText(row),
+      id: row.id, at, direction, text: chatHistory?.title ?? (mediaKind === 'sticker' ? '[表情]' : savedText(row)),
+      ...(chatHistory ? { chat_history: chatHistory } : {}),
       ...(mediaKind ? { media: { kind: mediaKind } } : {}),
       ...(quote ? { quote } : {}),
       ...(quoteRef ? { quote_ref: quoteRef } : {}),

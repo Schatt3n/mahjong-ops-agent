@@ -74,7 +74,7 @@ export function createAgentWechatTransport(env, dataDir, setup = null, onStatus 
   async function readIncoming(event) {
     const threadId = event.data?.threadId
     const id = event.data?.messageId
-    if (event.kind !== 'message.committed' || typeof id !== 'string' || typeof threadId !== 'string') return null
+    if (!['message.committed', 'message.recalled'].includes(event.kind) || typeof id !== 'string' || typeof threadId !== 'string') return null
     const isRoom = threadId.endsWith('@chatroom')
     if (!allowedTarget(threadId, isRoom)) return null
     const floors = setup?.thread_cursors
@@ -88,8 +88,22 @@ export function createAgentWechatTransport(env, dataDir, setup = null, onStatus 
     if (message.accountId !== account || message.threadId !== threadId || message.id !== id) {
       throw new Error('agent-wechat event and message identity differ')
     }
-    if (message.direction !== 'incoming' || message.recall || !message.senderId
-        || (!isRoom && message.senderId !== threadId)) return null
+    if (message.direction !== 'incoming' || !message.senderId || (!isRoom && message.senderId !== threadId)) return null
+    if (message.recall || event.kind === 'message.recalled') {
+      if (!isRoom || !message.recall) return null
+      // 撤回使用独立来源键，保持原消息号和原始证据可审计；只提供原群和原发送人。
+      const target = message.serverId || message.id
+      const source = 'group-recall:' + createHash('sha256').update(JSON.stringify([account, threadId, target])).digest('hex')
+      return { channel: 'wechaty', platform_name: 'agent-wechat', agent_wechat_account: account,
+        agent_wechat_primary_account: primaryAccount, agent_wechat_revision: setup?.revision || 'initial',
+        agent_wechat_event_cursor: String(event.cursor), event_type: 'message_recalled',
+        message_id: source, source_message_id: source, target_message_id: target,
+        is_room: true, self_message: false, room: { id: threadId }, conversation_id: conversation(threadId, true),
+        sender_id: message.senderId, text: '' }
+    }
+    // 此备用通道只消费本人原生文本与普通引用。转发卡片和所引卡片在去除原生字段前隔离。
+    if ([message, message.quote].some(row => row && (Number(row.appMessageType) === 19 ||
+      Array.isArray(row.chatHistory?.items)))) return null
     if (message.type !== 1 && !(message.type === 49 && message.appMessageType === 57)) return null
     if (typeof message.body !== 'string' || !message.body.trim()) return null
     const senderId = message.senderId
@@ -116,6 +130,8 @@ export function createAgentWechatTransport(env, dataDir, setup = null, onStatus 
       message_id: messageId,
       source_message_id: messageId,
       message_type: 7,
+      member_dm_source_at: message.type === 1 && !message.quote && !message.chatHistory && !message.appMessageType
+        && !message.mentions?.members?.length ? message.createdAt : null,
       is_room: isRoom,
       room: isRoom ? { id: threadId, topic: room?.displayName || room?.name || threadId } : null,
       sender_id: senderId,

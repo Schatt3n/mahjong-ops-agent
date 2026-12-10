@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta
 import hashlib
 import json
 import re
+from typing import NamedTuple
 
 from ..knowledge import default_terminology_repository
 from ..models import DEFAULT_TZ
@@ -16,6 +17,16 @@ TOPIC_INTENTS = frozenset({
     'query', 'delegate', 'create', 'claim', 'update', 'cancel',
     'self_recruitment', 'member_discussion', 'chitchat', 'uncertain',
 })
+
+
+class GroupReferenceRecall(NamedTuple):
+    """按物理来源撤回，稳定客户身份重新绑定后同一条平台发言仍保持失效。"""
+
+    channel: str
+    room_id: str
+    external_user_id: str
+    message_id: str
+    account: str
 
 
 def validate_public_topic_summary(value: dict | None) -> dict:
@@ -61,10 +72,24 @@ def topic_source_key(channel: str, room_id: str, customer_id: str, message_id: s
     return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
+def _discussed_subject(text: str, summary: dict) -> dict:
+    """仅保留本人本条原文命中的讨论玩法；分类器从共享候选沿用的值没有来源凭据。"""
+    matches = default_terminology_repository().relevant_terms([text], categories={'game_type', 'game_variant'})
+    game, ruleset = summary.get('game_type'), summary.get('ruleset')
+    subject = {}
+    for match in matches:
+        canonical = match.term.canonical
+        if game and game == canonical.get('requested_game'):
+            subject['game_type'] = game
+        if ruleset and ruleset == canonical.get('ruleset') and (not game or game == canonical.get('requested_game')):
+            subject['ruleset'] = ruleset
+    return subject
+
+
 def prepare_topic_record(*, existing_topic, existing_message, channel, room_id, customer_id,
                          message_id, text, sent_at, intent, topic_id=None, public_summary=None,
                          classification=None, expected_version=None, trace_id='', idle_seconds=1800,
-                         create_topic=True) -> dict:
+                         create_topic=True, member_dm_external_id=None, member_dm_sent_at=None, member_dm_account='') -> dict:
     """在 Store 锁或事务内校验幂等和版本，生成纯数据变更；不能在这里执行业务工具。"""
     source_key = topic_source_key(channel, room_id, customer_id, message_id)
     if not isinstance(text, str) or not text.strip() or len(text) > 16000:
@@ -109,6 +134,14 @@ def prepare_topic_record(*, existing_topic, existing_message, channel, room_id, 
     message = {**source, 'source_key': source_key, 'topic_id': topic['topic_id'] if topic else None,
                'topic_version': topic['version'] if topic else None, 'intent': intent,
                'public_summary': summary, 'classification': deepcopy(classification or {}), 'trace_id': trace_id}
+    # 只有渠道确认本人纯文本时才有外部身份出处。原消息号留在后台证据内。
+    if member_dm_external_id and member_dm_sent_at is not None:
+        if not isinstance(member_dm_sent_at, datetime) or member_dm_sent_at.utcoffset() is None:
+            raise ValueError('member DM reference requires channel timestamp')
+        message.update(member_dm_external_id=member_dm_external_id, member_dm_account=member_dm_account,
+                       member_dm_sent_at=member_dm_sent_at.astimezone(DEFAULT_TZ).isoformat())
+        if intent == 'member_discussion' and (subject := _discussed_subject(text, summary)):
+            message['member_dm_discussed_subject'] = subject
     return {'topic': topic, 'message': message, 'deduplicated': False}
 
 

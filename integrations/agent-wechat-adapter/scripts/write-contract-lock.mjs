@@ -14,7 +14,7 @@ import {
 const ADAPTER_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const REPO_ROOT = path.resolve(ADAPTER_DIR, '../..')
 
-/** 解析输入与稳定的来源标签；默认读取固定发布的 v2.5.0 OpenAPI。 */
+/** 解析输入与稳定的来源标签；默认读取固定发布的 v4.2.0 OpenAPI。 */
 function parseArgs(argv) {
   const result = { file: '', url: '', sourceLabel: '', version: '', commit: '' }
   for (let index = 0; index < argv.length; index += 1) {

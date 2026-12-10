@@ -30,7 +30,7 @@
 
 上游源码和安装包分别由 [上游仓库](https://github.com/thisnick/agent-wechat) 和
 [Releases](https://github.com/thisnick/agent-wechat/releases) 提供。适配器的 `contract-lock.json`
-基于 v2.5.0（commit `ce5c068`）的 OpenAPI。
+基于 v4.2.0（commit `4078ab6`）的 OpenAPI。
 
 ## 好友操作维护者决议（2026-12-07）
 
@@ -235,7 +235,7 @@ node src/main.mjs
 
 ```bash
 cd integrations/agent-wechat-adapter
-npm run contract:check  # 默认校验固定发布的 v2.5.0 OpenAPI
+npm run contract:check  # 默认校验固定发布的 v4.2.0 OpenAPI
 node scripts/check-upstream.mjs --file /path/to/new/openapi.json
 ```
 

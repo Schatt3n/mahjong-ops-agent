@@ -1,9 +1,9 @@
 {
-  "generated_at": "2026-12-07T08:58:14.217Z",
-  "source": "thisnick/agent-wechat@v2.5.0 (ce5c068) interfaces/http/openapi.json",
-  "upstream_version": "v2.5.0",
-  "upstream_commit": "ce5c0687c0e99e3f93fd85266baa3fad26d63a11",
-  "sha256": "72c5893a56d95bb74433cb799318114064792e8100c1bc7fee124b213647b9c1",
+  "generated_at": "2026-12-10T09:28:30.839Z",
+  "source": "thisnick/agent-wechat@v4.2.0 (4078ab6) interfaces/http/openapi.json",
+  "upstream_version": "v4.2.0",
+  "upstream_commit": "4078ab6c25e97cbd0b18bef9b1d2751f872c552e",
+  "sha256": "db2908103cc054b536b09e7707bde999034e8eca7c478b63d610cab7d5029c54",
   "openapi_info": {
     "description": "The HTTP API of the agent-wechat daemon. Every route except /health needs a bearer token. Call sockets are described in asyncapi.json.",
     "license": {
@@ -78,6 +78,24 @@
       "get": {
         "operationId": "getSendByKey",
         "idempotencyHeader": false
+      }
+    },
+    "/v1/accounts/{a}/custom-stickers": {
+      "get": {
+        "operationId": "listCustomStickers",
+        "idempotencyHeader": false
+      }
+    },
+    "/v1/accounts/{a}/custom-stickers/{id}": {
+      "get": {
+        "operationId": "getCustomSticker",
+        "idempotencyHeader": false
+      }
+    },
+    "/v1/accounts/{a}/sticker-downloads": {
+      "post": {
+        "operationId": "downloadSticker",
+        "idempotencyHeader": true
       }
     },
     "/v1/accounts/{a}/uploads": {
@@ -169,7 +187,8 @@
         "mentions",
         "quote",
         "media",
-        "recall"
+        "recall",
+        "chatHistory"
       ],
       "required": [
         "accountId",
@@ -192,6 +211,7 @@
         "accountId",
         "appMessageType",
         "body",
+        "chatHistory",
         "createdAt",
         "direction",
         "id",
@@ -203,9 +223,119 @@
         "recall",
         "senderId",
         "serverId",
+        "summary",
         "threadId",
         "type",
         "version"
+      ]
+    },
+    "ChatHistory": {
+      "fields": [
+        "title",
+        "items",
+        "truncated"
+      ],
+      "required": [
+        "items",
+        "title",
+        "truncated"
+      ],
+      "properties": [
+        "items",
+        "title",
+        "truncated"
+      ]
+    },
+    "ChatHistoryItem": {
+      "fields": [
+        "kind",
+        "senderName",
+        "sentAtText",
+        "sentAt",
+        "text",
+        "dataType"
+      ],
+      "required": [
+        "id",
+        "kind"
+      ],
+      "properties": [
+        "advertisedByteLength",
+        "dataType",
+        "durationSeconds",
+        "fileExtension",
+        "id",
+        "items",
+        "kind",
+        "senderId",
+        "senderName",
+        "sentAt",
+        "sentAtText",
+        "text",
+        "title",
+        "unavailable",
+        "url"
+      ]
+    },
+    "CustomSticker": {
+      "fields": [
+        "id",
+        "caption",
+        "original"
+      ],
+      "required": [
+        "caption",
+        "id",
+        "original"
+      ],
+      "properties": [
+        "caption",
+        "id",
+        "original"
+      ]
+    },
+    "CustomStickerList": {
+      "fields": [
+        "items",
+        "freshness"
+      ],
+      "required": [
+        "freshness",
+        "items",
+        "revision"
+      ],
+      "properties": [
+        "freshness",
+        "items",
+        "revision"
+      ]
+    },
+    "StickerSendRequest": {
+      "fields": [
+        "threadId",
+        "kind",
+        "source"
+      ],
+      "required": [
+        "kind",
+        "source",
+        "threadId"
+      ],
+      "properties": [
+        "kind",
+        "source",
+        "threadId"
+      ]
+    },
+    "StickerDownloadRequest": {
+      "fields": [
+        "stickerId"
+      ],
+      "required": [],
+      "properties": [
+        "assetId",
+        "packId",
+        "stickerId"
       ]
     },
     "NativeMessagePage": {
@@ -293,22 +423,39 @@
         "classification"
       ],
       "required": [
+        "addedAt",
         "alias",
         "displayName",
+        "gender",
         "id",
+        "labels",
         "nickname",
+        "region",
         "relation",
         "remark",
+        "signature",
+        "source",
         "username"
       ],
       "properties": [
+        "addedAt",
         "alias",
         "classification",
         "displayName",
+        "gender",
         "id",
+        "labels",
         "nickname",
+        "privacy",
+        "privacyPending",
+        "privacyUnavailable",
+        "privacyVersion",
+        "region",
         "relation",
         "remark",
+        "remarkPending",
+        "signature",
+        "source",
         "username"
       ]
     },
@@ -351,7 +498,8 @@
         "name",
         "ownerId",
         "remark",
-        "roomId"
+        "roomId",
+        "savedToContacts"
       ],
       "properties": [
         "administratorIds",
@@ -367,7 +515,8 @@
         "name",
         "ownerId",
         "remark",
-        "roomId"
+        "roomId",
+        "savedToContacts"
       ]
     },
     "NativeGroupMemberLookup": {
@@ -546,6 +695,7 @@
         "expiresAt",
         "filename",
         "id",
+        "itemId",
         "jobId",
         "kind",
         "messageId",

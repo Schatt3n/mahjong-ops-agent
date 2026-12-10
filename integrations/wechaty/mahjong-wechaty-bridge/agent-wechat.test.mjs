@@ -575,3 +575,47 @@ test('实际桥接在入站观察回写期间暂停时，不再调用微信发�
   assert.deepEqual([status.active_account, status.send_channel_enabled, status.auto_send_reply], ['test', false, false])
   assert.equal(fs.existsSync(path.join(dir, 'missing-setup.json')), false)
 })
+
+test('备用原生桥接保留群原发时间与撤回来源，卡片及引用不混入普通文本', async t => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'member-dm-reference-'))
+  t.after(() => fs.rmSync(data, { recursive: true, force: true }))
+  const token = path.join(data, 'token')
+  fs.writeFileSync(token, 'fixture')
+  const threadId = 'test@chatroom'
+  const plain = { id: 'plain', threadId, accountId: 'test', senderId: 'member', direction: 'incoming',
+    type: 1, body: '本人明晚想打川麻', createdAt: '2026-12-10T10:00:00Z' }
+  const rows = [
+    { ...plain, id: 'card', chatHistory: { items: [{ text: '不应混入' }] } },
+    { ...plain, id: 'quote', type: 49, appMessageType: 57, quote: { appMessageType: 19 } },
+    plain, { ...plain, id: 'recalled', serverId: 'original-server-id', recall: { observedAt: plain.createdAt } },
+  ]
+  t.mock.method(globalThis, 'fetch', async url => {
+    const parts = url.pathname.split('/')
+    if (url.pathname === '/v1/status') return Response.json({ serverId: 'server' })
+    if (url.pathname === '/v1/accounts/test') return Response.json({ id: 'test' })
+    if (parts[4] === 'events') return Response.json({ items: rows.map((m, i) => ({ cursor: String(i + 1),
+      kind: m.recall ? 'message.recalled' : 'message.committed', data: { messageId: m.id, threadId } })) })
+    if (parts[4] === 'messages') return Response.json(rows.find(m => m.id === parts[5]))
+    return Response.json({})
+  })
+  const transport = createAgentWechatTransport({ MAHJONG_AGENT_WECHAT_TOKEN_PATH: token,
+    MAHJONG_AGENT_WECHAT_ACCOUNT: 'test', MAHJONG_AGENT_WECHAT_ROOM_IDS: threadId,
+    MAHJONG_AGENT_WECHAT_START_CURSOR: '0' }, data)
+  const stop = new AbortController()
+  const timer = setTimeout(() => stop.abort(), 1000)
+  const messages = []
+  try {
+    await transport.watch(envelope => {
+      messages.push(envelope)
+      if (envelope.event_type === 'message_recalled') stop.abort()
+    }, stop.signal)
+  } finally {
+    clearTimeout(timer)
+  }
+  assert.deepEqual(messages.map(m => [m.message_id, m.member_dm_source_at]).slice(0, 1), [['plain', plain.createdAt]])
+  assert.equal(messages.length, 2)
+  assert.equal(messages[1].sender_id, 'member')
+  assert.equal(messages[1].target_message_id, 'original-server-id')
+  assert.equal(messages[1].conversation_id, 'wechaty:room:' + threadId)
+  assert.notEqual(messages[1].source_message_id, messages[1].target_message_id)
+})

@@ -8,7 +8,7 @@
 ## 上游源码和接口校验
 
 从 [上游 Releases](https://github.com/thisnick/agent-wechat/releases) 获取安装包，按对应 tag
-查看源码。适配器的 `contract-lock.json` 基于 v2.5.0（commit `ce5c068`），
+查看源码。适配器的 `contract-lock.json` 基于 v4.2.0（commit `4078ab6`），
 `npm run contract:check` 默认读取该 tag 的 OpenAPI。升级前可传入目标版本的 OpenAPI
 执行检查。早期导入的 v2.3.2 快照可在本仓库历史提交 `d8bc379` 中查阅。
 

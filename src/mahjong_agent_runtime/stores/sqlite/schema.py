@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 # 当前结构包含话题来源账本与个人目标绑定；旧开发库保留证据后另建，不做运行时迁移。
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 
 class SQLiteSchemaStoreMixin:
@@ -273,6 +273,7 @@ class SQLiteSchemaStoreMixin:
                 room_id TEXT PRIMARY KEY,
                 channel TEXT NOT NULL,
                 managed INTEGER NOT NULL DEFAULT 1,
+                allow_member_dm_reference INTEGER NOT NULL DEFAULT 0,
                 payload TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -295,6 +296,16 @@ class SQLiteSchemaStoreMixin:
                 sent_at TEXT NOT NULL,
                 payload TEXT NOT NULL,
                 FOREIGN KEY(topic_id) REFERENCES runtime_group_topics(topic_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_group_member_dm_reference
+                ON runtime_group_topic_messages(channel, customer_id, json_extract(payload, '$.member_dm_sent_at') DESC, source_key DESC);
+            CREATE TABLE IF NOT EXISTS runtime_group_topic_reference_revocations(
+                channel TEXT NOT NULL,
+                room_id TEXT NOT NULL,
+                external_user_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                account TEXT NOT NULL,
+                PRIMARY KEY(channel,room_id,external_user_id,message_id,account)
             );
             CREATE TABLE IF NOT EXISTS runtime_group_topic_bindings(
                 binding_id TEXT PRIMARY KEY,

@@ -31,6 +31,78 @@ export const WECHATY_TYPE_BY_APP_MESSAGE = new Map([
 
 export const SYSTEM_MESSAGE_TYPE = 10000
 
+const FORWARDED_ITEM_LIMIT = 16
+const FORWARDED_CHAR_LIMIT = 1200
+const FORWARDED_ENVELOPE = /(?:<|&lt;)(?:\?xml\b|!DOCTYPE\b|!?\[CDATA\[|\/?(?:msg|appmsg|recordinfo|recorditem|refermsg|dataitem|datalist)(?:\s|[>/]|&gt;))/iu
+const PRIVATE_KEY_HEADER = /-----BEGIN .*PRIVATE KEY-----/iu
+
+/** 原消息和微信引用摘要均可标明 app 子类型，只识别原生结构，不从普通用户发言猜测。 */
+function isForwardedHistory(record) {
+  return record?.appMessageType === 19 || record?.appMessageType === '19' || Array.isArray(record?.chatHistory?.items)
+}
+
+/** 引用转发卡片时仅保留当前作者的回复。原生 XML、仅有摘要或混入引文的正文只保留观测证据。 */
+function forwardedQuoteReply(body, quote) {
+  if (FORWARDED_ENVELOPE.test(body) || body.includes('[Chat History]')) return ''
+  const excerpt = typeof quote.embeddedText === 'string' ? quote.embeddedText.trim() : ''
+  return excerpt && body.includes(excerpt) ? '' : body
+}
+
+/** 转发中的展示字段也可能携带账号、联系方式或凭证；在裁剪前处理，避免留下秘密的半截。 */
+function redactForwardedField(value) {
+  if (typeof value !== 'string') return ''
+  const field = value.toWellFormed().trim()
+  if (FORWARDED_ENVELOPE.test(field) || PRIVATE_KEY_HEADER.test(field) ||
+      /\bBearer\s+[a-z0-9._~+/=-]{12,}|\b(?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret|cookie)["']?\s*[:=]/iu.test(field)) {
+    return '[已隐藏]'
+  }
+  return field
+    .replace(/(?:https?|file|weixin):\/\/[^\s<>"']+/giu, '[链接]')
+    .replace(/\b(?:wxid_[a-z0-9_-]+|[a-z0-9_-]+@(?:im\.)?chatroom)\b/giu, '[微信标识]')
+    .replace(/(?<![a-z0-9._%+-])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/giu, '[邮箱]')
+    .replace(/(?<!\d)\d{17}[\dX](?!\d)/giu, '[证件号]')
+    .replace(/(?<!\d)(?:(?:\+?86)[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d)/gu, '[手机号]')
+    .replace(/\bsk-[a-z0-9_-]{16,}/giu, '[凭证]')
+}
+
+/** 与工作台使用相同的原生字段；模型仅看文本和附件占位，所有嵌套记录、媒体及原生 ID 留在原件。 */
+function privateForwardedReference(message) {
+  const source = message.chatHistory
+  const body = typeof message.body === 'string' && message.body.startsWith('[Chat History]') ? message.body : ''
+  const lines = body.slice('[Chat History]'.length).split(/\r\n?|\n/u, FORWARDED_ITEM_LIMIT + 2)
+  const entries = Array.isArray(source?.items) && source.items.length ? source.items :
+    // 旧 Hub 只有标题和可读摘要；每行保留匿名引文，绝不从冒号推断作者。
+    (FORWARDED_ENVELOPE.test(body) || PRIVATE_KEY_HEADER.test(body) ? [] : lines.slice(1).map(text => ({ kind: 'text', text })))
+  let truncated = source?.truncated === true || entries.length > FORWARDED_ITEM_LIMIT
+  let remaining = FORWARDED_CHAR_LIMIT
+  // 标题、说话人、时间和正文共用 Unicode 字符预算，避免逐字段截断后总量仍超标。
+  function bounded(value, limit = remaining) {
+    const chars = [...redactForwardedField(value)]
+    const used = Math.min(chars.length, remaining, limit)
+    truncated ||= used < chars.length
+    remaining -= used
+    return chars.slice(0, used).join('')
+  }
+  const title = bounded(source?.title, 160) || bounded(lines[0], 160) || bounded('合并转发的聊天记录')
+  const items = []
+  for (const entry of entries.slice(0, FORWARDED_ITEM_LIMIT)) {
+    if (!remaining) {
+      truncated = true
+      break
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    // 原生 text 也可能是媒体描述；仅允许明确文本类型，嵌套记录不能冒充文本项。
+    const isText = (entry.kind === 'text' || (!entry.kind && entry.dataType === 1)) &&
+      (entry.dataType == null || entry.dataType === 1) && !Array.isArray(entry.items)
+    items.push({
+      sender: bounded(entry.senderName, 64),
+      at: bounded(entry.sentAtText, 64) || bounded(entry.sentAt, 64),
+      text: bounded(isText ? entry.text : '[非文本消息]'),
+    })
+  }
+  return { source_role: 'untrusted_forwarded_reference', title, items, truncated }
+}
+
 /** 区分其他设备同步的本人消息与 daemon 本地发送回声。 */
 export function isOwnerMessageEvent(event, threadId) {
   const data = event?.data
@@ -104,7 +176,7 @@ export function shouldForwardMessage(message, { forwardSelfMessages = false, for
  * `sender` 与 `thread` 只是本次采集到的展示信息；寻址仍使用 senderId / threadId。
  * 群聊的主题来自 thread.displayName，缺失时不编造。
  */
-export function buildChannelPayload({ message, sender = null, thread = null, accountId = '' }) {
+export function buildChannelPayload({ message, sender = null, thread = null, accountId = '', ownUsername = '' }) {
   const threadId = String(message?.threadId || '').trim()
   const isRoom = isChatroomId(threadId)
   const senderId = String(message?.senderId || '').trim()
@@ -114,6 +186,15 @@ export function buildChannelPayload({ message, sender = null, thread = null, acc
   const senderName = isRoom ? nickname || '群成员' : displayNameOf(sender, senderId)
   const body = typeof message?.body === 'string' ? message.body : ''
   const wechatyType = toWechatyType(message)
+  const isHistory = isForwardedHistory(message)
+  const directIncoming = !isRoom && !message.recall && message.direction === 'incoming' &&
+    isPersonalContact({ id: threadId }) && thread?.kind !== 'group' && senderId !== ownUsername &&
+    message.senderId === threadId && message.threadId === threadId && Boolean(accountId) && message.accountId === accountId
+  const history = isHistory && directIncoming ? privateForwardedReference(message) : null
+  // 主文本只陈述本人的转发动作。原始 body 留在审计信封，转发正文只经本轮只读字段进入模型。
+  let text = body
+  if (isHistory) text = history ? '[客户转发了聊天记录]' : ''
+  else if (isForwardedHistory(message.quote)) text = forwardedQuoteReply(body, message.quote)
 
   const room = isRoom
     ? {
@@ -149,8 +230,11 @@ export function buildChannelPayload({ message, sender = null, thread = null, acc
     sender_name: senderName,
     talker,
     listener: { id: accountId, name: '', payload: { account_id: accountId } },
-    text: body,
-    raw_text: body,
+    text,
+    raw_text: text,
+    ...(history ? { metadata: {
+      has_text: true, text_source: 'forwarded_chat_history', forwarded_chat_history: history,
+    } } : {}),
     self_message: String(message.direction || '') === 'outgoing',
     payload: {
       ...message,

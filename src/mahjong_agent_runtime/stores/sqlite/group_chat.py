@@ -86,11 +86,12 @@ class SQLiteGroupChatStoreMixin:
         with self._write_transaction():
             self._connection.execute(
                 """
-                INSERT INTO runtime_group_room_policies(room_id, channel, managed, payload, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO runtime_group_room_policies(room_id, channel, managed, allow_member_dm_reference, payload, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(room_id) DO UPDATE SET
                     channel=excluded.channel,
                     managed=excluded.managed,
+                    allow_member_dm_reference=excluded.allow_member_dm_reference,
                     payload=excluded.payload,
                     updated_at=excluded.updated_at
                 """,
@@ -98,6 +99,7 @@ class SQLiteGroupChatStoreMixin:
                     policy.room_id,
                     policy.channel,
                     int(policy.managed),
+                    int(policy.allow_member_dm_reference is True),
                     _dumps(policy.to_dict()),
                     policy.updated_at.isoformat(),
                 ),
@@ -621,6 +623,7 @@ class SQLiteGroupChatStoreMixin:
             room_id=str(payload.get("room_id") or ""),
             channel=str(payload.get("channel") or "wechaty"),
             managed=bool(payload.get("managed", True)),
+            allow_member_dm_reference=payload["allow_member_dm_reference"] is True,
             board_enabled=bool(payload.get("board_enabled", True)),
             outbound_enabled=bool(payload.get("outbound_enabled", True)),
             merge_window_seconds=int(payload.get("merge_window_seconds") or 30),

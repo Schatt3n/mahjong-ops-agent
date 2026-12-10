@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -16,7 +17,7 @@ from ...tool_consistency import executed_requirement_contract
 from ...stores import AgentStore
 from ...group_chat.projections import public_group_game_summary
 from ...group_chat.stake_confirmation import pending_board_candidate_decisions
-from ...group_chat.topic_context import topic_context_projection
+from ...group_chat.topic_context import member_dm_reference_projection, topic_context_projection
 from ...knowledge import DomainTerminologyRepository, default_terminology_repository
 from ...knowledge.workflows import game_matching_workflow
 from ...group_chat.smoke_confirmation import ANSWER_SMOKE, smoke_context
@@ -35,7 +36,7 @@ from .message_context import (
     build_message_reference_contract,
     resolve_quoted_message_context,
 )
-from .owner_style_profile import render_owner_style_profile_section
+from .owner_style_profile import owner_system_prompt
 from .relationship_context import build_relationship_context
 from .sanitization import project_verified_input_window, sanitize_current_message_for_context
 from .tool_results import tool_result_for_context
@@ -134,6 +135,11 @@ class AgentContextBuilder:
     owner_style_profile_path: Path | None = None
     packing_policy: ContextPackingPolicy = field(default_factory=ContextPackingPolicy)
     terminology: DomainTerminologyRepository = field(default_factory=default_terminology_repository)
+    member_dm_allowed_rooms: Callable[[UserMessage], list[str]] | None = None
+
+    def member_dm_reference(self, message: UserMessage) -> dict | None:
+        """主模型与闲聊共用同一读取边界；积压入站须再次核对当前群策略。"""
+        return member_dm_reference_projection(self.store, message, room_policy=self.member_dm_allowed_rooms)
 
     def build(
         self,
@@ -148,10 +154,7 @@ class AgentContextBuilder:
     ) -> BuiltContext:
         """只读 Store 并组合一轮受控模型请求；不把原始数据库整体暴露给模型。"""
 
-        prompt = self.prompt_path.read_text(encoding="utf-8")
-        style_section = render_owner_style_profile_section(self.owner_style_profile_path)
-        if style_section:
-            prompt = prompt + style_section
+        prompt = owner_system_prompt(self.prompt_path, self.owner_style_profile_path)
         # 历史预算与最终请求共用这一份真实合同；不能按不存在或不同版本的锚点预扣大小。
         planning = planning_contract()
         # latest_tool_results 只表示上一模型步刚返回的结果；turn_tool_evidence
@@ -181,6 +184,7 @@ class AgentContextBuilder:
         message_metadata = message.metadata if isinstance(message.metadata, dict) else {}
         private_visibility = (
             message_metadata.get("source") != "group"
+            and not message.conversation_id.startswith(("group:", "wechaty:room:"))
             and message_metadata.get("is_room") is not True
             and not message_metadata.get("room_id")
             and "reply_constraints" not in message_metadata
@@ -204,11 +208,13 @@ class AgentContextBuilder:
             conversation_id=message.conversation_id,
             sender_id=message.sender_id,
             task_context=task_context,
+            private_visibility=private_visibility,
         )
         relationship = build_relationship_context(
             self.store,
             sender_id=message.sender_id,
             active_games=games.games,
+            private_visibility=private_visibility,
         )
 
         # 原始消息先去除不应交给模型的通道内部字段；明确事实另外投影成结构化槽位，
@@ -375,6 +381,8 @@ class AgentContextBuilder:
             ),
             "task_context_window": self._task_context_window(task_context),
             "current_message": current_message,
+            **({"member_dm_reference": member_reference} if private_visibility and
+               (member_reference := self.member_dm_reference(message)) else {}),
             **({DELIVERED_GAME_OFFER: game_offer} if game_offer else {}),
             **({"current_sender_invites": games.current_sender_invites} if games.current_sender_invites else {}),
             # 候补只查询本人当前私聊。审查时再按活动状态、有效期和实际话术范围核对。

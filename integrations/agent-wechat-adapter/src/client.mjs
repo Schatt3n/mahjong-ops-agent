@@ -1,6 +1,5 @@
 /**
- * AgentWeChat HTTP/SSE client for the adapter's account, directory, event, media, and send routes.
- * Media follows the Hub's bounded binary contract; JSON operations never read its local databases.
+ * 通过当前账号的 HTTP/SSE 接口读取目录、事件和媒体并提交发送。二进制内容遵守 Hub 的大小及完整性合同。
  */
 import { createHash } from 'node:crypto'
 import { isChatroomId, isOwnerMessageEvent, SYSTEM_MESSAGE_TYPE } from './normalize.mjs'
@@ -349,6 +348,29 @@ export class AgentWechatClient {
     }
   }
 
+  /** 私有目录、收藏和媒体操作固定在当前账号下，拒绝上游重定向。 */
+  accountRequest(path, options = {}) {
+    return this.request(`/v1/accounts/${encodeURIComponent(this.accountId)}${path}`, { ...options, redirect: 'error' })
+  }
+
+  /** 复核最新名单及发送总闸后，按收藏标识提交原生表情；连接中断保留待核对状态。 */
+  async submitSavedSticker({ threadId, stickerId, idempotencyKey, checkSwitches, signal }) {
+    await this.#checkSendPermission(threadId, true, () => {
+      checkSwitches()
+      return true  // 收藏表情始终要求收件人具有明确的手动发送授权。
+    })
+    signal.throwIfAborted()
+    try {
+      return await this.accountRequest('/sends', { method: 'POST', signal,
+        headers: { 'Idempotency-Key': idempotencyKey },
+        body: { kind: 'sticker', threadId, source: { kind: 'saved', stickerId } },
+      })
+    } catch (error) {
+      if (error instanceof UpstreamError && error.status >= 400 && error.status < 500) throw error
+      return null
+    }
+  }
+
   /** 暂存图片并提交原生媒体任务；同一幂等键重试只读取既有任务和回执。 */
   async sendImage({ threadId, bytes, contentType, sha256, idempotencyKey, timeoutMs, checkSwitches }) {
     const signal = AbortSignal.timeout(Math.max(1, timeoutMs))
@@ -492,9 +514,7 @@ export class AgentWechatClient {
 
   /** 好友操作与读取均使用当前账号，拒绝重定向，避免发送私有申请资料到其他服务。 */
   friendAccountRequest(path = '', options = {}) {
-    return this.request(`/v1/accounts/${encodeURIComponent(this.accountId)}${path}`, {
-      ...options, redirect: 'error',
-    })
+    return this.accountRequest(path, options)
   }
 
   /** 读取 Hub 身份以绑定好友操作的授权范围，重启相同 Hub 时可继续核对回执。 */

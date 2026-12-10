@@ -7,6 +7,7 @@ from __future__ import annotations
 from time import time
 from typing import Any
 
+from ...group_chat.topic_models import GroupReferenceRecall
 from .serialization import _dumps, _loads, _now_iso
 
 
@@ -25,11 +26,15 @@ class SQLiteChannelObservationsStoreMixin:
             self._write_channel_observation(record, update=True)
         return record
 
-    def enqueue_channel_ingress(self, observation: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    def enqueue_channel_ingress(
+        self, observation: dict[str, Any], *, group_recall: GroupReferenceRecall | None = None,
+    ) -> tuple[dict[str, Any], bool]:
         """原子保留首次入站证据；请求重试继续使用首次接收记录和队列位置。"""
         record = _normalize_observation(observation)
         with self._write_transaction():
             if self._write_channel_observation(record, update=False):
+                if group_recall is not None:
+                    self._revoke_group_topic_reference_in_transaction(group_recall)
                 return record, True
             row = self._connection.execute(
                 "SELECT * FROM runtime_channel_observations WHERE channel = ? AND source_message_id = ?",
@@ -154,6 +159,18 @@ class SQLiteChannelObservationsStoreMixin:
                 (channel, conversation_id),
             ).fetchone()
             return row is not None
+
+    def latest_channel_room_topic(self, channel: str, room_id: str, *, account: str) -> str:
+        """只读取该账号此群最后一次入站的标题，空值保留为未知，无需读取任何消息正文。"""
+        account_path = ("$.raw_payload.payload.account_id" if channel == "agent-wechat"
+                        else "$.raw_payload.agent_wechat_account")
+        with self._lock:
+            row = self._connection.execute("""
+                SELECT room_topic FROM runtime_channel_observations
+                WHERE channel=? AND room_id=? AND is_room=1 AND coalesce(json_extract(payload, ?),'')=?
+                ORDER BY rowid DESC LIMIT 1
+            """, (channel, room_id, account_path, account)).fetchone()
+            return row["room_topic"] if row else ""
 
     def list_channel_observations(
         self,

@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any
 from copy import deepcopy
 from datetime import datetime
+from ...forwarded_reference import conversation_turn_metadata
 from ...models import (
     ConversationCheckpoint,
     ConversationRole,
@@ -82,7 +83,7 @@ class SQLiteConversationStoreMixin:
                 raise RuntimeError("conversation version update returned no row")
             version = int(row["version"])
             task_context = self.current_task_context(message.conversation_id, message.sender_id)
-            metadata = dict(message.metadata or {})
+            metadata = conversation_turn_metadata(message.metadata or {})
             metadata.pop("_trusted_source_task_context_id", None)
             metadata.pop("task_context_id", None)
             metadata.pop("input_receipt_quoted_message", None)
@@ -217,7 +218,7 @@ class SQLiteConversationStoreMixin:
     def append_user_turn(self, message, trace_id: str) -> None:
         """追加用户turn，保留原有时间顺序和审计信息。"""
         task_context = self.current_task_context(message.conversation_id, message.sender_id)
-        metadata = dict(getattr(message, "metadata", {}) or {})
+        metadata = conversation_turn_metadata(getattr(message, "metadata", {}) or {})
         metadata.setdefault("source_message_id", str(getattr(message, "message_id", "") or ""))
         trusted_task_context_id = str(metadata.pop("_trusted_source_task_context_id", "") or "")
         if trusted_task_context_id:

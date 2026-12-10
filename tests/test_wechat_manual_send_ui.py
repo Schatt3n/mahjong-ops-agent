@@ -649,6 +649,137 @@ assert.equal(wechatText.value,'图片分开发送，正文还在');
 """)
 
 
+def test_favorite_sticker_preview_confirmation_retry_and_thread_switch():
+    """表情选择只加载同源预览；切换目标和重复点击都守住已确认的发送意图。"""
+    _run_console_case(r"""
+const picker = globalThis.wechatStickerPicker = new Element();
+const toggle = globalThis.wechatStickerToggle = new Element();
+const grid = globalThis.wechatStickerGrid = new Element();
+const status = globalThis.wechatStickerStatus = new Element();
+picker.hidden = true;
+const item = {id:'a'.repeat(32),caption:null,original:'https://example.invalid/unused'};
+const other = {id:'b'.repeat(32),caption:'另一张'};
+const recipient = {...first,agent_wechat_account:'fixture-account',agent_wechat_revision:'fixture-revision'};
+selectWechatRecipient(recipient);
+assert.equal(requests.length,0);
+const late = toggleWechatStickers();
+assert.equal(toggle.attributes['aria-expanded'],'true');
+assert.equal(requests[0].url,'/api/wechat/stickers');
+selectWechatRecipient(second);
+assert.equal(picker.hidden,true);
+assert.equal(requests[0].options.signal.aborted,true);
+respond(requests[0],{ok:true,items:[item]});
+await late;
+assert.equal(grid.children.length,0);
+
+selectWechatRecipient(recipient);
+async function openPicker(items){
+  const opened = toggleWechatStickers();
+  respond(requests.at(-1),{ok:true,items});
+  await opened;
+  return grid.children[0];
+}
+await openPicker([]);
+assert.match(status.textContent,/暂无收藏/);
+await toggleWechatStickers();
+const tile = await openPicker([item,other]);
+const url = '/api/wechat/stickers/preview?id=' + item.id;
+assert.equal(tile.children[0].loading,'lazy');
+assert.equal(tile.children[0].src,url);
+const broken = grid.children[1];
+broken.children[0].onerror();
+broken.onclick();
+assert.equal(broken.disabled,true);
+assert.equal(picker.hidden,false);
+tile.children[0].onload();
+tile.onclick();
+assert.equal(picker.hidden,true);
+assert.equal(toggle.attributes['aria-expanded'],'false');
+assert.equal(wechatImageDraftPreview.src,url);
+assert.equal(wechatImageDraft.hidden,false);
+assert.equal(wechatSendButton.textContent,'确认发送表情包');
+openWechatImageDraft();
+assert.equal(wechatMediaTitle.textContent,'待发送表情包预览');
+assert.equal(wechatMediaImage.src,url);
+wechatMediaViewer.close();
+removeCurrentWechatImageDraft();
+assert.equal(wechatImageDraft.hidden,true);
+assert.equal(wechatSendButton.disabled,true);
+tile.onclick();
+assert.equal(wechatImageDraft.hidden,true);
+assert.deepEqual(confirmations,[]);
+
+const sendTile = await openPicker([item]);
+sendTile.children[0].onload();
+sendTile.onclick();
+wechatText.value = '留给原会话的文字';
+await sendWechatMessage();
+assert.match(confirmations.at(-1),/wxid_friend_1[\s\S]*发送表情包/);
+assert.ok(requests.every(r=>r.url === '/api/wechat/stickers'));
+confirmed = true;
+const firstSend = sendWechatMessage();
+const outbound = requests.at(-1);
+assert.equal(outbound.url,'/api/wechat/send');
+assert.equal(outbound.options.method,'POST');
+const payload = JSON.parse(outbound.options.body);
+assert.ok(payload.request_id);
+assert.deepEqual(payload,{recipient_id:first.id,kind:'direct',request_id:payload.request_id,sticker_id:item.id,
+  agent_wechat_account:recipient.agent_wechat_account,agent_wechat_revision:recipient.agent_wechat_revision});
+await sendWechatMessage();
+assert.equal(requests.at(-1),outbound);
+respond(outbound,{ok:false,delivery_uncertain:true,message:'请核对'},504);
+await firstSend;
+assert.match(wechatSendOutput.textContent,/待核对/);
+assert.equal(wechatImageDraftPreview.src,url);
+const retry = sendWechatMessage();
+assert.deepEqual(JSON.parse(requests.at(-1).options.body),payload);
+selectWechatRecipient(second);
+respond(requests.at(-1),{ok:true,sent:true});
+await retry;
+assert.equal(wechatImageDraft.hidden,true);
+assert.equal(wechatSendOutput.textContent,'');
+selectWechatRecipient(recipient);
+assert.equal(wechatImageDraft.hidden,true);
+assert.equal(wechatText.value,'留给原会话的文字');
+assert.match(wechatSendOutput.textContent,/已发送给/);
+""")
+
+
+def test_forwarded_history_is_collapsible_plain_text_in_the_current_thread():
+    """标题、署名、时间和内容均按纯文本呈现，展开明细不改变草稿或触发请求。"""
+    _run_console_case(r"""
+document.createElement = tag => Object.assign(new Element(),{tag});
+Object.defineProperty(Element.prototype,'innerHTML',{set(){throw new Error('明细必须按纯文本渲染');}});
+selectWechatRecipient(first);
+const entry = {sender:'<b>李</b>',at:'2026-12-10 16:29',text:'<img src=x onerror=alert(1)>'};
+const title = '客户 <i> 的聊天记录';
+const history = {id:'forwarded',text:title,chat_history:{title,items:[entry,{text:'[图片]'}],total:35}};
+renderWechatHistory([history],false);
+const row = wechatHistoryList.children[0];
+const card = row.children[1].children[0];
+assert.equal(card.tag,'details');
+assert.equal(card.open,false);
+assert.equal(card.children[0].tag,'summary');
+assert.match(card.children[0].textContent,/客户 <i> 的聊天记录.*35 条/);
+assert.equal(card.children[1].children[0].textContent,'<b>李</b> · 2026-12-10 16:29');
+assert.equal(card.children[1].children[1].textContent,entry.text);
+assert.equal(card.children[2].children[1].textContent,'[图片]');
+assert.match(card.children[3].textContent,/2 条/);
+const fallback = renderWechatChatHistory({title,items:[],total:0,summary:'<em>摘要</em>',truncated:true});
+assert.equal(fallback.children[1].textContent,'<em>摘要</em>');
+assert.match(fallback.children[2].textContent,/部分记录/);
+card.open = true;
+row.querySelector = selector => selector === 'details[open]' && card.open ? card : null;
+renderWechatHistory([history,{id:'new',text:'新回复'}],false);
+assert.equal(wechatHistoryList.children[0].children[1].children[0].open,true);
+selectWechatRecipient(second);
+assert.equal(wechatHistoryList.children.length,0);
+assert.equal(wechatText.value,'');
+assert.deepEqual(confirmations,[]);
+assert.equal(requests.length,0);
+""")
+
+
 def test_wechat_contact_refresh_updates_exact_selection_and_keeps_draft():
     _run_console_case(r"""
 await refreshWechatRecipient();

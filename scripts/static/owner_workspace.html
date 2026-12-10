@@ -64,6 +64,9 @@
   .wechat-private-action{display:inline-flex;align-items:center;min-height:24px;margin-inline-start:8px;padding:1px 7px;font-size:12px;line-height:1.3}
   .wechat-message-body{border:1px solid var(--console-border);border-radius:8px;background:#fff;padding:7px 10px;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
   .wechat-history li[data-direction=outbound] .wechat-message-body{background:#e5effd;border-color:#d7e7fa}
+  .wechat-forwarded summary{cursor:pointer;font-weight:600}
+  .wechat-forwarded p{margin:8px 0 0;padding-top:6px;border-top:1px solid var(--console-border)}
+  .wechat-forwarded small{display:block;color:var(--console-muted)}
   .wechat-attachment{display:grid;gap:8px;margin-top:7px;justify-items:start}
   .wechat-attachment button{min-height:30px;padding:4px 9px;font-size:13px}
   .wechat-attachment .wechat-attachment-preview{max-width:min(210px,100%);min-height:0;padding:0;border:0;border-radius:6px;background:transparent;cursor:zoom-in}
@@ -104,6 +107,11 @@
   .wechat-image-draft-open:hover{filter:none}
   .wechat-image-draft-open img{display:block;max-width:100%;max-height:96px;object-fit:contain;border-radius:inherit}
   .wechat-image-draft-status{margin:0 0 10px}
+  .wechat-sticker-picker{margin:0 0 8px;padding:8px;border:1px solid var(--console-border);border-radius:8px}
+  .wechat-sticker-picker .status{margin:0}
+  .wechat-sticker-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(58px,1fr));gap:5px;max-height:200px;overflow:auto}
+  .wechat-sticker-grid button{min-width:0;padding:4px;background:#fff;border:1px solid var(--console-border);border-radius:6px}
+  .wechat-sticker-grid img{display:block;width:100%;height:52px;object-fit:contain;color:var(--console-muted);font-size:11px}
   .owner-channel{margin-top:18px;padding-top:14px;border-top:1px solid var(--console-border)}
   .owner-channel h3{margin:0;font-size:15px}
   .owner-channel p{margin:7px 0 10px;overflow-wrap:anywhere}
@@ -256,7 +264,15 @@
             <small id="wechatComposerShortcuts" class="status wechat-composer-shortcuts">Enter 确认发送 · Shift+Enter 换行</small>
           </div>
           <p id="wechatImageDraftStatus" class="status wechat-image-draft-status" role="status"></p>
-          <button id="wechatSendButton" type="button" onclick="sendWechatMessage()" disabled>确认发送</button>
+          <section id="wechatStickerPicker" class="wechat-sticker-picker" aria-label="收藏表情包" hidden>
+            <p id="wechatStickerStatus" class="status" role="status"></p>
+            <div id="wechatStickerGrid" class="wechat-sticker-grid"></div>
+          </section>
+          <div class="wechat-actions">
+            <button id="wechatStickerToggle" type="button" class="secondary" onclick="toggleWechatStickers()"
+                aria-expanded="false" aria-controls="wechatStickerPicker" disabled>表情包</button>
+            <button id="wechatSendButton" type="button" onclick="sendWechatMessage()" disabled>确认发送</button>
+          </div>
           <pre id="wechatSendOutput" class="owner-receipt" role="status"></pre>
         </div>
       </div>

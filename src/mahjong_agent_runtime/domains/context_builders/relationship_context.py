@@ -24,13 +24,14 @@ def build_relationship_context(
     *,
     sender_id: str,
     active_games: list[Game],
+    private_visibility: bool = True,
 ) -> RelationshipContextBundle:
     """构建关系上下文，只组合调用方允许进入当前作用域的数据。
 
 """
 
     return RelationshipContextBundle(
-        relationships=store.relationship_context_for_sender(sender_id, active_games),
+        relationships=store.relationship_context_for_sender(sender_id, active_games) if private_visibility else [],
         visibility_contract=customer_visibility_contract(),
     )
 

@@ -26,6 +26,11 @@ def resolve_quoted_message_context(
     quoted = message.quoted_message
     if quoted is None or not quoted.message_id:
         return None
+    group_input = (message.metadata.get("source") == "group" or message.metadata.get("is_room") is True
+                   or message.conversation_id.startswith(("group:", "wechaty:room:")))
+    if group_input and quoted.conversation_id and quoted.conversation_id != message.conversation_id:
+        current_message["quoted_message"] = None
+        return None
     resolver = getattr(store, "resolve_message_reference", None)
     if not callable(resolver):
         return None
@@ -33,7 +38,8 @@ def resolve_quoted_message_context(
         conversation_id=quoted.conversation_id or message.conversation_id,
         message_id=quoted.message_id,
     )
-    if reference is None:
+    # Store 的平台回执索引可回退到全局消息号；群投影只能读取本会话命中的凭据。
+    if reference is None or (group_input and reference.conversation_id != message.conversation_id):
         return None
     reference_payload = message_reference_for_context(reference, store.customers)
     quoted_payload = dict(current_message.get("quoted_message") or quoted.to_dict())
@@ -113,6 +119,8 @@ def build_message_reference_contract(
             else "Any state write must still be supported by the current message and authoritative business state."
         ),
     }
+    if message.metadata.get("_trusted_forwarded_reference_only") is True:
+        contract["forwarded_reference_only"] = True
     return contract, reference_status
 
 

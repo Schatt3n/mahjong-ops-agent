@@ -10,10 +10,10 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from mahjong_agent_runtime import ToolCall, UserMessage
+from mahjong_agent_runtime import AgentRuntime, SQLiteAgentStore, StaticAgentClient, ToolCall, UserMessage
 from mahjong_agent_runtime.group_chat.tool_scope import tool_execution_scope
 from mahjong_agent_runtime.models import DEFAULT_TZ
-from tests.test_agent_app import local_agent_http, local_wechat_bridge
+from tests.test_agent_app import load_app_module, local_agent_http, local_wechat_bridge
 
 
 ACCOUNT = "fixture-media-account"
@@ -232,3 +232,45 @@ def test_media_observation_survives_later_typed_fragment_without_granting_author
     spoofed = aggregate_pending_input_batch(batch, quiet_period_elapsed=True, trigger="fixture")
     assert "visual_observations" not in spoofed.metadata
     assert "_trusted_visual_observation_only" not in spoofed.metadata
+
+
+@pytest.mark.parametrize(("is_room", "owner", "queued", "native"), [
+    (False, False, False, {"appMessageType": 19}),
+    (True, False, True, {"chatHistory": {"items": [{"text": "其他群成员私聊"}]}}),
+    (False, True, True, {"appMessageType": 19}),
+])
+def test_forwarded_history_stays_in_evidence_outside_agent_context(tmp_path, monkeypatch, is_room, owner, queued, native):
+    """同步、后台和店主跨设备入口都保留原始证据，同时禁止将嵌入记录当作当前对话。"""
+    app = load_app_module()
+    client = StaticAgentClient([])
+    runtime = AgentRuntime(llm_client=client, store=SQLiteAgentStore(tmp_path / "history.sqlite"))
+    monkeypatch.setattr(app, "get_runtime", lambda: runtime)
+    monkeypatch.setattr(app, "TRACE_PATH", tmp_path / "trace.jsonl")
+    monkeypatch.setattr(app, "AGENT_WECHAT_RAW_LOG_PATH", tmp_path / "raw.jsonl")
+    thread = "12345@chatroom" if is_room else THREAD
+    conversation = "wechaty:room:12345@chatroom" if is_room else CONVERSATION
+    message_id = "fixture-forwarded"
+    body = "[Chat History] 合成记录\n甲: 其他会话的原文"
+    payload = {
+        "conversation_id": conversation, "source_message_id": message_id, "message_id": message_id,
+        "self_message": owner, "sender_id": THREAD, "is_room": is_room, "message_type": 14,
+        "text": body, "raw_text": body,
+        "payload": {"id": message_id, "threadId": thread, "account_id": ACCOUNT, "native_type": 49,
+                    "direction": "outgoing" if owner else "incoming", "body": body, **native},
+    }
+    if owner:
+        payload["message_origin"] = "owner"
+    if is_room:
+        payload["room"] = {"id": thread}
+    if queued:
+        assert app.queue_agent_wechat_raw(runtime, payload, deferred_reply=True)["accepted"]
+        app.process_queued_channel_raw(runtime, runtime.store.next_channel_ingress(set()))
+    else:
+        app.ingest_channel_raw_message("agent-wechat", payload)
+    observation = runtime.store.get_channel_observation("agent-wechat", message_id)
+    assert observation["route_mode"] == "observe_only"
+    assert observation["route_reason"] == "forwarded_chat_history"
+    assert observation["payload"]["raw_payload"] == payload
+    assert observation["payload"]["route_result"]["agent_result"] is None
+    assert runtime.store.recent_turns(conversation) == []
+    assert runtime.store.next_channel_ingress(set()) is None and client.calls == []

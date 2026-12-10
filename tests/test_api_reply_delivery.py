@@ -25,7 +25,7 @@ def delivery_case(request, tmp_path):
     store.append_assistant_turn("c", "旧回复", "reply", metadata={
         "delivery_status": "pending_operator_send", "conversation_version": version, "recipient_id": "customer",
     })
-    runtime = SimpleNamespace(store=store, trace_recorder=InMemoryTraceRecorder())
+    runtime = SimpleNamespace(store=store, trace_recorder=InMemoryTraceRecorder(), owner_style_profile_path=None)
     runtime.input_receipt_lock = lambda conversation_id: store._lock
     handler = object.__new__(module.AgentRuntimeHandler)
     payload = {"trace_id": "reply", "conversation_id": "c", "final_reply": "旧回复", "status": "waiting_user"}

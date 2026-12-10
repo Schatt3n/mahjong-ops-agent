@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { consoleConversation } from '../src/conversation-console.mjs'
+
+test('合并转发按会话展示标题、受限条目或原生摘要，仅投影可读字段', async () => {
+  const accountId = 'fixture-account'
+  const threadId = 'wxid_fixture'
+  const base = { accountId, threadId, type: 49, direction: 'incoming', createdAt: '2026-01-02T08:00:00Z' }
+  const wrapped = { appMessageType: 19, body: '[Chat History] 转发的聊天记录\n甲: 你好',
+    chatHistory: { items: [
+      { senderName: '甲', sentAtText: '2026-01-01 09:28', kind: 'text', text: '<b>文字</b>' },
+      { senderName: '乙', sentAt: '2026-01-01T01:28:00Z', kind: 'image', text: 'secret-media-url', original: 'secret-filename' },
+      { senderName: '甲', kind: 'other', nested: { text: 'secret-unsupported' } },
+    ] } }
+  const longItem = { senderName: '甲'.repeat(65), sentAtText: '0'.repeat(65),
+    kind: 'text', text: '字'.repeat(998) + '😀后续' }
+  const rows = [
+    { ...base, id: 'history', ...wrapped },
+    { ...base, id: 'shape-only', chatHistory: { title: '群聊', truncated: true, items: [longItem, ...Array(32).fill(longItem)] } },
+    { ...base, id: 'legacy', appMessageType: 19, body: '[Chat History] 旧版摘要\r\n甲: 你好\r\n乙: 早' },
+    { ...base, id: 'envelope', appMessageType: 19, body: '<msg>secret-envelope</msg>' },
+    { ...base, id: 'recalled', ...wrapped, recall: { recalledAt: 'yesterday' } },
+    { ...base, id: 'other', ...wrapped, threadId: 'wxid_foreign' },
+    { ...base, id: 'other-sharing', appMessageType: 5, body: '普通卡片' },
+  ]
+  const client = { accountId, contactPolicy: async () => ({ direct: true, recipients: [{ thread_id: threadId }],
+    groupPermissions: [] }), listThreadMessages: async () => ({ items: rows }) }
+
+  const { status, payload } = await consoleConversation({ client, threadId, kind: 'direct', limit: 40 })
+  assert.equal(status, 200)
+  const [history, capped, summary, envelope, recalled, sharing] = payload.items
+  assert.equal(history.text, '转发的聊天记录')
+  assert.deepEqual(history.chat_history, { title: history.text, items: [
+    { sender: '甲', at: '2026-01-01 09:28', text: '<b>文字</b>' },
+    { sender: '乙', at: '2026-01-01T01:28:00Z', text: '[图片]' }, { sender: '甲', at: '', text: '[消息]' },
+  ], total: 3 })
+  assert.equal(capped.chat_history.title, '群聊')
+  assert.equal(capped.chat_history.items.length, 32)
+  assert.equal(capped.chat_history.total, 33)
+  assert.equal(capped.chat_history.truncated, true)
+  assert.deepEqual(capped.chat_history.items[0], {
+    sender: '甲'.repeat(63) + '…', at: '0'.repeat(63) + '…', text: '字'.repeat(998) + '…',
+  })
+  assert.deepEqual(summary.chat_history, { title: '旧版摘要', total: 0, items: [], summary: '甲: 你好\r\n乙: 早' })
+  assert.deepEqual(envelope.chat_history, { title: '合并转发的聊天记录', total: 0, items: [] })
+  assert.equal(recalled.text, '消息已撤回')
+  assert.equal(recalled.chat_history, undefined)
+  assert.equal(sharing.text, '[分享消息]')
+  assert.equal(sharing.chat_history, undefined)
+  assert.doesNotMatch(JSON.stringify(payload), /secret-|wxid_foreign/)
+})

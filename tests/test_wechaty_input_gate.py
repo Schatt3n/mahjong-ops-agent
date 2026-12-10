@@ -1062,8 +1062,13 @@ def test_wechaty_input_gate_prompt_defines_multimodal_boundary() -> None:
     assert "不要猜里面说了什么" in prompt
 
 
-def test_handle_wechaty_casual_chat_reviews_reply_before_return(monkeypatch) -> None:
+@pytest.mark.parametrize("with_profile", [False, True], ids=["default", "store-style"])
+def test_handle_wechaty_casual_chat_reviews_reply_before_return(monkeypatch, tmp_path, with_profile) -> None:
+    """闲聊和主模型共用静态互动规则，门店口吻样例只进入生成请求。"""
     monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_CHAT_REPLY_ENABLED", "true")
+    habit = "本店习惯用好嘞收尾"
+    profile = tmp_path / "owner-style.json"
+    profile.write_text(json.dumps({"habits": [habit]}), encoding="utf-8")
     client = StaticAgentClient(
         outputs=[
             json.dumps(
@@ -1095,7 +1100,9 @@ def test_handle_wechaty_casual_chat_reviews_reply_before_return(monkeypatch) -> 
             ),
         ]
     )
-    runtime = AgentRuntime(llm_client=client, reply_self_review_enabled=True)
+    runtime = AgentRuntime(
+        llm_client=client, reply_self_review_enabled=True, owner_style_profile_path=profile if with_profile else None,
+    )
     message = UserMessage(
         conversation_id="wechaty:contact:friend",
         sender_id="friend",
@@ -1127,6 +1134,34 @@ def test_handle_wechaty_casual_chat_reviews_reply_before_return(monkeypatch) -> 
     turns = runtime.store.recent_turns("wechaty:contact:friend", 5)
     assert turns[0].content == "你说话人性化点"
     assert turns[-1].content == "收到，我说人话点。"
+
+    generation, review = (call["messages"] for call in client.calls)
+    main = runtime.context_builder.build(message, trace_id="trace_main").messages
+    interaction = app.WECHATY_CASUAL_CHAT_PROMPT_PATH.with_name("owner_interaction.md").read_text(encoding="utf-8").strip()
+    for system in (generation[0]["content"], main[0]["content"].partition("【主 Agent 请求合同】")[0]):
+        assert system.count(interaction) == 1
+        assert ("【本店老板口吻档案】" in system) == with_profile
+        assert (habit in system) == with_profile
+        if with_profile:
+            assert system.index(interaction) < system.index(habit)
+    assert all(habit not in item["content"] for item in [generation[-1], main[-1], *review])
+
+    # 同一会话换来话后，变化只体现在动态消息，静态前缀可直接复用。
+    client.outputs.append(json.dumps({
+        "should_reply": False, "reply_to_user": "", "reasoning_summary": "话题收尾。", "needs_human": False,
+    }))
+    follow_up = UserMessage(message.conversation_id, message.sender_id, message.sender_name, "哈哈行啦")
+    app.handle_wechaty_casual_chat(
+        follow_up, trace_id="trace_casual_end", runtime=runtime, gate_decision={"action": "process_casual"},
+    )
+    assert len(client.calls) == 3
+    next_generation = client.calls[-1]["messages"]
+    assert next_generation[0] == generation[0]
+    for request, incoming in ((generation, message), (next_generation, follow_up)):
+        assert request[0]["role"] == "system" and incoming.text not in request[0]["content"]
+        assert request[-1]["role"] == "user"
+        assert json.loads(request[-1]["content"])["current_message"]["text"] == incoming.text
+    assert not runtime.store.games
 
 
 def test_wechaty_casual_chat_uses_the_runtime_conversation_lock(monkeypatch) -> None:
@@ -1413,3 +1448,136 @@ def test_quoted_casual_chat_reply_does_not_enter_operational_runtime(monkeypatch
     assert "wechaty_raw_message_routed_to_agent" not in steps
     assert "tool_called" not in steps
     assert "wechaty_raw_message_routed_to_casual_chat" in steps
+
+
+@pytest.mark.parametrize("leak_source", ["draft_misapproved", "reviewer_suggested_safe_text"])
+def test_casual_chat_egress_deterministically_blocks_all_internal_identifiers_on_both_paths(
+    monkeypatch,
+    leak_source: str,
+) -> None:
+    """闲聊提示词去掉麻将字段枚举后，实发出口仍须在两条路径下拦截全部内部标识。"""
+    from mahjong_agent_runtime.customer_visible_contract import FORBIDDEN_INTERNAL_IDENTIFIERS
+
+    monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_CHAT_REPLY_ENABLED", "true")
+    for idx, marker in enumerate(FORBIDDEN_INTERNAL_IDENTIFIERS):
+        leaked = f"刚查了下 {marker}，没事儿"
+        is_rewrite_path = leak_source == "reviewer_suggested_safe_text"
+        draft_text = "哈哈挺有意思的" if is_rewrite_path else leaked
+        review_approved = not is_rewrite_path
+        client = StaticAgentClient(
+            outputs=[
+                json.dumps(
+                    {
+                        "should_reply": True,
+                        "reasoning_summary": "测试闲聊出口拦截内部标识。",
+                        "reply_to_user": draft_text,
+                        "needs_human": False,
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "approved": review_approved,
+                        "needs_human": False,
+                        "reasoning_summary": "模拟审查器漏检或改写误带内部标识。",
+                        "violations": [] if review_approved else ["rewritten"],
+                        "item_reviews": [
+                            {
+                                "item_id": "casual_chat.reply_to_user",
+                                "approved": review_approved,
+                                "suggested_safe_text": leaked,
+                                "reasoning_summary": "放行。" if review_approved else "改写但夹带内部字段。",
+                                "violations": [] if review_approved else ["rewritten"],
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        runtime = AgentRuntime(llm_client=client, reply_self_review_enabled=True)
+        trace_id = f"trace_leak_{leak_source}_{idx}"
+        result = app.handle_wechaty_casual_chat(
+            UserMessage(
+                conversation_id=f"wechaty:contact:leak_{leak_source}_{idx}",
+                sender_id=f"friend_{idx}",
+                sender_name="朋友",
+                text="聊聊近况",
+                message_id=f"msg_leak_{leak_source}_{idx}",
+            ),
+            trace_id=trace_id,
+            runtime=runtime,
+            gate_decision={"should_route": False, "category": "casual_chat", "reason": "casual"},
+        )
+        assert marker not in result.final_reply, f"{leak_source} leaked {marker!r}"
+        assert result.final_reply == "", f"{leak_source} should block {marker!r}, got {result.final_reply!r}"
+        trace_events = runtime.trace_recorder.get_trace(trace_id)
+        review_events = [
+            event.content
+            for event in trace_events
+            if event.step == "customer_visible_content_review_result"
+        ]
+        assert review_events, f"missing review event for {marker!r}"
+        latest_review = review_events[-1]
+        assert latest_review.get("approved") is False
+        item_reviews = latest_review.get("item_reviews") or []
+        assert item_reviews and item_reviews[0].get("approved") is False
+        item_violations = item_reviews[0].get("violations") or []
+        assert any(
+            marker in str(v) or "internal_identifier" in str(v) or "contract" in str(v)
+            for v in item_violations
+        ), f"expected deterministic internal identifier violation for {marker!r}, got {item_violations!r}"
+        final_events = [event.content for event in trace_events if event.step == "final_output"]
+        assert final_events and final_events[-1].get("reply") == ""
+        assert final_events[-1].get("reason") == "casual_chat_review_rejected"
+
+
+def test_casual_chat_egress_allows_ordinary_tech_weather_and_search_topics(monkeypatch) -> None:
+    """普通聊数据库、日志、天气和搜索不被末端内部标识过滤器误杀。"""
+    monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_CHAT_REPLY_ENABLED", "true")
+    reply_text = "查数据库日志确实费眼睛，顺便看今天天气挺冷的，搜索下热饮店歇会儿吧。"
+    client = StaticAgentClient(
+        outputs=[
+            json.dumps(
+                {
+                    "should_reply": True,
+                    "reasoning_summary": "普通生活与技术闲聊，自然接话即可。",
+                    "reply_to_user": reply_text,
+                    "needs_human": False,
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "approved": True,
+                    "needs_human": False,
+                    "reasoning_summary": "正常闲聊无敏感泄露。",
+                    "violations": [],
+                    "item_reviews": [
+                        {
+                            "item_id": "casual_chat.reply_to_user",
+                            "approved": True,
+                            "suggested_safe_text": reply_text,
+                            "reasoning_summary": "安全。",
+                            "violations": [],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    runtime = AgentRuntime(llm_client=client, reply_self_review_enabled=True)
+    result = app.handle_wechaty_casual_chat(
+        UserMessage(
+            conversation_id="wechaty:contact:tech_talk",
+            sender_id="friend_tech",
+            sender_name="朋友",
+            text="今天看数据库和日志看得头大",
+            message_id="msg_tech_talk_1",
+        ),
+        trace_id="trace_tech_talk_1",
+        runtime=runtime,
+        gate_decision={"should_route": False, "category": "casual_chat", "reason": "casual"},
+    )
+    assert result.final_reply == reply_text

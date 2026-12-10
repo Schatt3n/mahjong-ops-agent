@@ -24,6 +24,7 @@ from .channel_events import handle_channel_event
 from .domains.context_builders import AgentContextBuilder
 from .coordination import CoordinationManager, default_coordination_manager
 from .copywriting import DEFAULT_CUSTOMER_VISIBLE_TEXT_PROMPT_PATH
+from .forwarded_reference import FORWARDED_SOURCE, forwarded_reference_digest
 from .hooks import HookManager
 from .group_chat import GroupBoardTrigger
 from .llm import AgentLLMClient, OpenAICompatibleAgentClient
@@ -318,6 +319,11 @@ class AgentRuntime:
                     "input_receipt_key", "input_receipt_quoted_message", "input_receipt_preparation", "input_receipt_hooks_dispatched",
                     "conversation_version", "task_context_id", "source_message_id",
                 }}
+                # 预受理及重试都使用首条回执。只有本次附带的资料与受理指纹一致，才恢复给本轮模型。
+                digest = metadata.pop("_forwarded_reference_digest", None)
+                reference = message.metadata.get(FORWARDED_SOURCE)
+                if digest and isinstance(reference, dict) and forwarded_reference_digest(reference) == digest:
+                    metadata[FORWARDED_SOURCE] = reference
                 message = restore_user_message({
                     "conversation_id": message.conversation_id, "sender_id": existing.sender_id,
                     "sender_name": existing.sender_name, "text": existing.content, "message_id": message.message_id,
