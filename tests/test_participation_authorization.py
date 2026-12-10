@@ -183,8 +183,9 @@ def test_unknown_table_duration_preflight_protects_real_seat_write(tmp_path, mon
 
 
 @pytest.mark.parametrize("reply_review_enabled", [False, True])
-def test_http_runtime_keeps_separate_write_preflight_independent_of_reply_review(reply_review_enabled):
-    """话术审查开关不影响各独立核验，只有开场核验使用更高的输出额度。"""
+def test_http_runtime_keeps_separate_write_preflight_independent_of_reply_review(monkeypatch, reply_review_enabled):
+    """话术审查开关不影响各独立核验；默认关思考控延迟为 1200，显式开启思考时保留 4096。"""
+    monkeypatch.delenv("MAHJONG_AUTH_REVIEW_LLM_THINKING_MODE", raising=False)
     main = OpenAICompatibleAgentClient(AgentLLMConfig(
         api_key="local-test", model="test", base_url="http://localhost",
         max_tokens=16384, thinking_mode="enabled", reasoning_effort="low",
@@ -195,9 +196,17 @@ def test_http_runtime_keeps_separate_write_preflight_independent_of_reply_review
     assert isinstance(actual, OpenAICompatibleAgentClient)
     assert actual is not main and actual is not runtime.creation_authorization_client
     assert actual.config.temperature == 0
-    # 主模型开启 thinking_mode 时，建局/退席核验同样需要 4096 输出空间，防止推理耗尽截断 JSON。
-    assert actual.config.max_tokens == 4096
-    assert service.creation_authorization_client.config.max_tokens == 4096
+    # 独立写授权核验默认关闭思考以控制延迟，使用 1200 输出空间。
+    assert actual.config.max_tokens == 1200
+    assert service.creation_authorization_client.config.max_tokens == 1200
+
+    monkeypatch.setenv("MAHJONG_AUTH_REVIEW_LLM_THINKING_MODE", "enabled")
+    thinking_service = AgentRuntime(llm_client=main, reply_self_review_enabled=reply_review_enabled).tool_execution_service
+    # 显式开启写授权核验思考模式时，建局/退席核验保留 4096 输出空间，防止推理耗尽截断 JSON。
+    assert thinking_service.participation_authorization_client.config.max_tokens == 4096
+    assert thinking_service.creation_authorization_client.config.max_tokens == 4096
+
+    monkeypatch.delenv("MAHJONG_AUTH_REVIEW_LLM_THINKING_MODE", raising=False)
     non_thinking = OpenAICompatibleAgentClient(AgentLLMConfig(
         api_key="local-test", model="test", base_url="http://localhost",
         max_tokens=16384, thinking_mode="disabled",
@@ -208,9 +217,12 @@ def test_http_runtime_keeps_separate_write_preflight_independent_of_reply_review
 
     availability = service.table_availability_client
     assert isinstance(availability, OpenAICompatibleAgentClient)
-    assert availability.config.max_tokens == 4096
-    assert availability.config.thinking_mode == main.config.thinking_mode
-    assert availability.config.reasoning_effort == main.config.reasoning_effort
+    assert availability.config.max_tokens == 1600
+    assert availability.config.thinking_mode == "disabled"
+    assert thinking_service.table_availability_client.config.max_tokens == 4096
+    assert thinking_service.table_availability_client.config.thinking_mode == "enabled"
+    assert availability.config.reasoning_effort is None
+    assert thinking_service.table_availability_client.config.reasoning_effort == "low"
     assert availability.config.response_format == "json_object"
     assert service.table_availability_timeout_seconds == 20.0
     assert main.config.max_tokens == 16384

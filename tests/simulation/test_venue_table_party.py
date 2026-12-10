@@ -122,6 +122,8 @@ def test_binding_rejects_unaccepted_invitation_and_wrong_identity(tmp_path):
 def test_binding_rejects_overlapping_known_commitment(tmp_path, companion_as_known_member):
     """不论另一局由本人报名还是原已有具名同行，时间冲突均保留原桌席位。"""
     store, channel, group = _open(tmp_path)
+    # 本用例同时建两张冲突时间段的满桌以验证“人冲突”拦截，需配置两间可用包间避免先触发防超售校验。
+    store.configure_rooms(["东二", "东三"])
     host = "rival" if companion_as_known_member else "companion"
     party_payload = [{"customer_id": host, "seat_count": 2, "known_member_ids": [host, "companion"]}]
     with using_clock(lambda: _INVITED):

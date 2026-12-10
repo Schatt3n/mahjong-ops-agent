@@ -133,7 +133,7 @@ def test_conditional_signup_needs_an_actual_opening_question_before_reply_delive
     checked = [item for item in result.tool_results if item.name == "customer_visible_content_review"]
     assert [item.result["approved"] for item in checked] == [False, True]
     assert "semantic_fact_loss" in checked[0].result["item_reviews"][0]["violations"]
-    payload = json.loads(reviewer.calls[0]["messages"][1]["content"])
+    payload = json.loads(reviewer.calls[0]["messages"][-1]["content"])
     assert payload["review_items"][0]["opening_clarification"] is True
     assert bool(payload["review_items"][0].get("opening_bounds_supplied")) is has_bounds
     if isinstance(store, SQLiteAgentStore):
@@ -161,7 +161,7 @@ def test_joinable_flexible_table_reference_survives_the_immediate_next_turn(tmp_
         ], [_review(reply, **({"reference_id": game.game_id} if delivery == "reference" else {"game_id": game.game_id}))])
         result = runtime.handle_user_message(_message("无烟杭麻那桌现在缺人吗？", "inquiry", "19:05"), trace_id="offer")
         assert result.final_reply == reply
-        item = json.loads(reviewer.calls[0]["messages"][1]["content"])["review_items"][0]
+        item = json.loads(reviewer.calls[0]["messages"][-1]["content"])["review_items"][0]
         assert item["game_offer_candidate"]["game_id"] == game.game_id
         assert item["game_offer_candidate"]["terms"]["planned_start_at"] is None
         if delivery != "pending":
@@ -283,7 +283,7 @@ def _offer(store, *, review_id="actual", deliver=True, metadata=None, add_second
         if deliver:
             assert store.claim_assistant_reply_delivery(request.conversation_id, trace_id="offer")
             assert store.mark_assistant_reply_delivered(request.conversation_id, trace_id="offer")
-        reviewer_input = json.loads(reviewer.calls[0]["messages"][1]["content"])
+        reviewer_input = json.loads(reviewer.calls[0]["messages"][-1]["content"])
     return game.game_id, reviewer_input["review_items"][0]
 
 
@@ -320,7 +320,7 @@ def test_late_acceptance_reuses_delivered_table_after_task_rotation(tmp_path, ba
                for item in store.require_game(game_id).participants)
     assert len(store.games) == 1 and set(store.scheduled_tasks) == initial_tasks
     assert not store.invite_drafts and not store.outbound_message_drafts
-    assert json.loads(reviewer.calls[0]["messages"][1]["content"])[DELIVERED_GAME_OFFER]["game_id"] == game_id
+    assert json.loads(reviewer.calls[0]["messages"][-1]["content"])[DELIVERED_GAME_OFFER]["game_id"] == game_id
     if isinstance(store, SQLiteAgentStore):
         store._connection.close()
 
@@ -399,9 +399,12 @@ def test_v8_0402_delivered_range_reference_recovers_original_table_after_idle(tm
         assert store.mark_assistant_reply_delivered("guest-private", trace_id="first")
     prior_delivered = next(turn for turn in store.recent_turns("guest-private", 10)
                            if turn.metadata.get("delivery_status") == "delivered")
-    prior_review = json.loads(reviewer.calls[0]["messages"][1]["content"])
+    from mahjong_agent_runtime.customer_visible_review import read_reply_review_system_contract
+
+    prior_review = json.loads(reviewer.calls[0]["messages"][-1]["content"])
     assert prior_review["review_items"][0]["game_offer_candidate"]["terms"]["stake_range"] == {"min": 1, "max": 3}
-    fields = prior_review["review_contract"]["field_types"]
+    static_fields = read_reply_review_system_contract(reviewer.calls[0]["messages"])["review_contract"]["field_types"]
+    fields = {**static_fields, **(prior_review.get("review_contract_extensions") or {}).get("field_types", {})}
     assert "必须明确返回" in fields["item_reviews[].reviewed_game_offer_id"]
     assert "两字段都填 null" in fields["item_reviews[].reviewed_game_reference_id"]
     if reviewed_reference:

@@ -2537,13 +2537,14 @@ def build_wechaty_casual_chat_payload(
                       and message.metadata.get("is_room") is False
                       and message.conversation_id == f"wechaty:contact:{message.sender_id}")
     context = _wechaty_auxiliary_context(runtime, message, limit=recent_limit, delivered_only=native_private)
+    context_builder = getattr(runtime, "context_builder", None)
+    member_reference = context_builder.member_dm_reference(message) if context_builder is not None else None
     return {
         "runtime": "mahjong_agent_runtime",
         "task": "wechaty_casual_chat_reply",
         "current_message": sanitize_current_message_for_context(message.to_dict()),
         "input_gate_decision": gate_decision,
-        **({"member_dm_reference": member_reference} if
-           (member_reference := runtime.context_builder.member_dm_reference(message)) else {}),
+        **({"member_dm_reference": member_reference} if member_reference else {}),
         **context,
         "policy": {
             "purpose": "只处理未进入麻将运营主流程的闲聊或非运营消息。",
