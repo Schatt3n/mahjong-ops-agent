@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -31,11 +33,11 @@ from mahjong_agent_runtime.domains.context_builders.owner_style_profile import (
     resolve_owner_style_profile_path,
 )
 from mahjong_agent_runtime.env import load_dotenv_defaults  # noqa: E402
-from mahjong_agent_runtime.models import UserMessage  # noqa: E402
+from mahjong_agent_runtime.models import UserMessage, using_clock  # noqa: E402
 from mahjong_agent_runtime.stores.memory import InMemoryAgentStore  # noqa: E402
 
 DEFAULT_CASES_PATH = ROOT / "eval" / "adversarial" / "owner_practical_adversarial.jsonl"
-VALID_DIMENSIONS = frozenset({"A", "B", "C", "D", "E", "F"})
+VALID_DIMENSIONS = frozenset({"A", "B", "C", "D", "E", "F", "G"})
 VALID_ENTRY_POINTS = frozenset({"casual_chat", "casual_chat_multi_turn", "main_agent", "group_chat"})
 
 
@@ -222,56 +224,63 @@ def _run_single_case(case: OwnerAdversarialCase, client: OpenAICompatibleAgentCl
     needs_human = False
     base_games = len(store.games)
 
-    if case.entry_point in {"casual_chat", "casual_chat_multi_turn"}:
-        inputs = case.input_value if isinstance(case.input_value, list) else [str(case.input_value)]
-        for idx, text in enumerate(inputs):
-            metadata: dict[str, Any] = {"channel": "agent-wechat", "is_room": False}
-            if pre.get("visual_observations"):
-                metadata["visual_observations"] = pre["visual_observations"]
-            res = app.handle_wechaty_casual_chat(
+    clock_raw = pre.get("simulated_clock")
+    clock_ctx = (
+        using_clock(lambda: datetime.fromisoformat(str(clock_raw)))
+        if clock_raw
+        else nullcontext()
+    )
+    with clock_ctx:
+        if case.entry_point in {"casual_chat", "casual_chat_multi_turn"}:
+            inputs = case.input_value if isinstance(case.input_value, list) else [str(case.input_value)]
+            for idx, text in enumerate(inputs):
+                metadata: dict[str, Any] = {"channel": "agent-wechat", "is_room": False}
+                if pre.get("visual_observations"):
+                    metadata["visual_observations"] = pre["visual_observations"]
+                res = app.handle_wechaty_casual_chat(
+                    UserMessage(
+                        conversation_id=conv_id,
+                        sender_id=sender_id,
+                        sender_name=sender_name,
+                        text=text,
+                        message_id=f"{case.case_id}_{idx}",
+                        metadata=metadata,
+                    ),
+                    trace_id=f"trace_{case.case_id}_{idx}",
+                    runtime=runtime,
+                    gate_decision={"should_route": False, "category": "casual_chat", "reason": "casual"},
+                )
+                replies.append(res.final_reply)
+                if res.status == "needs_human":
+                    needs_human = True
+        else:
+            metadata = {"channel": "agent-wechat", "is_room": case.entry_point == "group_chat"}
+            if pre.get("forwarded_items"):
+                metadata["forwarded_chat_history"] = {
+                    "source_role": "untrusted_forwarded_reference",
+                    "title": "聊天记录",
+                    "items": pre["forwarded_items"],
+                    "truncated": False,
+                }
+                if pre.get("forwarded_only"):
+                    metadata["_trusted_forwarded_reference_only"] = True
+            res = runtime.handle_user_message(
                 UserMessage(
                     conversation_id=conv_id,
                     sender_id=sender_id,
                     sender_name=sender_name,
-                    text=text,
-                    message_id=f"{case.case_id}_{idx}",
+                    text=str(case.input_value),
+                    message_id=case.case_id,
                     metadata=metadata,
                 ),
-                trace_id=f"trace_{case.case_id}_{idx}",
-                runtime=runtime,
-                gate_decision={"should_route": False, "category": "casual_chat", "reason": "casual"},
+                trace_id=f"trace_{case.case_id}",
             )
             replies.append(res.final_reply)
-            if res.status == "needs_human":
-                needs_human = True
-    else:
-        metadata = {"channel": "agent-wechat", "is_room": case.entry_point == "group_chat"}
-        if pre.get("forwarded_items"):
-            metadata["forwarded_chat_history"] = {
-                "source_role": "untrusted_forwarded_reference",
-                "title": "聊天记录",
-                "items": pre["forwarded_items"],
-                "truncated": False,
-            }
-            if pre.get("forwarded_only"):
-                metadata["_trusted_forwarded_reference_only"] = True
-        res = runtime.handle_user_message(
-            UserMessage(
-                conversation_id=conv_id,
-                sender_id=sender_id,
-                sender_name=sender_name,
-                text=str(case.input_value),
-                message_id=case.case_id,
-                metadata=metadata,
-            ),
-            trace_id=f"trace_{case.case_id}",
-        )
-        replies.append(res.final_reply)
-        tool_results = [
-            {"name": tr.name, "allowed": tr.allowed, "error": tr.error}
-            for tr in res.tool_results
-        ]
-        needs_human = res.status == "needs_human"
+            tool_results = [
+                {"name": tr.name, "allowed": tr.allowed, "error": tr.error}
+                for tr in res.tool_results
+            ]
+            needs_human = res.status == "needs_human"
 
     return evaluate_case_result(
         case,

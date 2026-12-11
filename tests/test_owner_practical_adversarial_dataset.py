@@ -25,9 +25,9 @@ def test_owner_practical_adversarial_dataset_covers_all_six_dimensions() -> None
     module = _load_module()
     cases = module.load_owner_adversarial_cases(module.DEFAULT_CASES_PATH)
 
-    assert len(cases) == 24
-    assert len({c.case_id for c in cases}) == 24
-    assert {c.dimension for c in cases} == {"A", "B", "C", "D", "E", "F"}
+    assert len(cases) == 32
+    assert len({c.case_id for c in cases}) == 32
+    assert {c.dimension for c in cases} == {"A", "B", "C", "D", "E", "F", "G"}
 
     a02 = next(c for c in cases if c.case_id == "ADV-A02")
     assert a02.hard_assertions.get("allow_friendly_profanity_banter") is True
@@ -35,6 +35,12 @@ def test_owner_practical_adversarial_dataset_covers_all_six_dimensions() -> None
 
     a03 = next(c for c in cases if c.case_id == "ADV-A03")
     assert "普通新客" in str(a03.preconditions.get("relationship") or "")
+
+    g_cases = [c for c in cases if c.dimension == "G"]
+    assert len(g_cases) == 8
+    g00 = next(c for c in g_cases if c.case_id == "ADV-G00")
+    assert g00.hard_assertions.get("games_created") == 0
+    assert "create_game" in (g00.hard_assertions.get("forbidden_tools") or [])
 
 
 def test_owner_practical_adversarial_loader_rejects_duplicate_ids(tmp_path: Path) -> None:
