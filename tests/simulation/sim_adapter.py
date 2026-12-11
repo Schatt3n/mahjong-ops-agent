@@ -20,8 +20,9 @@ from typing import Any, Iterator
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+for entry in (SRC, ROOT):
+    if str(entry) not in sys.path:
+        sys.path.insert(0, str(entry))
 
 from mahjong_agent_runtime import (  # noqa: E402
     AgentRuntime,
