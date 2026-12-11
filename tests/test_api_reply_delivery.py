@@ -240,3 +240,57 @@ def test_new_business_input_releases_old_casual_call_before_another_model_task(d
     )
     assert result.status == "superseded" and result.final_reply == "" and len(calls) == 1
     assert "wechaty_casual_chat_decision" not in [event.step for event in runtime.trace_recorder.get_trace("old-casual")]
+
+
+def test_native_agent_wechat_operational_delayed_reply_omits_bridge_binding(monkeypatch) -> None:
+    """独立 agent-wechat 适配器走主 Agent 业务延迟回复时，不得夹带备用桥接的 account/revision 字段。"""
+    import scripts.agent_runtime_app as app
+    from mahjong_agent_runtime import AgentRuntime, StaticAgentClient
+    from mahjong_agent_runtime.models import PendingInputBatch
+
+    sent_payloads: list[dict] = []
+
+    def fake_request_local_json(path: str, *, payload: dict | None = None, timeout_seconds: float = 3.0) -> dict:
+        if path == "/health":
+            return {"ok": True, "adapter": "agent-wechat", "account_id": "acct-1",
+                    "send_channel_enabled": True, "auto_send_reply": True}
+        sent_payloads.append({"path": path, "payload": payload, "timeout": timeout_seconds})
+        return {"ok": True, "state": "accepted"}
+
+    monkeypatch.setattr(app, "request_local_json", fake_request_local_json)
+    runtime = AgentRuntime(llm_client=StaticAgentClient(outputs=[]))
+    batch = PendingInputBatch(
+        batch_id="batch_op_1",
+        conversation_id="wechaty:contact:wxid_friend",
+        sender_id="wxid_friend",
+        sender_name="阿甫",
+        source_channel="agent-wechat",
+        decision={"action": "wait_for_more_input", "category": "operational"},
+        fragments=[{
+            "message_id": "msg_1",
+            "text": "打 有人没得",
+            "metadata": {
+                "channel": "agent-wechat",
+                "platform_name": "agent-wechat",
+                "agent_wechat_account": "",
+                "agent_wechat_revision": "",
+                "reply_target_id": "wxid_friend",
+                "native_reply_source": {"account_id": "acct-1", "thread_id": "wxid_friend", "server_id": "srv_1"},
+            },
+        }],
+    )
+    delivery = app.deliver_delayed_wechaty_reply(
+        runtime,
+        batch,
+        {"agent_result": {"final_reply": "这会儿还没得现成的诶，要我帮你凑一桌不？"}},
+        trace_id="trace_op_delayed_1",
+    )
+    assert delivery["sent"] is True
+    assert len(sent_payloads) == 1
+    body = sent_payloads[0]["payload"]
+    assert "agent_wechat_account" not in body
+    assert "agent_wechat_revision" not in body
+    assert body["exact_target"] is True
+    assert body["target_type"] == "contact"
+    assert body["native_reply_source"]["account_id"] == "acct-1"
+    assert app.wechat_reply_binding(batch.fragments[0]["metadata"]) == {}

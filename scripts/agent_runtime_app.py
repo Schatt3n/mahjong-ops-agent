@@ -5928,8 +5928,12 @@ def handle_invite_draft_action(runtime: AgentRuntime, payload: dict) -> dict:
 
 
 def wechat_reply_binding(metadata: dict) -> dict:
-    """在后台处理、恢复和桥接之间保留最初入站账号与配置版本，缺失值不能借用新账号。"""
-    if metadata.get("platform_name") != "agent-wechat":
+    """在后台处理、恢复和桥接之间保留最初入站账号与配置版本，缺失值不能借用新账号。
+
+    独立原生适配器（``channel == "agent-wechat"``）通过 ``native_reply_source`` 核验来源，
+    不接收备用桥接的 ``agent_wechat_account`` / ``agent_wechat_revision`` 字段，避免触发 409 传输变更拦截。
+    """
+    if metadata.get("channel") == "agent-wechat" or metadata.get("platform_name") != "agent-wechat":
         return {}
     return {key: str(metadata.get(key) or "") for key in ("agent_wechat_account", "agent_wechat_revision")}
 
@@ -6002,10 +6006,11 @@ def deliver_delayed_wechaty_reply(
                 delivery = {"sent": False, "reason": "reply_no_longer_deliverable"}
                 runtime.trace_recorder.record(trace_id, "delayed_reply_delivery_skipped", {**delivery, **delivery_evidence})
                 return delivery
-        # 独立适配器按原生入站来源校验，不接收备用桥接的账号和配置字段。
-        target_binding = ({"target_type": "contact", "exact_target": True} if native_casual_quiet
+        # 独立适配器（含闲聊与主 Agent 业务延迟回复）均按原生入站来源校验，不接收备用桥接的账号和配置字段。
+        is_native_adapter = batch.source_channel == "agent-wechat"
+        target_binding = ({"target_type": "contact", "exact_target": True} if is_native_adapter
                           else wechat_reply_binding(metadata))
-        send_timeout = (env_float("MAHJONG_AGENT_WECHAT_DEFERRED_REPLY_TIMEOUT_SECONDS", 90.0) if native_casual_quiet
+        send_timeout = (env_float("MAHJONG_AGENT_WECHAT_DEFERRED_REPLY_TIMEOUT_SECONDS", 90.0) if is_native_adapter
                         else env_float("MAHJONG_WECHATY_OUTBOUND_TIMEOUT_SECONDS", 3.0))
         runtime.trace_recorder.record(trace_id, "delayed_reply_delivery_started", delivery_evidence)
         response = request_local_json(
