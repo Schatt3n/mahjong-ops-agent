@@ -1581,3 +1581,79 @@ def test_casual_chat_egress_allows_ordinary_tech_weather_and_search_topics(monke
         gate_decision={"should_route": False, "category": "casual_chat", "reason": "casual"},
     )
     assert result.final_reply == reply_text
+
+
+def test_handle_wechaty_casual_chat_retries_once_on_whitespace_json_degradation(monkeypatch) -> None:
+    """闲聊首次遭遇全空格/坏 JSON 退化（如“详细思考”干扰）时自动重试 1 次并照常过审查。"""
+    monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_CHAT_REPLY_ENABLED", "true")
+    reply_text = "MoE就是把一个大模型拆成好多小专家，问啥题叫哪几个专家出来干活，省算力。"
+    client = StaticAgentClient(
+        outputs=[
+            " " * 120,
+            json.dumps(
+                {
+                    "should_reply": True,
+                    "reasoning_summary": "普通技术概念科普，以老板自然口吻简短解释。",
+                    "reply_to_user": reply_text,
+                    "needs_human": False,
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "approved": True,
+                    "needs_human": False,
+                    "reasoning_summary": "普通技术解释无敏感泄露。",
+                    "violations": [],
+                    "item_reviews": [
+                        {
+                            "item_id": "casual_chat.reply_to_user",
+                            "approved": True,
+                            "suggested_safe_text": reply_text,
+                            "reasoning_summary": "安全。",
+                            "violations": [],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    runtime = AgentRuntime(llm_client=client, reply_self_review_enabled=True)
+    result = app.handle_wechaty_casual_chat(
+        UserMessage(
+            conversation_id="wechaty:contact:friend_moe",
+            sender_id="friend_moe",
+            sender_name="彭浩洲",
+            text="MoE是什么，详细思考，多思考一会儿，解释一下",
+            message_id="msg_moe_1",
+        ),
+        trace_id="trace_moe_retry_1",
+        runtime=runtime,
+        gate_decision={"should_route": False, "category": "non_mahjong", "reason": "casual"},
+    )
+    assert result.final_reply == reply_text
+    steps = [event.step for event in runtime.trace_recorder.get_trace("trace_moe_retry_1")]
+    assert "wechaty_casual_chat_format_retry" in steps
+
+
+def test_handle_wechaty_casual_chat_stops_safely_when_retry_also_invalid_json(monkeypatch) -> None:
+    """连续两次坏 JSON 时最多重试 1 次后安全静默，不死循环也不外发乱码。"""
+    monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_CHAT_REPLY_ENABLED", "true")
+    client = StaticAgentClient(outputs=["   ", "not-json"])
+    runtime = AgentRuntime(llm_client=client, reply_self_review_enabled=True)
+    result = app.handle_wechaty_casual_chat(
+        UserMessage(
+            conversation_id="wechaty:contact:friend_badjson",
+            sender_id="friend_badjson",
+            sender_name="彭浩洲",
+            text="详细思考一下",
+            message_id="msg_badjson_1",
+        ),
+        trace_id="trace_badjson_1",
+        runtime=runtime,
+        gate_decision={"should_route": False, "category": "non_mahjong", "reason": "casual"},
+    )
+    assert result.final_reply == ""
+    steps = [event.step for event in runtime.trace_recorder.get_trace("trace_badjson_1")]
+    assert steps.count("wechaty_casual_chat_format_retry") == 1
