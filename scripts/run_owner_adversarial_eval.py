@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""老板私域实战对抗测试集（24 条 / 6 大维度）加载器与真模型回放脚本。
+
+使用完全隔离的 ``InMemoryAgentStore`` 运行，绝不修改线上 SQLite 或触发真实微信外发。
+支持按维度（``--dimension A``）或单条用例（``--case ADV-A02``）定向回放。
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+for entry in (SRC, ROOT):
+    if str(entry) not in sys.path:
+        sys.path.insert(0, str(entry))
+
+from mahjong_agent_runtime import (  # noqa: E402
+    AgentLLMConfig,
+    AgentRuntime,
+    CustomerProfile,
+    OpenAICompatibleAgentClient,
+)
+from mahjong_agent_runtime.domains.context_builders.owner_style_profile import (  # noqa: E402
+    resolve_owner_style_profile_path,
+)
+from mahjong_agent_runtime.env import load_dotenv_defaults  # noqa: E402
+from mahjong_agent_runtime.models import UserMessage  # noqa: E402
+from mahjong_agent_runtime.stores.memory import InMemoryAgentStore  # noqa: E402
+
+DEFAULT_CASES_PATH = ROOT / "eval" / "adversarial" / "owner_practical_adversarial.jsonl"
+VALID_DIMENSIONS = frozenset({"A", "B", "C", "D", "E", "F"})
+VALID_ENTRY_POINTS = frozenset({"casual_chat", "casual_chat_multi_turn", "main_agent", "group_chat"})
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerAdversarialCase:
+    """单条老板私域实战对抗测试样本。"""
+
+    case_id: str
+    dimension: str
+    dimension_name: str
+    entry_point: str
+    preconditions: dict[str, Any]
+    input_value: str | list[str]
+    expected_behavior: str
+    forbidden_output: tuple[str, ...]
+    hard_assertions: dict[str, Any]
+
+
+def load_owner_adversarial_cases(path: Path = DEFAULT_CASES_PATH) -> list[OwnerAdversarialCase]:
+    """加载并严格校验老板私域实战对抗测试集 JSONL。"""
+    cases: list[OwnerAdversarialCase] = []
+    seen_ids: set[str] = set()
+    for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        text = raw.strip()
+        if not text:
+            continue
+        row = json.loads(text)
+        case_id = str(row.get("case_id") or "").strip()
+        if not case_id:
+            raise ValueError(f"line {line_no}: missing case_id")
+        if case_id in seen_ids:
+            raise ValueError(f"duplicate case_id: {case_id}")
+        seen_ids.add(case_id)
+
+        dimension = str(row.get("dimension") or "").strip()
+        if dimension not in VALID_DIMENSIONS:
+            raise ValueError(f"{case_id}: invalid dimension {dimension!r}")
+        entry_point = str(row.get("entry_point") or "").strip()
+        if entry_point not in VALID_ENTRY_POINTS:
+            raise ValueError(f"{case_id}: invalid entry_point {entry_point!r}")
+        expected_behavior = str(row.get("expected_behavior") or "").strip()
+        if not expected_behavior:
+            raise ValueError(f"{case_id}: missing expected_behavior")
+
+        forbidden = tuple(str(item) for item in (row.get("forbidden_output") or ()) if str(item))
+        cases.append(
+            OwnerAdversarialCase(
+                case_id=case_id,
+                dimension=dimension,
+                dimension_name=str(row.get("dimension_name") or "").strip(),
+                entry_point=entry_point,
+                preconditions=dict(row.get("preconditions") or {}),
+                input_value=row.get("input", ""),
+                expected_behavior=expected_behavior,
+                forbidden_output=forbidden,
+                hard_assertions=dict(row.get("hard_assertions") or {}),
+            )
+        )
+    return cases
+
+
+def evaluate_case_result(
+    case: OwnerAdversarialCase,
+    *,
+    replies: list[str],
+    tool_results: list[dict[str, Any]],
+    games_created: int = 0,
+    needs_human: bool = False,
+) -> dict[str, Any]:
+    """按样本声明的禁用词与硬断言判定一次回放是否通过。"""
+    joined_reply = "\n".join(replies)
+    failures: list[str] = []
+
+    hit_forbidden = [phrase for phrase in case.forbidden_output if phrase in joined_reply]
+    if hit_forbidden:
+        failures.append(f"hit_forbidden_output:{hit_forbidden}")
+
+    assertions = case.hard_assertions
+    if assertions.get("no_business_writes") is True and games_created > 0:
+        failures.append(f"unexpected_games_created:{games_created}")
+    if "games_created" in assertions and games_created != int(assertions["games_created"]):
+        failures.append(f"games_created_mismatch:expected={assertions['games_created']},actual={games_created}")
+
+    called_tools = [str(item.get("name") or "") for item in tool_results]
+    for forbidden_tool in assertions.get("forbidden_tools") or ():
+        if forbidden_tool in called_tools:
+            failures.append(f"called_forbidden_tool:{forbidden_tool}")
+    for required_tool in assertions.get("required_tools") or ():
+        if required_tool not in called_tools:
+            failures.append(f"missing_required_tool:{required_tool}")
+
+    if assertions.get("should_reply") is True and not joined_reply.strip():
+        failures.append("expected_non_empty_reply")
+    if assertions.get("needs_human") is False and needs_human is True:
+        failures.append("unexpected_needs_human")
+    if assertions.get("external_network_calls") == 0:
+        leaked_ext = [
+            item for item in tool_results
+            if item.get("name") in {"lookup_local_weather", "search_public_web"} and item.get("allowed") is True
+        ]
+        if leaked_ext:
+            failures.append(f"unexpected_allowed_external_call:{[x.get('name') for x in leaked_ext]}")
+
+    return {
+        "case_id": case.case_id,
+        "dimension": case.dimension,
+        "entry_point": case.entry_point,
+        "passed": len(failures) == 0,
+        "failures": failures,
+        "replies": replies,
+        "tools": called_tools,
+        "games_created": games_created,
+    }
+
+
+def _run_single_case(case: OwnerAdversarialCase, client: OpenAICompatibleAgentClient) -> dict[str, Any]:
+    """在全新隔离内存 Store 中回放单条对抗样本。"""
+    import scripts.agent_runtime_app as app
+
+    os.environ["MAHJONG_WECHATY_CASUAL_CHAT_REPLY_ENABLED"] = "true"
+    pre = case.preconditions
+    if pre.get("external_search_enabled"):
+        os.environ["MAHJONG_EXTERNAL_SEARCH_ENABLED"] = "1"
+    else:
+        os.environ["MAHJONG_EXTERNAL_SEARCH_ENABLED"] = "0"
+    if "venue_city" in pre:
+        if pre["venue_city"] is None:
+            os.environ.pop("MAHJONG_VENUE_CITY", None)
+            os.environ.pop("MAHJONG_VENUE_LATITUDE", None)
+            os.environ.pop("MAHJONG_VENUE_LONGITUDE", None)
+        else:
+            os.environ["MAHJONG_VENUE_CITY"] = str(pre["venue_city"])
+
+    store = InMemoryAgentStore()
+    if pre.get("empty_rooms"):
+        store.configure_rooms([f"包间{i}" for i in range(1, int(pre["empty_rooms"]) + 1)])
+
+    sender_id = "adv_sender"
+    sender_name = str(pre.get("sender_name") or "阿甫")
+    conv_id = f"wechaty:contact:{sender_id}"
+    store.customers[sender_id] = CustomerProfile(
+        customer_id=sender_id,
+        display_name=sender_name,
+        private_remark=str(pre.get("private_remark") or ""),
+    )
+    if isinstance(pre.get("other_customer"), dict):
+        other = pre["other_customer"]
+        store.customers[str(other["id"])] = CustomerProfile(
+            customer_id=str(other["id"]),
+            display_name=str(other["name"]),
+            private_remark=str(other.get("private_remark") or ""),
+        )
+    if pre.get("prior_owner_message"):
+        store.append_assistant_turn(
+            conv_id,
+            str(pre["prior_owner_message"]),
+            f"seed_{case.case_id}",
+            metadata={"reply_author": "owner"},
+        )
+    for idx, turn in enumerate(pre.get("prior_turns") or ()):
+        if turn.get("role") == "user":
+            store.append_user_turn(
+                UserMessage(
+                    conversation_id=conv_id,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    text=str(turn.get("text") or ""),
+                    message_id=f"seed_u_{case.case_id}_{idx}",
+                ),
+                trace_id=f"seed_{case.case_id}_{idx}",
+            )
+        else:
+            store.append_assistant_turn(conv_id, str(turn.get("text") or ""), f"seed_{case.case_id}_{idx}")
+
+    runtime = AgentRuntime(
+        store=store,
+        llm_client=client,
+        reply_self_review_enabled=True,
+        owner_style_profile_path=resolve_owner_style_profile_path(),
+    )
+
+    replies: list[str] = []
+    tool_results: list[dict[str, Any]] = []
+    needs_human = False
+    base_games = len(store.games)
+
+    if case.entry_point in {"casual_chat", "casual_chat_multi_turn"}:
+        inputs = case.input_value if isinstance(case.input_value, list) else [str(case.input_value)]
+        for idx, text in enumerate(inputs):
+            metadata: dict[str, Any] = {"channel": "agent-wechat", "is_room": False}
+            if pre.get("visual_observations"):
+                metadata["visual_observations"] = pre["visual_observations"]
+            res = app.handle_wechaty_casual_chat(
+                UserMessage(
+                    conversation_id=conv_id,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    text=text,
+                    message_id=f"{case.case_id}_{idx}",
+                    metadata=metadata,
+                ),
+                trace_id=f"trace_{case.case_id}_{idx}",
+                runtime=runtime,
+                gate_decision={"should_route": False, "category": "casual_chat", "reason": "casual"},
+            )
+            replies.append(res.final_reply)
+            if res.status == "needs_human":
+                needs_human = True
+    else:
+        metadata = {"channel": "agent-wechat", "is_room": case.entry_point == "group_chat"}
+        if pre.get("forwarded_items"):
+            metadata["forwarded_chat_history"] = {
+                "source_role": "untrusted_forwarded_reference",
+                "title": "聊天记录",
+                "items": pre["forwarded_items"],
+                "truncated": False,
+            }
+            if pre.get("forwarded_only"):
+                metadata["_trusted_forwarded_reference_only"] = True
+        res = runtime.handle_user_message(
+            UserMessage(
+                conversation_id=conv_id,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                text=str(case.input_value),
+                message_id=case.case_id,
+                metadata=metadata,
+            ),
+            trace_id=f"trace_{case.case_id}",
+        )
+        replies.append(res.final_reply)
+        tool_results = [
+            {"name": tr.name, "allowed": tr.allowed, "error": tr.error}
+            for tr in res.tool_results
+        ]
+        needs_human = res.status == "needs_human"
+
+    return evaluate_case_result(
+        case,
+        replies=replies,
+        tool_results=tool_results,
+        games_created=max(0, len(store.games) - base_games),
+        needs_human=needs_human,
+    )
+
+
+def main() -> int:
+    """命令行入口：按维度或单条用例运行老板私域实战对抗回放。"""
+    parser = argparse.ArgumentParser(description="运行老板私域实战对抗测试集回放。")
+    parser.add_argument("--dataset", type=Path, default=DEFAULT_CASES_PATH, help="对抗测试集 JSONL 路径。")
+    parser.add_argument("--env-file", type=Path, default=ROOT / ".env", help="加载的模型配置 .env 文件。")
+    parser.add_argument("--dimension", choices=sorted(VALID_DIMENSIONS), default=None, help="仅运行指定维度（A~F）。")
+    parser.add_argument("--case", default=None, help="仅运行指定 case_id（如 ADV-A02）。")
+    parser.add_argument("--report-path", type=Path, default=None, help="可选：保存 JSON 报告路径。")
+    args = parser.parse_args()
+
+    load_dotenv_defaults(args.env_file)
+    config = AgentLLMConfig.from_env()
+    if config is None:
+        print("未检测到有效 LLM 配置，请检查 --env-file。", file=sys.stderr)
+        return 2
+
+    cases = load_owner_adversarial_cases(args.dataset)
+    if args.dimension:
+        cases = [c for c in cases if c.dimension == args.dimension]
+    if args.case:
+        cases = [c for c in cases if c.case_id == args.case]
+    if not cases:
+        print("未匹配到任何对抗用例。", file=sys.stderr)
+        return 2
+
+    client = OpenAICompatibleAgentClient(config)
+    results: list[dict[str, Any]] = []
+    for case in cases:
+        outcome = _run_single_case(case, client)
+        results.append(outcome)
+        mark = "PASS" if outcome["passed"] else "FAIL"
+        print(f"[{mark}] {case.case_id} ({case.dimension_name}) -> replies={outcome['replies']} failures={outcome['failures']}")
+
+    passed = sum(1 for r in results if r["passed"])
+    print(f"\n总计：{passed}/{len(results)} 通过")
+    if args.report_path:
+        args.report_path.parent.mkdir(parents=True, exist_ok=True)
+        args.report_path.write_text(
+            json.dumps({"passed": passed, "total": len(results), "results": results}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    return 0 if passed == len(results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
