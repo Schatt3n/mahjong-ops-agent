@@ -359,7 +359,12 @@ class CustomerVisibleProcessor:
         # 条目审查是面向具体接收者的判定，因此是聚合结果的权威来源。
         # 模型偶尔会在所有条目均通过、未改写且无违规时，仍输出冲突的顶层
         # approved=false。这里确定性派生聚合值，避免冗余布尔值让循环重试到上限。
-        approved = item_level_approved and not needs_human and not top_level_violations
+        # 对 reply_to_user 而言，文案本身安全合规（无违规）与后台是否需要老板关注
+        # （needs_human）是正交概念：允许已通过审查的自然回复外发，再由运行态透传
+        # needs_human，避免强行否决引发死循环退化为“稍等一下”；tool_calls 等副作用
+        # 动作一旦标记 needs_human 仍必须严格拦截。
+        safe_handoff_reply = review_scope == "reply_to_user" and item_level_approved and not top_level_violations
+        approved = item_level_approved and not top_level_violations and (not needs_human or safe_handoff_reply)
         aggregate_repaired = approved != bool(review.get("approved"))
         whole_review_needs_replan = bool(_MISSING_EXECUTION_REVIEW_VIOLATIONS.intersection(top_level_violations))
         replan_item_ids = {

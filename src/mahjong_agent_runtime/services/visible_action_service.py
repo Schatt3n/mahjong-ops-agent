@@ -541,11 +541,13 @@ class CustomerVisibleActionService:
             trace_id=trace_id,
             payload={"reply": proposed_reply, "action": action.to_dict()},
         )
+        review_needs_human = bool(review_result is not None and review_result.result.get("needs_human"))
         return ActionProcessingResult(
             action=action,
             tool_results=collected_results,
             final_reply=proposed_reply,
             stop_loop=True,
+            runtime_status="needs_human" if (action.needs_human or review_needs_human) else None,
         )
 
     def _pending_signup_feedback(

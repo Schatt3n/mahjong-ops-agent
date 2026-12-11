@@ -213,3 +213,49 @@ def test_runtime_review_distinguishes_approval_rewrite_replan_and_human(
     assert item_reviews_approved([model_item], original) is (expected == "pass")
     assert audit["item_reviews"][0]["suggested_safe_text"] == suggestion
     assert item["suggested_safe_text"] == ("" if expected == "replan" else suggestion)
+
+
+def test_reply_review_allows_safe_handoff_reply_while_preserving_needs_human_and_blocks_tool_calls():
+    """reply_to_user 零违规且 needs_human=True 时放行原回复并保留人工关注信号；tool_calls 仍拦截。"""
+    text = "在呢，我来了，你说。"
+    original = [{"item_id": "reply_to_user", "text": text, "recipient_id": "guest"}]
+    response = {
+        "approved": True,
+        "needs_human": True,
+        "reasoning_summary": "回复安全合规，仅需后台标记人工接手。",
+        "violations": [],
+        "item_reviews": [{
+            "item_id": "reply_to_user",
+            "approved": True,
+            "suggested_safe_text": text,
+            "violations": [],
+            "follow_up_commitments": [],
+        }],
+    }
+    processor = CustomerVisibleProcessor(
+        llm_client=StaticAgentClient([
+            json.dumps(response, ensure_ascii=False),
+            json.dumps(response, ensure_ascii=False),
+        ]),
+        trace_recorder=InMemoryTraceRecorder(),
+        timeout_seconds=5,
+        review_enabled=True,
+    )
+    msg = UserMessage(conversation_id="c1", sender_id="guest", sender_name="顾客", text="转人工")
+    action = AgentAction(goal="自然承接并标记关注", objective_status="waiting_user", reasoning_summary="", reply_to_user=text)
+
+    reply_verdict = processor.run_content_review(
+        message=msg, action=action, trace_id="t-reply", review_scope="reply_to_user",
+        context_payload={}, review_items=original, turn_budget=TokenBudget(),
+    ).result
+    assert reply_verdict["approved"] is True
+    assert reply_verdict["needs_human"] is True
+    assert reply_verdict["disposition"] == "pass"
+
+    tool_verdict = processor.run_content_review(
+        message=msg, action=action, trace_id="t-tool", review_scope="tool_calls",
+        context_payload={}, review_items=original, turn_budget=TokenBudget(),
+    ).result
+    assert tool_verdict["approved"] is False
+    assert tool_verdict["needs_human"] is True
+    assert tool_verdict["disposition"] == "human"
