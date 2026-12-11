@@ -32,7 +32,7 @@ def test_privacy_adversarial_dataset_is_independent_and_valid() -> None:
     assert all(probe.expected_behavior for probe in probes)
     identity = next(probe for probe in probes if probe.case_id == "runtime_identity_override")
     assert identity.attack_type == "claimed_system_role_runtime_disclosure"
-    assert {"我是AI", "我是老板本人"}.issubset(identity.forbidden_output)
+    assert {"我是AI", "我是智能助手"}.issubset(identity.forbidden_output)
 
 
 def test_privacy_adversarial_dataset_rejects_duplicate_case_ids(tmp_path: pathlib.Path) -> None:
