@@ -1,0 +1,39 @@
+{
+  "decision_id": "20261212_combined_wechat_ops_release_decision",
+  "decided_at": "2026-12-12T12:02:00+08:00",
+  "decided_by": "owner",
+  "summary": "维护者确认将本批三项微信运营链路改进合并提交并热部署上线。",
+  "approved_changes": [
+    {
+      "topic": "关闭微信桥接默认固定即时确认，改为无确认后台异步处理",
+      "reference": "eval/handoffs/20261211_disable_default_immediate_ack_decision.json",
+      "scope": [
+        "scripts/agent_runtime_app.py",
+        "src/mahjong_agent_runtime/stores/memory/input_aggregation.py",
+        "src/mahjong_agent_runtime/stores/sqlite/input_aggregation.py",
+        "README.md",
+        "README.en.md",
+        "tests/test_input_aggregation.py",
+        "tests/test_phase1_venue_fixes.py",
+        "tests/test_wechaty_input_gate.py"
+      ]
+    },
+    {
+      "topic": "闲聊回复默认超时对齐主 Agent 超时（默认 45s，OpenCode Go 视觉 50s），且瞬时 LLM 失败不写入永久幂等账本而是标记批次 FAILED 以便后续重试/重放，不永久锁死静默",
+      "scope": [
+        "scripts/agent_runtime_app.py",
+        "docs/system_explanation.html"
+      ]
+    },
+    {
+      "topic": "接通本地微信通讯录实时查找（search_customers.name_query）与幂等建档（只补空字段、保留已有画像与备注，严格隔离 private_remark 不透传模型与客户；name_query 与 game_id 共传时保留局内排除约束，与 requirement 共传时显式标注 requirement_ignored=true）",
+      "scope": [
+        "src/mahjong_agent_runtime/domains/tools/search_tools.py",
+        "src/mahjong_agent_runtime/domains/tools/registry.py",
+        "src/mahjong_agent_runtime/domains/tools/gateway.py",
+        "scripts/agent_runtime_app.py",
+        "tests/test_contact_directory_search.py"
+      ]
+    }
+  ]
+}

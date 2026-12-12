@@ -292,7 +292,38 @@ def test_due_batch_waits_for_its_own_agent_wechat_immediate_ack(tmp_path: Path, 
 
     store.upsert_channel_observation({**observation, "route_mode": "agent"})
     assert scheduler.run_due_once(at=at) == 1
+    assert scheduler.run_due_once(at=at) == 0
     assert handled == ["other", "first"]
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_due_batch_waits_for_in_flight_agent_wechat_ingress_under_background_accept(
+    tmp_path: Path, backend: str,
+) -> None:
+    """无固定确认的后台批次在同会话尚有未处理完的入站记录时等待，防止与后续新分片抢跑。"""
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "accept_order.sqlite3")
+    at = dt.datetime.now().astimezone()
+    due_at = at - dt.timedelta(seconds=1)
+    batch, _, _ = store.upsert_pending_input_fragment(
+        UserMessage(
+            conversation_id="first", sender_id="first", sender_name="first",
+            text="今晚有人打麻将吗", message_id="source-1", metadata={"channel": "agent-wechat"},
+        ),
+        trace_id="trace_origin_1", quiet_deadline=due_at,
+    )
+    assert store.queue_pending_input_batch(
+        batch_id=batch.batch_id, expected_version=batch.version, due_at=due_at,
+        decision={"dispatch_mode": "background_after_accept", "origin_trace_id": "trace_origin_1"},
+    ) is not None
+    follow_up_observation = {
+        "channel": "agent-wechat", "source_message_id": "source-2", "trace_id": "trace_origin_2",
+        "conversation_id": "first", "route_mode": "ingress_queue",
+    }
+    store.upsert_channel_observation(follow_up_observation)
+    assert store.due_pending_input_batches(at=at, limit=5) == []
+
+    store.upsert_channel_observation({**follow_up_observation, "route_mode": "background_agent"})
+    assert [item.batch_id for item in store.due_pending_input_batches(at=at, limit=5)] == [batch.batch_id]
 
 
 class FakeRuntime:
@@ -417,8 +448,63 @@ def test_api_business_input_is_accepted_then_completed_in_background(monkeypatch
     assert finished.decision["agent_result"]["final_reply"] == "好的，我帮你看看。"
 
 
+@pytest.mark.parametrize("channel", ["wechaty", "agent-wechat"])
+def test_bridge_business_input_defaults_to_background_accept_without_fixed_ack(
+    monkeypatch, channel: str,
+) -> None:
+    """桥接私聊默认不外发机械固定确认，直接将业务批次异步放入后台处理。"""
+    runtime = FakeRuntime()
+    monkeypatch.delenv("MAHJONG_WECHATY_IMMEDIATE_ACK_ENABLED", raising=False)
+    monkeypatch.delenv("MAHJONG_AGENT_WECHAT_IMMEDIATE_ACK_ENABLED", raising=False)
+
+    monkeypatch.setattr(
+        app,
+        "run_wechaty_input_gate",
+        lambda *args, **kwargs: {
+            "action": "process_business",
+            "should_route": True,
+            "should_wait": False,
+            "category": "operational",
+            "confidence": 0.96,
+            "reasoning_summary": "ready",
+            "evidence": [],
+            "errors": [],
+        },
+    )
+    accepted = app.route_user_message_with_aggregation(
+        runtime,
+        message("今晚有人打麻将吗", "m_default"),
+        trace_id="trace_default",
+        channel=channel,
+    )
+
+    assert accepted["input_status"] == "queued"
+    assert accepted["background_processing"] is True
+    assert accepted["agent_result"]["final_reply"] == ""
+    assert len(runtime.received) == 0
+
+    queued = runtime.store.pending_input_batch("group_001", "zhang")
+    assert queued is not None
+    assert queued.decision["dispatch_mode"] == "background_after_accept"
+    assert queued.decision["immediate_ack_text"] == ""
+
+    background = app.dispatch_pending_input_batch(
+        runtime,
+        queued,
+        trace_id="trace_default_bg",
+        quiet_period_elapsed=False,
+        trigger="background_after_accept",
+        gate_decision_override=queued.decision,
+        allow_immediate_ack=False,
+    )
+    assert background["input_status"] == PendingInputBatchStatus.COMPLETED.value
+    assert len(runtime.received) == 1
+    assert "delivery_context" not in (runtime.received[0].metadata or {})
+
+
 def test_model_can_wait_then_release_one_merged_message(monkeypatch) -> None:
     runtime = FakeRuntime()
+    monkeypatch.setenv("MAHJONG_WECHATY_IMMEDIATE_ACK_ENABLED", "true")
     actions = iter(["wait_for_more_input", "wait_for_more_input", "process_business"])
 
     def gate(*args, **kwargs):
@@ -504,6 +590,7 @@ def test_immediate_ack_queue_survives_sqlite_restart(tmp_path: Path) -> None:
 
 def test_duplicate_platform_message_does_not_repeat_immediate_ack(monkeypatch) -> None:
     runtime = FakeRuntime()
+    monkeypatch.setenv("MAHJONG_WECHATY_IMMEDIATE_ACK_ENABLED", "true")
 
     monkeypatch.setattr(
         app,

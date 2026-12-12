@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
-from ...models import ToolCall, ToolResult, now
+from ...models import CustomerProfile, ToolCall, ToolResult, now
 from ...stores import AgentStore
 from ..customer_domain import (
     HOST_CONFIRMATION_REQUIRED, classify_current_game_match, score_requirement, scored_game_requirement_fields,
@@ -30,6 +30,120 @@ _NEARBY_START_WINDOW = timedelta(minutes=10)
 # 对顾客常有实际决策价值，作为需确认时间的只读备选返回，不改变精确匹配集合。
 _POINT_NEARBY_START_WINDOW = timedelta(minutes=30)
 
+ContactDirectoryLookup = Callable[[str, int], list[dict[str, Any]]]
+
+
+def _sync_directory_contacts(store: AgentStore, records: list[dict[str, Any]]) -> list[str]:
+    """将外部好友目录命中的个人联系人幂等同步到 Store，不覆盖已有客户画像字段。
+
+    仅同步公开昵称与私有备注（备注只存在后端 Store 用于内部检索，绝不透传给模型可见上下文），
+    同时维护 ``ChannelIdentity`` 的可私聊标记，便于后续生成邀约或私聊草稿。
+    """
+    from ...group_chat.models import ChannelIdentity
+
+    synced_ids: list[str] = []
+    for raw in records:
+        if not isinstance(raw, dict):
+            continue
+        external_id = str(raw.get("external_user_id") or raw.get("id") or "").strip()
+        if not external_id:
+            continue
+        channel = str(raw.get("channel") or "agent-wechat").strip() or "agent-wechat"
+        public_name = str(raw.get("public_name") or raw.get("nickname") or "").strip() or external_id
+        private_remark = str(raw.get("private_remark") or raw.get("remark") or "").strip()
+        is_friend = bool(raw.get("is_friend", True))
+        can_private_message = bool(raw.get("can_private_message", is_friend))
+        private_conversation_id = str(
+            raw.get("private_conversation_id") or f"wechaty:contact:{external_id}"
+        ).strip()
+
+        existing = store.customers.get(external_id)
+        if existing is None:
+            profile = CustomerProfile(
+                customer_id=external_id,
+                display_name=public_name,
+                public_name=public_name,
+                private_remark=private_remark,
+            )
+        else:
+            profile = CustomerProfile(
+                customer_id=existing.customer_id,
+                display_name=existing.display_name or public_name,
+                public_name=existing.public_name or public_name,
+                private_remark=existing.private_remark or private_remark,
+                gender=existing.gender,
+                preferred_games=list(existing.preferred_games),
+                preferred_stakes=list(existing.preferred_stakes),
+                preferred_time_tags=list(existing.preferred_time_tags),
+                profile_facts=list(existing.profile_facts),
+                smoke_preference=existing.smoke_preference,
+                usual_party_size=existing.usual_party_size,
+                is_test_profile=existing.is_test_profile,
+                response_score=existing.response_score,
+                fatigue_score=existing.fatigue_score,
+                no_contact=existing.no_contact,
+                notes=existing.notes,
+            )
+        store.upsert_customer(profile)
+
+        existing_identity = store.get_channel_identity(channel, external_id)
+        store.upsert_channel_identity(
+            ChannelIdentity(
+                channel=channel,
+                external_user_id=external_id,
+                customer_id=external_id,
+                public_name=public_name,
+                private_conversation_id=private_conversation_id,
+                can_private_message=can_private_message or bool(existing_identity and existing_identity.can_private_message),
+                is_friend=is_friend or bool(existing_identity and existing_identity.is_friend),
+                created_at=existing_identity.created_at if existing_identity is not None else now(),
+                updated_at=now(),
+            )
+        )
+        synced_ids.append(external_id)
+    return synced_ids
+
+
+def _search_customers_by_name(
+    store: AgentStore,
+    name_query: str,
+    *,
+    exclude_customer_ids: set[str],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """按称呼/公开昵称/内部备注在本地 Store 检索好友，只返回脱敏后的模型可见投影。"""
+    needle = name_query.strip().lower()
+    if not needle:
+        return []
+    scored: list[dict[str, Any]] = []
+    for customer in store.customers.values():
+        if customer.no_contact or customer.customer_id in exclude_customer_ids:
+            continue
+        visible = customer.visible_name().strip().lower()
+        remark = customer.private_remark.strip().lower()
+        cid_lower = customer.customer_id.strip().lower()
+        score = 0
+        if needle in {visible, remark, cid_lower}:
+            score = 100
+        elif needle in visible or (remark and needle in remark) or needle in cid_lower:
+            score = 70
+        if score <= 0:
+            continue
+        identity = store.get_channel_identity_for_customer(customer.customer_id, "agent-wechat")
+        if identity is None:
+            identity = store.get_channel_identity_for_customer(customer.customer_id, "wechaty")
+        can_private_message = bool(identity and identity.can_private_message)
+        if can_private_message:
+            score += 5
+        scored.append({
+            "customer": customer.to_model_context(),
+            "score": score,
+            "reasons": ["matched_name_query"],
+            "can_private_message": can_private_message,
+        })
+    scored.sort(key=lambda item: (-item["score"], item["customer"]["customer_id"]))
+    return scored[: max(1, int(limit))]
+
 
 def canonical_search_current_games_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
     """查局通配值与省略玩法生成相同查询身份，不改写模型原始参数。"""
@@ -44,12 +158,11 @@ def canonical_search_current_games_arguments(arguments: dict[str, Any]) -> dict[
 
 
 def canonical_search_customers_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
-    """生成规范的searchcustomersarguments表示，供比较和持久化使用。
-
-"""
+    """生成规范的searchcustomersarguments表示，供比较和持久化使用。"""
 
     return {
         "game_id": str(arguments.get("game_id") or ""),
+        "name_query": str(arguments.get("name_query") or "").strip(),
         "requirement": normalize_requirement(dict(arguments.get("requirement") or {})),
         "exclude_customer_ids": sorted(
             {str(item) for item in arguments.get("exclude_customer_ids") or []}
@@ -425,8 +538,85 @@ def check_room_availability(store: AgentStore, call: ToolCall, trace_id: str, co
         },
     )
 
-def search_customers(store: AgentStore, call: ToolCall, trace_id: str, conversation_id: str, sender_id: str, sender_name: str) -> ToolResult:
-    """查询customers；只返回满足当前作用域和约束的结果。"""
+def search_customers(
+    store: AgentStore,
+    call: ToolCall,
+    trace_id: str,
+    conversation_id: str,
+    sender_id: str,
+    sender_name: str,
+    *,
+    contact_directory_lookup: ContactDirectoryLookup | None = None,
+) -> ToolResult:
+    """查询候选客户或按姓名/称呼定位老板微信好友；只返回满足当前作用域和隐私投影的结果。"""
+    name_query = str(call.arguments.get("name_query") or "").strip()
+    limit = int(call.arguments.get("limit") or 8)
+    if name_query:
+        bound_game = None
+        requested_game_id = str(call.arguments.get("game_id") or "").strip()
+        exclude_set = {str(item) for item in call.arguments.get("exclude_customer_ids") or []}
+        if requested_game_id:
+            requirement, bound_game, binding_error = bind_candidate_search_requirement(
+                store,
+                conversation_id=conversation_id,
+                sender_id=sender_id,
+                requirement=dict(call.arguments.get("requirement") or {}),
+                game_id=requested_game_id,
+            )
+            if binding_error:
+                return ToolResult(
+                    name=call.name,
+                    called=False,
+                    allowed=False,
+                    error=binding_error,
+                    result={
+                        "lookup_mode": "name_query",
+                        "name_query": name_query,
+                        "requested_game_id": requested_game_id,
+                        "instruction": "Retry search_customers with the authoritative game_id returned by create_game.",
+                    },
+                )
+            exclude_set.update(task_memory_anchor_ids(requirement, sender_id=sender_id))
+            if bound_game is not None:
+                exclude_set.update(
+                    declined_current_invite_customer_ids(
+                        store, bound_game, store.invite_drafts_for_game(bound_game.game_id),
+                    )
+                )
+        directory_error: str | None = None
+        if contact_directory_lookup is not None:
+            try:
+                directory_records = contact_directory_lookup(name_query, limit)
+                if directory_records:
+                    _sync_directory_contacts(store, directory_records)
+            except Exception as exc:
+                directory_error = f"{type(exc).__name__}: {exc}"
+        if sender_id:
+            exclude_set.add(sender_id)
+        candidates = _search_customers_by_name(
+            store,
+            name_query,
+            exclude_customer_ids=exclude_set,
+            limit=limit,
+        )
+        result: dict[str, Any] = {
+            "lookup_mode": "name_query",
+            "name_query": name_query,
+            "bound_game_id": bound_game.game_id if bound_game is not None else None,
+            "exclude_customer_ids": sorted(exclude_set),
+            "candidates": candidates,
+        }
+        if call.arguments.get("requirement"):
+            result["requirement_ignored"] = True
+        if directory_error:
+            result["directory_lookup_fallback"] = True
+        return ToolResult(
+            name=call.name,
+            called=True,
+            allowed=True,
+            result=result,
+        )
+
     requirement, bound_game, binding_error = bind_candidate_search_requirement(
         store,
         conversation_id=conversation_id,

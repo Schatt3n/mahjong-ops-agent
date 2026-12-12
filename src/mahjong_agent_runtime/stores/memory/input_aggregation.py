@@ -122,9 +122,10 @@ class InMemoryInputAggregationStoreMixin:
                 and not (
                     item.source_channel == "agent-wechat"
                     and (
+                        # 固定确认只等待对应源消息完成外发；无确认后台批次与闲聊静默批次都等待同会话在途入站清空后再领取，避免与刚到达的新分片抢跑。
                         (item.decision.get("dispatch_mode") == "background_after_immediate_ack"
                          and (item.conversation_id, item.decision.get("origin_trace_id")) in pending_acknowledgements)
-                        or (item.decision.get("dispatch_mode") == NATIVE_CASUAL_QUIET_MODE
+                        or (item.decision.get("dispatch_mode") in {NATIVE_CASUAL_QUIET_MODE, "background_after_accept"}
                             and item.conversation_id in in_flight_ingress)
                     )
                 )

@@ -1824,7 +1824,7 @@ post_turn_summary_result</pre>
           <tr><td><code>MAHJONG_INPUT_QUIET_BOUNDARY_GRACE_SECONDS</code></td><td>5s</td><td>避免静默截止与下一条边界消息抢跑</td></tr>
           <tr><td><code>MAHJONG_API_BACKGROUND_PROCESSING_ENABLED</code></td><td>true</td><td>HTTP 控制台接收批次后后台执行主 Agent</td></tr>
           <tr><td><code>MAHJONG_WECHATY_INPUT_GATE_TIMEOUT_SECONDS</code></td><td>12s</td><td>输入门禁超时</td></tr>
-          <tr><td><code>MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS</code></td><td>12s</td><td>闲聊生成超时</td></tr>
+          <tr><td><code>MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS</code></td><td>45s（继承 <code>MAHJONG_AGENT_LLM_TIMEOUT_SECONDS</code>）</td><td>闲聊生成超时</td></tr>
           <tr><td><code>MAHJONG_CONTEXT_SUMMARY_TOKEN_THRESHOLD</code></td><td>3000</td><td>常规摘要触发阈值</td></tr>
           <tr><td><code>MAHJONG_CONTEXT_SUMMARY_MAX_INPUT_TOKENS</code></td><td>6000</td><td>摘要模型输入预算</td></tr>
           <tr><td><code>MAHJONG_CONTEXT_SUMMARY_LLM_MAX_COMPLETION_TOKENS</code></td><td>1200</td><td>摘要输出预算</td></tr>

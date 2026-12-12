@@ -5,6 +5,7 @@ import importlib.util
 import json
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +17,7 @@ from mahjong_agent_runtime import (
     InMemoryAgentStore,
     InMemoryTraceRecorder,
     OpenAICompatibleAgentClient,
+    SQLiteAgentStore,
     StaticAgentClient,
     ToolGateway,
     UserMessage,
@@ -1657,3 +1659,127 @@ def test_handle_wechaty_casual_chat_stops_safely_when_retry_also_invalid_json(mo
     assert result.final_reply == ""
     steps = [event.step for event in runtime.trace_recorder.get_trace("trace_badjson_1")]
     assert steps.count("wechaty_casual_chat_format_retry") == 1
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_handle_wechaty_casual_chat_timeout_marks_failed_without_poisoning_idempotency(
+    monkeypatch, tmp_path, backend: str
+) -> None:
+    """闲聊 LLM 超时应返回 failed 且不写入永久幂等空结果，批次如实记为 failed，后续重放可正常恢复且不重复记用户轮次。"""
+    monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_CHAT_REPLY_ENABLED", "true")
+    monkeypatch.setenv("MAHJONG_AGENT_LLM_TIMEOUT_SECONDS", "90")
+    monkeypatch.delenv("MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS", raising=False)
+    reply_text = "再往细了说，GPTQ 逐列补误差，AWQ 按激活缩放保重点权重，QAT 训练里用直通估计传梯度。"
+    seen_timeouts: list[float] = []
+    calls = {"count": 0}
+
+    class FlakyCasualClient:
+        config = SimpleNamespace(provider="deepseek")
+
+        def complete(self, messages, *, trace_id, timeout_seconds=45.0):
+            seen_timeouts.append(timeout_seconds)
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise TimeoutError("The read operation timed out")
+            if calls["count"] == 2:
+                return json.dumps(
+                    {
+                        "should_reply": True,
+                        "reasoning_summary": "承接上一轮量化算法问题给出简明补充。",
+                        "reply_to_user": reply_text,
+                        "needs_human": False,
+                    },
+                    ensure_ascii=False,
+                )
+            return json.dumps(
+                {
+                    "approved": True,
+                    "needs_human": False,
+                    "reasoning_summary": "普通技术闲聊无隐私或越权风险。",
+                    "violations": [],
+                    "item_reviews": [
+                        {
+                            "item_id": "casual_chat.reply_to_user",
+                            "approved": True,
+                            "suggested_safe_text": reply_text,
+                            "reasoning_summary": "通过。",
+                            "violations": [],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "casual_timeout.sqlite3")
+    try:
+        runtime = AgentRuntime(llm_client=FlakyCasualClient(), store=store, reply_self_review_enabled=True)
+        message = UserMessage(
+            conversation_id="wechaty:contact:penghaozhou",
+            sender_id="penghaozhou",
+            sender_name="20M-软工-彭浩洲-广安成都",
+            text="I don't think the explanation was detailed enough.",
+            message_id="msg_casual_timeout_1",
+            metadata={
+                "is_room": False,
+                "_native_casual_quiet": True,
+                "channel": "agent-wechat",
+                "source_message_id": "msg_casual_timeout_1",
+            },
+        )
+        monkeypatch.setattr(app, "agent_wechat_private_observe_only", lambda *_a, **_kw: False)
+        monkeypatch.setattr(
+            app,
+            "run_wechaty_input_gate",
+            lambda *_a, **_kw: {
+                "enabled": True,
+                "action": "process_casual",
+                "should_route": False,
+                "should_wait": False,
+                "category": "non_mahjong",
+                "confidence": 0.97,
+                "input_completeness": "complete",
+                "expects_more_fragments": False,
+                "missing_information": [],
+                "errors": [],
+            },
+        )
+
+        queued = app.route_user_message_with_aggregation(
+            runtime, message, trace_id="trace_casual_in", channel="agent-wechat", audit={}
+        )
+        assert queued["waiting_for_more_input"] is True
+        batch = store.pending_input_batch(message.conversation_id, message.sender_id)
+        assert batch is not None
+
+        dispatched = app.dispatch_pending_input_batch(
+            runtime,
+            batch,
+            trace_id="trace_casual_timeout_1",
+            quiet_period_elapsed=True,
+            trigger="quiet_period_elapsed",
+            audit={"channel": "agent-wechat"},
+            allow_immediate_ack=False,
+        )
+        assert seen_timeouts[0] == 90.0
+        assert dispatched["input_status"] == "failed"
+        assert dispatched["casual_chat_result"]["status"] == "failed"
+        assert dispatched["casual_chat_result"]["final_reply"] == ""
+        persisted_batch = store.pending_input_batch(message.conversation_id, message.sender_id)
+        assert persisted_batch is not None and persisted_batch.status.value == "failed"
+
+        recovered = app.handle_wechaty_casual_chat(
+            message,
+            trace_id="trace_casual_recover_1",
+            runtime=runtime,
+            gate_decision={"should_route": False, "category": "non_mahjong"},
+        )
+        assert recovered.status == "completed"
+        assert recovered.final_reply == reply_text
+        user_turns = [
+            turn for turn in store.recent_turns(message.conversation_id, limit=10) if turn.role == "user"
+        ]
+        assert len(user_turns) == 1
+    finally:
+        close = getattr(store, "close", None)
+        if callable(close):
+            close()

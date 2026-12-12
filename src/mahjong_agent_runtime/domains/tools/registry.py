@@ -35,6 +35,7 @@ from .schemas import (
     stake_range_schema,
 )
 from .search_tools import (
+    ContactDirectoryLookup,
     canonical_search_current_games_arguments,
     canonical_search_customers_arguments,
     check_room_availability,
@@ -84,7 +85,11 @@ class ToolDefinition:
         }
 
 
-def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
+def default_tool_definitions(
+    store: AgentStore,
+    *,
+    contact_directory_lookup: ContactDirectoryLookup | None = None,
+) -> dict[str, ToolDefinition]:
     """构建默认工具表，并用 ``partial`` 将当前 Store 绑定到具体 handler。
 
     上游：``ToolGateway.__post_init__``。下游：``search_tools``、``mutation_tools``、
@@ -330,7 +335,7 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
         ),
         "search_customers": ToolDefinition(
             "search_customers",
-            "只读查询候选客户。若是在 create_game 后继续找人，必须传该工具结果中的 game_id；后端会从 Game 聚合恢复权威人数和局条件，模型不得自行重写缺口。没有关联局时才直接使用 requirement 做独立候选查询。",
+            "只读查询候选客户或按称呼查找老板微信好友。若顾客点名要找或问某位具体牌友，可直接传 name_query 按公开昵称或老板备注检索（后端内部匹配备注，只返回公开展示名，严禁对外泄露备注原文）。若是在 create_game 后继续找人，必须传该工具结果中的 game_id；没有关联局且非点名查人时才使用 requirement 做独立候选查询。",
             "low",
             "read_only",
             {
@@ -338,16 +343,18 @@ def default_tool_definitions(store: AgentStore) -> dict[str, ToolDefinition]:
                 "anyOf": [
                     {"required": ["game_id"]},
                     {"required": ["requirement"]},
+                    {"required": ["name_query"]},
                 ],
                 "additionalProperties": False,
                 "properties": {
                     "game_id": non_empty_string,
+                    "name_query": non_empty_string,
                     "requirement": {**requirement_schema, "minProperties": 1},
                     "exclude_customer_ids": {"type": "array", "items": {"type": "string"}},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 20},
                 },
             },
-            partial(search_customers, store),
+            partial(search_customers, store, contact_directory_lookup=contact_directory_lookup),
             parallel_safe=True,
             arguments_canonicalizer=canonical_search_customers_arguments,
         ),

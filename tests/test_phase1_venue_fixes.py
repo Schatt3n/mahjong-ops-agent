@@ -42,6 +42,35 @@ def test_input_gate_timeout_gives_opencode_go_text_45_seconds(monkeypatch) -> No
     assert wechat_message_model_timeout(other_client, text_msg, "MAHJONG_WECHATY_INPUT_GATE_TIMEOUT_SECONDS") == 12.0
 
 
+def test_casual_chat_timeout_aligns_with_agent_timeout_while_input_gate_stays_fast(monkeypatch) -> None:
+    """闲聊生成默认对齐主 Agent 超时预算，相邻的入口分流仍保持 12 秒快速门控。"""
+    monkeypatch.delenv("MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("MAHJONG_WECHATY_INPUT_GATE_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("MAHJONG_AGENT_LLM_TIMEOUT_SECONDS", raising=False)
+    deepseek_client = SimpleNamespace(config=SimpleNamespace(provider="deepseek"))
+    opencode_client = SimpleNamespace(config=SimpleNamespace(provider="opencode_go"))
+    text_msg = UserMessage(conversation_id="dm-1", sender_id="u1", sender_name="彭浩洲", text="再详细解释一下")
+    visual_msg = UserMessage(
+        conversation_id="dm-1",
+        sender_id="u1",
+        sender_name="彭浩洲",
+        text="[图片]",
+        metadata={"channel": "agent-wechat", "visual_observations": [{"summary": "公式截图"}]},
+    )
+
+    assert wechat_message_model_timeout(deepseek_client, text_msg, "MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS") == 45.0
+    assert wechat_message_model_timeout(opencode_client, visual_msg, "MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS") == 50.0
+    assert wechat_message_model_timeout(deepseek_client, text_msg, "MAHJONG_WECHATY_INPUT_GATE_TIMEOUT_SECONDS") == 12.0
+
+    monkeypatch.setenv("MAHJONG_AGENT_LLM_TIMEOUT_SECONDS", "90")
+    assert wechat_message_model_timeout(deepseek_client, text_msg, "MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS") == 90.0
+    assert wechat_message_model_timeout(opencode_client, visual_msg, "MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS") == 90.0
+    assert wechat_message_model_timeout(deepseek_client, text_msg, "MAHJONG_WECHATY_INPUT_GATE_TIMEOUT_SECONDS") == 12.0
+
+    monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS", "30")
+    assert wechat_message_model_timeout(deepseek_client, text_msg, "MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS") == 30.0
+
+
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 def test_declined_without_existing_seat_marks_no_seat_release_and_blocks_fake_withdrawal(tmp_path, backend: str) -> None:
     """从未报名也未受邀的顾客主动说不跟，不得声称“给你退掉了”；真正退席的相邻反例不受误伤。"""

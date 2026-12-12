@@ -14,6 +14,7 @@ from ...models import ToolCall, ToolResult, now
 from ...stores import AgentStore
 from ...stores.idempotency_common import tool_result_is_retryable_no_effect
 from .registry import ToolDefinition, default_tool_definitions
+from .search_tools import ContactDirectoryLookup
 from .validation import validate_schema
 from .participation_access import participation_access_source
 from ..game_domain import OPENING_NOT_BEFORE, planned_game_start_at
@@ -53,13 +54,19 @@ class ToolGateway:
     store: AgentStore
     tools: dict[str, ToolDefinition] = field(default_factory=dict)
     trace_recorder: Any | None = None
+    contact_directory_lookup: ContactDirectoryLookup | None = None
     allowed_execution_modes: set[str] = field(default_factory=lambda: {"read_only", "state_write", "draft_write", "audit_write"})
     allowed_risk_levels: set[str] = field(default_factory=lambda: {"low", "medium"})
 
     def __post_init__(self) -> None:
         """在未注入自定义注册表时装配默认工具，保留测试和部署时替换工具集的能力。"""
         if not self.tools:
-            self.tools.update(default_tool_definitions(self.store))
+            self.tools.update(
+                default_tool_definitions(
+                    self.store,
+                    contact_directory_lookup=self.contact_directory_lookup,
+                )
+            )
 
     def tool_specs_for_prompt(
         self, *, message_reference_contract: dict[str, Any] | None = None,

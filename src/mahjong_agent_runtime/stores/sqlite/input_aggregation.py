@@ -136,7 +136,7 @@ class SQLiteInputAggregationStoreMixin:
                          AND (
                              (json_extract(batch.payload, '$.decision.dispatch_mode') = 'background_after_immediate_ack'
                               AND ingress.trace_id = NULLIF(json_extract(batch.payload, '$.decision.origin_trace_id'), ''))
-                             OR json_extract(batch.payload, '$.decision.dispatch_mode') = ?
+                             OR json_extract(batch.payload, '$.decision.dispatch_mode') IN (?, 'background_after_accept')
                          )
                    )
                 ORDER BY batch.quiet_deadline ASC, batch.rowid

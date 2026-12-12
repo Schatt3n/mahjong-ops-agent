@@ -449,7 +449,15 @@ def assemble_live_runtime(
     runtime = AgentRuntime(
         llm_client=llm_client,
         store=store,
-        tool_gateway=tool_gateway if tool_gateway is not None else ToolGateway(store=store, trace_recorder=trace),
+        tool_gateway=(
+            tool_gateway
+            if tool_gateway is not None
+            else ToolGateway(
+                store=store,
+                trace_recorder=trace,
+                contact_directory_lookup=lookup_wechat_contact_directory,
+            )
+        ),
         trace_recorder=trace,
         token_budget=main_budget,
         customer_visible_text_generation_token_budget=TokenBudget(
@@ -2358,9 +2366,19 @@ def build_wechaty_input_gate_payload(
 
 
 def wechat_message_model_timeout(client, message: UserMessage, setting: str) -> float:
-    """给 OpenCode Go 思考与视觉请求留足实测响应窗口，避免过早超时误发占位回复。"""
+    """按调用阶段返回微信消息模型超时预算。
+
+    入口分流默认关闭思考模式且有持久恢复队列兜底，对非 OpenCode Go 提供方保持 12 秒快速门控；
+    闲聊回复生成与主 Agent 共用客户端配置（含思考模式与长文本生成），未显式配置时对齐主 Agent 超时预算，
+    避免被客户端重试预算折半为 6 秒单次读超时而丢回复。
+    """
     provider = getattr(getattr(client, "config", None), "provider", None)
     has_visual = message.metadata.get("visual_observations") and message.metadata.get("channel") == "agent-wechat"
+    if setting == "MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS":
+        base_default = 50.0 if (provider == "opencode_go" and has_visual) else 45.0
+        agent_timeout = env_float("MAHJONG_AGENT_LLM_TIMEOUT_SECONDS", base_default)
+        default_timeout = max(base_default, agent_timeout) if provider == "opencode_go" else agent_timeout
+        return env_float(setting, default_timeout)
     if provider == "opencode_go":
         return env_float(setting, 50.0 if has_visual else 45.0)
     return env_float(setting, 12.0)
@@ -2685,7 +2703,29 @@ def handle_wechaty_casual_chat(
                 runtime.trace_recorder.record(trace_id, "casual_reply_superseded", {"source_version": source_version})
                 return AgentRuntimeResult(trace_id=trace_id, conversation_id=message.conversation_id,
                                           final_reply="", status="superseded")
-            runtime.store.append_user_turn(message, trace_id)
+            source_ids = {
+                str(message.message_id or "").strip(),
+                str((message.metadata or {}).get("source_message_id") or "").strip(),
+            }
+            window = (message.metadata or {}).get("input_window")
+            if (
+                isinstance(window, dict)
+                and isinstance(window.get("source_message_ids"), list)
+                and len(window["source_message_ids"]) == 1
+            ):
+                source_ids.add(str(window["source_message_ids"][0] or "").strip())
+            source_ids.discard("")
+            already_recorded = any(
+                runtime.store.find_conversation_turn(
+                    message.conversation_id,
+                    message_id=candidate_id,
+                    sender_id=message.sender_id,
+                )
+                is not None
+                for candidate_id in source_ids
+            )
+            if not already_recorded:
+                runtime.store.append_user_turn(message, trace_id)
         runtime.trace_recorder.record(trace_id, "user_input", {"message": message.to_dict(), "route": "casual_chat"})
         context_payload = build_wechaty_casual_chat_payload(message, runtime, gate_decision=gate_decision)
         prompt = owner_system_prompt(WECHATY_CASUAL_CHAT_PROMPT_PATH, runtime.owner_style_profile_path)
@@ -2731,18 +2771,31 @@ def handle_wechaty_casual_chat(
             runtime.trace_recorder.record(
                 trace_id,
                 "wechaty_casual_chat_error",
-                {"error_type": type(exc).__name__, "error": str(exc), "elapsed_ms": int((time.perf_counter() - started) * 1000)},
+                {
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                    "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                    "completion_diagnostics": completion_diagnostics(exc),
+                },
                 level="ERROR",
             )
             runtime.trace_recorder.record(trace_id, "final_output", {"reply": "", "reason": "casual_chat_llm_error"}, level="WARN")
-            result = AgentRuntimeResult(trace_id=trace_id, conversation_id=message.conversation_id, final_reply="")
-            runtime.store.remember_message_result(message_key, result)
-            return result
+            # 传输或模型服务异常属于瞬时故障，不写入永久幂等账本，避免后续重试或重放被误判为已成功处理。
+            return AgentRuntimeResult(
+                trace_id=trace_id,
+                conversation_id=message.conversation_id,
+                final_reply="",
+                status="failed",
+            )
 
         runtime.trace_recorder.record(
             trace_id,
             "wechaty_casual_chat_response",
-            {"content": raw_response, "elapsed_ms": int((time.perf_counter() - started) * 1000)},
+            {
+                "content": raw_response,
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                "completion_diagnostics": completion_diagnostics(raw_response),
+            },
         )
         if runtime.store.conversation_version(message.conversation_id) != source_version:
             # 新业务输入到达后不再为旧闲聊继续发起审查请求，先让出执行权重评目标。
@@ -2787,7 +2840,12 @@ def handle_wechaty_casual_chat(
                     runtime.trace_recorder.record(
                         trace_id,
                         "wechaty_casual_chat_response",
-                        {"content": raw_response, "elapsed_ms": int((time.perf_counter() - retry_started) * 1000), "retry": 1},
+                        {
+                            "content": raw_response,
+                            "elapsed_ms": int((time.perf_counter() - retry_started) * 1000),
+                            "retry": 1,
+                            "completion_diagnostics": completion_diagnostics(raw_response),
+                        },
                     )
                     if runtime.store.conversation_version(message.conversation_id) != source_version:
                         result = AgentRuntimeResult(
@@ -2804,8 +2862,26 @@ def handle_wechaty_casual_chat(
                     runtime.trace_recorder.record(
                         trace_id,
                         "wechaty_casual_chat_error",
-                        {"error_type": type(exc).__name__, "error": str(exc), "retry": 1},
+                        {
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                            "retry": 1,
+                            "elapsed_ms": int((time.perf_counter() - retry_started) * 1000),
+                            "completion_diagnostics": completion_diagnostics(exc),
+                        },
                         level="ERROR",
+                    )
+                    runtime.trace_recorder.record(
+                        trace_id,
+                        "final_output",
+                        {"reply": "", "reason": "casual_chat_llm_error", "retry": 1},
+                        level="WARN",
+                    )
+                    return AgentRuntimeResult(
+                        trace_id=trace_id,
+                        conversation_id=message.conversation_id,
+                        final_reply="",
+                        status="failed",
                     )
         runtime.trace_recorder.record(
             trace_id,
@@ -3179,19 +3255,32 @@ def input_aggregation_enabled(channel: str) -> bool:
 
 
 def immediate_ack_enabled(channel: str) -> bool:
-    """返回一条就绪的业务消息是否应在工作前得到确认。"""
+    """返回一条就绪的业务消息是否应在后台执行前先外发固定确认。
+
+    桥接与控制台通道默认均关闭固定确认，避免在多轮对话或连续分片中重复发出机械话术；
+    仅在显式开启对应环境变量时才走固定确认路径。
+    """
 
     if is_bridge_channel(channel):
         return env_bool(
             f"{channel_env_prefix(channel)}_IMMEDIATE_ACK_ENABLED",
-            env_bool("MAHJONG_WECHATY_IMMEDIATE_ACK_ENABLED", True),
+            env_bool("MAHJONG_WECHATY_IMMEDIATE_ACK_ENABLED", False),
         )
     return env_bool("MAHJONG_API_IMMEDIATE_ACK_ENABLED", False)
 
 
 def background_processing_enabled(channel: str) -> bool:
-    """返回渠道是否在 Agent 处理结束前接受批次。"""
+    """返回渠道是否在主 Agent 处理结束前先异步接受持久化输入批次。
 
+    桥接私聊与控制台默认启用后台异步派发，使入站线程在持久化分片后立即释放会话入站锁，
+    允许顾客在主 Agent 执行期间补发的新分片及时推进批次版本并淘汰过期输出。
+    """
+
+    if is_bridge_channel(channel):
+        return env_bool(
+            f"{channel_env_prefix(channel)}_BACKGROUND_PROCESSING_ENABLED",
+            env_bool("MAHJONG_WECHATY_BACKGROUND_PROCESSING_ENABLED", True),
+        )
     if channel == "api":
         return env_bool("MAHJONG_API_BACKGROUND_PROCESSING_ENABLED", True)
     return False
@@ -3676,7 +3765,11 @@ def dispatch_pending_input_batch(
                 gate_decision=gate_decision,
                 **({"expected_conversation_version": gate_recovery["conversation_version"]} if gate_recovery else {}),
             )
-            terminal_status = PendingInputBatchStatus.COMPLETED
+            terminal_status = (
+                PendingInputBatchStatus.FAILED
+                if result.status == "failed"
+                else PendingInputBatchStatus.COMPLETED
+            )
         else:
             if gate_decision.get("decision_source") != "private_contact_observe_only":
                 retain_silent_visual_observations(runtime, aggregate, trace_id)
@@ -4800,6 +4893,44 @@ def wechat_console_recipients(query: str) -> tuple[dict, int]:
         if isinstance(candidate, dict) and isinstance(candidate.get("id"), str) and candidate["id"]
         and candidate.get("kind") in ("direct", "group")
     ]}, 200
+
+
+def lookup_wechat_contact_directory(query: str, limit: int = 8) -> list[dict]:
+    """通过本地微信适配器按姓名/备注查找个人好友，供 ToolGateway 安全同步与检索。
+
+    未配置微信适配器地址、查询为空或桥接暂不可用时返回空列表，不影响本地客户库查询；
+    仅返回 ``kind == "direct"`` 的个人好友，将备注收口到后端 ``private_remark``，
+    绝不把私有备注直接当作公开展示名暴露给模型或第三方顾客。
+    """
+    needle = str(query or "").strip()
+    if not needle or len(needle) > 128:
+        return []
+    if not os.environ.get("MAHJONG_WECHATY_OUTBOUND_BASE_URL", "").strip():
+        return []
+    data, status = wechat_console_bridge(f"/resolve?{urlencode({'query': needle})}", timeout_seconds=6)
+    if status != 200 or data.get("ok") is not True or not isinstance(data.get("candidates"), list):
+        return []
+    results: list[dict] = []
+    for candidate in data["candidates"][: max(1, int(limit))]:
+        if not isinstance(candidate, dict) or candidate.get("kind") != "direct":
+            continue
+        contact_id = str(candidate.get("id") or "").strip()
+        if not contact_id or not valid_wechat_contact_id(contact_id):
+            continue
+        nickname = str(candidate.get("nickname") or "").strip()
+        remark = str(candidate.get("remark") or "").strip()
+        # 优先使用微信公开昵称作为 public_name；无昵称时退回 contact_id，严禁把老板私有备注放入 public_name。
+        public_name = nickname or contact_id
+        results.append({
+            "channel": "agent-wechat",
+            "external_user_id": contact_id,
+            "public_name": public_name,
+            "private_remark": remark,
+            "is_friend": True,
+            "can_private_message": True,
+            "private_conversation_id": f"wechaty:contact:{contact_id}",
+        })
+    return results
 
 
 def refresh_wechat_console_recipient(payload: dict, *, from_permission_list: bool = False) -> tuple[dict, int]:

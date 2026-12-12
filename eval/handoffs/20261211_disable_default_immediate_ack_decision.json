@@ -1,0 +1,18 @@
+{
+  "decision_id": "20261211_disable_default_immediate_ack",
+  "decided_at": "2026-12-11T17:53:16+08:00",
+  "decided_by": "maintainer (owner)",
+  "summary": "采用方案 1：仓库默认关闭微信桥接通道的固定即时确认（Immediate Ack，“好的，我看看”），同时让桥接通道默认启用无确认后台异步派发（background_after_accept），保留环境变量开关供显式开启测试。",
+  "rationale": "真实微信私聊中，默认开启的固定即时确认会在连续对话甚至同一批次的多条分片上反复发送机械的“好的，我看看”，严重破坏真人老板对话体验，且当首轮正式回复与顾客追问擦肩而过时造成重复和时序错乱感。关闭默认固定 Ack 的同时保持桥接通道走 background_after_accept 异步派发，既消除了机械固定确认，又避免主 Agent 长耗时阻塞会话入站队列锁，使顾客补发的新分片仍能及时并入批次并淘汰过期输出。",
+  "approved_changes": [
+    "在 scripts/agent_runtime_app.py 中将 MAHJONG_WECHATY_IMMEDIATE_ACK_ENABLED 默认值改为 False，并在 background_processing_enabled 中对桥接通道默认启用后台异步派发（支持 MAHJONG_WECHATY_BACKGROUND_PROCESSING_ENABLED 及通道级变量覆盖）。",
+    "在 Memory 与 SQLite 双实现的 due_pending_input_batches 中，使 agent-wechat 的 background_after_accept 与 native_casual_quiet 一致等待同会话在途入站队列（ingress_queue / ingress_reply_pending）清空后再领取，防止入站尚未写完或新分片尚在入站队列时后台提前抢跑。",
+    "在 tests/test_input_aggregation.py 中将验证固定即时确认能力的既有专项单测改为显式设置 MAHJONG_WECHATY_IMMEDIATE_ACK_ENABLED=true 保留完整覆盖，并新增桥接通道默认不发固定 Ack、直接进入 background_after_accept 后台队列以及等待在途入站队列的双实现单测。",
+    "同步更新 README.md 与 README.en.md 中关于微信即时确认与后台异步处理的默认行为说明。"
+  ],
+  "unchanged_invariants": [
+    "显式开启 MAHJONG_WECHATY_IMMEDIATE_ACK_ENABLED=true 或通道专属开关时，持久化即时确认、重启恢复、重复平台消息幂等与重复文本抑制语义保持不变。",
+    "后台批次版本 CAS、会话版本校验与过期输出拦截机制保持不变。",
+    "所有对客正式回复仍须经过最小数据投影、模型生成/独立审查与确定性末端过滤。"
+  ]
+}
