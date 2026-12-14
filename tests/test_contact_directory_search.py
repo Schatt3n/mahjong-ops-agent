@@ -97,6 +97,7 @@ def test_search_customers_by_name_syncs_tagged_pool_and_blocks_private_contacts(
     assert hit["customer"]["public_name"] == "小周"
     assert hit["can_private_message"] is True
     assert "played_together" in hit["relation_evidence"]
+    assert hit["trusted_proxy_booking_eligible"] is True
     assert "private_remark" in hit["customer"]["private_fields_omitted"]
 
     # 私人好友绝不能被外部目录查询触发落库，老板私有备注也绝不能泄露给模型。

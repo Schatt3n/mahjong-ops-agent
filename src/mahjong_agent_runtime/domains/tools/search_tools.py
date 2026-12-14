@@ -205,28 +205,38 @@ def _search_customers_by_name(
             score += 10
         if "played_together" in relation_evidence:
             score += 8
+        trusted_proxy_eligible = "played_together" in relation_evidence
         scoped_candidates.append({
             "customer": customer.to_model_context(),
             "score": score,
             "reasons": ["matched_name_query", *relation_evidence],
             "relation_evidence": relation_evidence,
             "can_private_message": can_private_message,
+            "trusted_proxy_booking_eligible": trusted_proxy_eligible,
         })
 
     scoped_candidates.sort(key=lambda item: (-item["score"], item["customer"]["customer_id"]))
     capped = scoped_candidates[: max(1, int(limit))]
     if capped:
         ambiguous = len(capped) > 1
+        single_trusted_proxy = (not ambiguous) and bool(capped[0].get("trusted_proxy_booking_eligible"))
+        matched_instruction = (
+            "同作用域下命中多位同名牌友，不要擅自选人或外发，请简短确认要问哪一位。"
+            if ambiguous
+            else (
+                "已核验当前发起人与该牌友同桌打过牌且无避嫌（trusted_proxy_booking_eligible=true）。"
+                "若发起人是替对方代约且打牌条件明确，可先 create_game 建待组局（不提前将对方写入 known_players 锁死席位），"
+                "再调 create_invite_drafts 给对方发带明来意的确认邀约；若对方画像存在多种偏好（如多种常打玩法）且本轮未说清，先向当前发起人问清。"
+                if single_trusted_proxy
+                else ""
+            )
+        )
         return {
             "lookup_status": "ambiguous" if ambiguous else "matched",
             "candidates": capped,
             "incompatible_candidates": incompatible_candidates,
             "ambiguous": ambiguous,
-            **(
-                {"instruction": "同作用域下命中多位同名牌友，不要擅自选人或外发，请简短确认要问哪一位。"}
-                if ambiguous
-                else {}
-            ),
+            **({"instruction": matched_instruction} if matched_instruction else {}),
         }
     if incompatible_candidates:
         summaries = "；".join(
@@ -266,8 +276,8 @@ def _search_customers_by_name(
             "incompatible_candidates": [],
             "ambiguous": False,
             "instruction": (
-                "当前发起人与该联系人缺少同桌历史或同群近期公开约牌记录，不可自动代发邀约。"
-                "不要暴露对方是否在老板好友列表里，简短自然说明或由老板人工确认。"
+                "当前无法确认发起人与所提对象的关系，不可自动建局或私聊，也不要暴露对方是否在好友列表里。"
+                "直接像真人老板一样简短反问对方说的是谁（如「某某是谁？」），看对方怎么说，不要复读打牌条件。"
             ),
         }
     return {
@@ -275,6 +285,10 @@ def _search_customers_by_name(
         "candidates": [],
         "incompatible_candidates": [],
         "ambiguous": False,
+        "instruction": (
+            "未查到可关联的牌友，不可暴露好友列表情况。"
+            "直接像真人老板一样简短反问对方说的是谁（如「某某是谁？」），不要复读打牌条件。"
+        ),
     }
 
 

@@ -149,6 +149,31 @@ def _shared_played_together(store: AgentStore, requester_id: str, candidate_id: 
     return False
 
 
+def is_trusted_proxy_booking_eligible(
+    store: AgentStore,
+    *,
+    requester_id: str,
+    beneficiary_id: str,
+) -> tuple[bool, str]:
+    """核验发起人是否具备替熟客先起待组局的后端关系凭证。
+
+    必须同时满足：目标客户在麻将馆牌友池内、未免打扰且与发起人无避嫌、
+    双方存在真实的同桌打牌历史（played_together）。仅凭单方口头宣称不予放行。
+    """
+    req_id = str(requester_id or "").strip()
+    target_id = str(beneficiary_id or "").strip()
+    if not req_id or not target_id or req_id == target_id:
+        return False, "proxy_for_customer_id must reference another valid customer"
+    candidate = store.customers.get(target_id)
+    if candidate is None or not is_customer_in_mahjong_pool(candidate):
+        return False, "proxy target is not in mahjong_pool"
+    if is_avoided_or_unavailable(store, requester_id=req_id, candidate=candidate):
+        return False, "proxy target is unavailable or avoided"
+    if not _shared_played_together(store, req_id, target_id):
+        return False, "proxy booking requires verified played_together relationship"
+    return True, "ok"
+
+
 def _shared_group_recent_play_intent(
     store: AgentStore,
     *,

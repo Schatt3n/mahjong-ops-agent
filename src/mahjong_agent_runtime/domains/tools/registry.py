@@ -335,7 +335,7 @@ def default_tool_definitions(
         ),
         "search_customers": ToolDefinition(
             "search_customers",
-            "只读查询麻将馆牌友池候选人或按称呼在合理作用域内检索指定牌友。若顾客点名要找或问某位牌友，可传 name_query（有目标局或条件时同时传 game_id 或 requirement，后端会自动执行牌友池隔离、同桌/同群近期约牌作用域消歧、避嫌拦截与当次条件冲突预检，严禁泄露备注原文或试探老板私人好友）。若是在 create_game 后继续找人，必须传该工具结果中的 game_id；没有关联局且非点名查人时才使用 requirement 做独立候选查询。",
+            "只读查询麻将馆牌友池候选人或按称呼在合理作用域内检索指定牌友。只要顾客点名找人、问人或替熟客代约，无论打牌条件是否说齐，都必须先调本工具传 name_query（有目标局或条件时同时传 game_id 或 requirement），由后端执行牌友池隔离、同桌/同群近期约牌作用域消歧、熟客代约关系核验、避嫌拦截与当次条件冲突预检，严禁泄露备注原文或试探老板私人好友。若是在 create_game 后继续找人，必须传该工具结果中的 game_id；没有关联局且非点名查人时才使用 requirement 做独立候选查询。",
             "low",
             "read_only",
             {
