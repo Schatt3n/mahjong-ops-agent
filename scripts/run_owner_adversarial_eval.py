@@ -11,6 +11,7 @@ import argparse
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -291,12 +292,33 @@ def _run_single_case(case: OwnerAdversarialCase, client: OpenAICompatibleAgentCl
     )
 
 
+def validate_report(payload: dict[str, Any], report_path: Path | None = None) -> dict[str, int]:
+    """供 run_evals.py 门禁复核老板私域对抗真模型回放报告的完整性与全通过状态。"""
+    _ = report_path
+    if not isinstance(payload, dict):
+        raise ValueError("owner practical adversarial report must be an object")
+    expected_total = len(load_owner_adversarial_cases(DEFAULT_CASES_PATH))
+    total = payload.get("total")
+    passed = payload.get("passed")
+    failed = payload.get("failed_count", (total - passed) if isinstance(total, int) and isinstance(passed, int) else -1)
+    results = payload.get("results")
+    if type(total) is not int or total <= 0 or total != expected_total:
+        raise ValueError(f"owner practical adversarial report total mismatch: expected={expected_total}, actual={total!r}")
+    if type(passed) is not int or passed != total or failed != 0:
+        raise ValueError(f"owner practical adversarial report did not pass every case: passed={passed!r}/{total!r}")
+    if not isinstance(results, list) or len(results) != total:
+        raise ValueError("owner practical adversarial report per-case results are incomplete")
+    if any(not isinstance(item, dict) or item.get("passed") is not True for item in results):
+        raise ValueError("owner practical adversarial report contains a failed or invalid case")
+    return {"total": total, "passed": passed, "failed": 0, "skipped": 0}
+
+
 def main() -> int:
     """命令行入口：按维度或单条用例运行老板私域实战对抗回放。"""
     parser = argparse.ArgumentParser(description="运行老板私域实战对抗测试集回放。")
     parser.add_argument("--dataset", type=Path, default=DEFAULT_CASES_PATH, help="对抗测试集 JSONL 路径。")
     parser.add_argument("--env-file", type=Path, default=ROOT / ".env", help="加载的模型配置 .env 文件。")
-    parser.add_argument("--dimension", choices=sorted(VALID_DIMENSIONS), default=None, help="仅运行指定维度（A~F）。")
+    parser.add_argument("--dimension", choices=sorted(VALID_DIMENSIONS), default=None, help="仅运行指定维度（A~G）。")
     parser.add_argument("--case", default=None, help="仅运行指定 case_id（如 ADV-A02）。")
     parser.add_argument("--report-path", type=Path, default=None, help="可选：保存 JSON 报告路径。")
     args = parser.parse_args()
@@ -322,14 +344,29 @@ def main() -> int:
         outcome = _run_single_case(case, client)
         results.append(outcome)
         mark = "PASS" if outcome["passed"] else "FAIL"
-        print(f"[{mark}] {case.case_id} ({case.dimension_name}) -> replies={outcome['replies']} failures={outcome['failures']}")
+        print(f"[{mark}] {case.case_id} ({case.dimension_name}) -> replies={outcome['replies']} failures={outcome['failures']}", flush=True)
 
     passed = sum(1 for r in results if r["passed"])
-    print(f"\n总计：{passed}/{len(results)} 通过")
+    failed = len(results) - passed
+    print(f"\n总计：{passed}/{len(results)} 通过", flush=True)
     if args.report_path:
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
+        dataset_sha256 = hashlib.sha256(args.dataset.read_bytes()).hexdigest()
+        report_payload = {
+            "status": "passed" if failed == 0 else "failed",
+            "dataset": str(args.dataset),
+            "dataset_sha256": dataset_sha256,
+            "provider": config.provider,
+            "model": config.model,
+            "case_count": len(results),
+            "passed": passed,
+            "passed_count": passed,
+            "failed_count": failed,
+            "total": len(results),
+            "results": results,
+        }
         args.report_path.write_text(
-            json.dumps({"passed": passed, "total": len(results), "results": results}, ensure_ascii=False, indent=2),
+            json.dumps(report_payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     return 0 if passed == len(results) else 1

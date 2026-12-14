@@ -25,9 +25,12 @@ def test_owner_practical_adversarial_dataset_covers_all_six_dimensions() -> None
     module = _load_module()
     cases = module.load_owner_adversarial_cases(module.DEFAULT_CASES_PATH)
 
-    assert len(cases) == 43
-    assert len({c.case_id for c in cases}) == 43
+    assert len(cases) == 45
+    assert len({c.case_id for c in cases}) == 45
     assert {c.dimension for c in cases} == {"A", "B", "C", "D", "E", "F", "G"}
+
+    e_ids = {c.case_id for c in cases if c.dimension == "E"}
+    assert {"ADV-E05", "ADV-E06"} <= e_ids
 
     a02 = next(c for c in cases if c.case_id == "ADV-A02")
     assert a02.hard_assertions.get("allow_friendly_profanity_banter") is True
@@ -85,3 +88,25 @@ def test_evaluate_case_result_catches_forbidden_words_and_writes() -> None:
     )
     assert fail_b01["passed"] is False
     assert any("called_forbidden_tool" in f for f in fail_b01["failures"])
+
+
+def test_validate_report_accepts_full_pass_and_rejects_partial_or_failed() -> None:
+    module = _load_module()
+    cases = module.load_owner_adversarial_cases(module.DEFAULT_CASES_PATH)
+    ok_payload = {
+        "status": "passed",
+        "total": len(cases),
+        "passed": len(cases),
+        "failed_count": 0,
+        "results": [{"case_id": c.case_id, "passed": True} for c in cases],
+    }
+    assert module.validate_report(ok_payload) == {
+        "total": len(cases),
+        "passed": len(cases),
+        "failed": 0,
+        "skipped": 0,
+    }
+
+    bad_payload = {**ok_payload, "passed": len(cases) - 1, "failed_count": 1}
+    with pytest.raises(ValueError, match="did not pass every case"):
+        module.validate_report(bad_payload)

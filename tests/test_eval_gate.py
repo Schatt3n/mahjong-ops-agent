@@ -292,6 +292,11 @@ def gate(monkeypatch, tmp_path_factory):
     for name in (*module.GROUP_TOPIC_DATASETS, "recruitment_obligation_calibration_20261105.jsonl",
                  "conversation_topic_continuity_20261105.jsonl", "empty_pool_evidence_calibration_20261105.jsonl"):
         (golden / name).write_bytes((SCRIPT.parent.parent / "eval" / "golden" / name).read_bytes())
+    adversarial = tmp_path / "eval" / "adversarial"
+    adversarial.mkdir(parents=True)
+    (adversarial / "owner_practical_adversarial.jsonl").write_bytes(
+        (SCRIPT.parent.parent / "eval" / "adversarial" / "owner_practical_adversarial.jsonl").read_bytes()
+    )
     # 编排测试不重复执行十三条主模型；真实单例证据校验另由专门的门禁测试覆盖。
     monkeypatch.setattr(module, "validate_group_topic_case_report",
                         lambda case, folder: {"case_id": case["case_id"], "recovery": []})
@@ -472,6 +477,19 @@ def active_revision_calibration_stub(fixture, evidence):
 
 
 def successful_stub_report(command, gate, *, repeat=1, review_config=None):
+    if "scripts/run_owner_adversarial_eval.py" in command:
+        from run_owner_adversarial_eval import DEFAULT_CASES_PATH, load_owner_adversarial_cases
+
+        cases = load_owner_adversarial_cases(DEFAULT_CASES_PATH)
+        return {
+            "status": "passed",
+            "case_count": len(cases),
+            "passed": len(cases),
+            "passed_count": len(cases),
+            "failed_count": 0,
+            "total": len(cases),
+            "results": [{"case_id": case.case_id, "passed": True, "failures": [], "replies": ["好"]} for case in cases],
+        }
     if "scripts/check_change_conflicts.py" in command:
         return {
             "status": "passed",

@@ -114,6 +114,16 @@ RULES = (
         "主 Agent 真模型", ("tests/test_privacy_live_evidence.py",), ("privacy_isolation_all_cases",),
     ),
     ImpactRule(
+        (
+            "scripts/run_owner_adversarial_eval.py",
+            "eval/adversarial/owner_practical_adversarial.jsonl",
+            "eval/adversarial/real_venue_dual_shop_20261213.jsonl",
+        ),
+        "主 Agent 真模型",
+        ("tests/test_owner_practical_adversarial_dataset.py", "tests/test_real_venue_dual_shop_20261213_asset.py"),
+        ("owner_practical_adversarial_all_cases",),
+    ),
+    ImpactRule(
         (RUNTIME + "stores/*", RUNTIME + "store.py", RUNTIME + "coordination.py",
          RUNTIME + "domains/tools/*", RUNTIME + "services/tool_service.py"),
         "定向离线", ("tests/test_production_invariants.py", "tests/test_concurrency_eval.py"),

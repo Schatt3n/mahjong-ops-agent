@@ -48,6 +48,7 @@ LIVE_SCOPES = (
     "recruitment_obligation_calibration",
     "conversation_topic_continuity",
     "empty_pool_evidence_calibration",
+    "owner_practical_adversarial_all_cases",
 )
 LIVE_CONCURRENCY_WORKERS = 4
 LIVE_CONCURRENCY_REPEATS = 1
@@ -331,6 +332,13 @@ def build_eval_plan(args: argparse.Namespace, run_dir: Path) -> list[dict[str, A
             "--db-path", str(run_dir / "privacy" / "privacy_live.sqlite3"),
             "--report-path", str(report),
         ], report_path=str(report))
+        adv_dataset = ROOT / "eval" / "adversarial" / "owner_practical_adversarial.jsonl"
+        adv_report = run_dir / "owner_practical_adversarial_report.json"
+        add(LIVE_SCOPES[11], [
+            sys.executable, "scripts/run_owner_adversarial_eval.py",
+            "--dataset", str(adv_dataset),
+            "--report-path", str(adv_report),
+        ], report_path=str(adv_report), dataset=str(adv_dataset), dataset_sha256=file_digest(adv_dataset))
     if args.scope:
         plan = [phase for phase in plan if phase["scope"] == args.scope]
         if not plan:
@@ -1691,7 +1699,7 @@ def validate_scope_report(phase: dict[str, Any]) -> None:
         validate_group_topic_scope(payload, phase)
     if scope == LIVE_SCOPES[8]:
         validate_recruitment_obligation_scope(payload, phase)
-    if scope in LIVE_SCOPES[9:]:
+    if scope in (LIVE_SCOPES[9], LIVE_SCOPES[10]):
         if file_digest(Path(phase["dataset"])) != phase["dataset_sha256"]:
             raise ValueError("new policy scope source changed during this run")
         if scope == LIVE_SCOPES[9]:
@@ -1700,6 +1708,12 @@ def validate_scope_report(phase: dict[str, Any]) -> None:
             from run_empty_pool_calibration import validate_scope
         validate_scope(payload, Path(phase["report_path"]))
         phase["case_coverage"] = {"total": len(payload["reports"]), "passed": len(payload["reports"]), "failed": 0}
+    if scope == LIVE_SCOPES[11]:
+        if phase.get("dataset") and phase.get("dataset_sha256"):
+            if file_digest(Path(phase["dataset"])) != phase["dataset_sha256"]:
+                raise ValueError("owner practical adversarial dataset changed during this run")
+        from run_owner_adversarial_eval import validate_report as validate_owner_adversarial_report
+        phase["case_coverage"] = validate_owner_adversarial_report(payload, Path(phase["report_path"]))
     if scope == LIVE_SCOPES[5]:
         from run_real_owner_chat_live_eval import validate_reply_semantic_calibration
         phase["case_coverage"] = validate_reply_semantic_calibration(payload, Path(phase["report_path"]))
