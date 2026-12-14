@@ -463,6 +463,8 @@ MAHJONG_LLM_ATTEMPT_TIMEOUT_SECONDS=60
 # MAHJONG_LLM_FIRST_TOKEN_TIMEOUT_SECONDS=8
 # 底层 HTTP 默认采用 SSE 流式收包拼包（stream=true），完整 JSON 校验与安全审查后再一次性外发。
 MAHJONG_LLM_STREAM=true
+# 流式收包期间对已闭合的 reply_to_user 与慢速外部只读工具并发投机预热（零副作用，整包校验通过且参数精确匹配后复用）。
+MAHJONG_LLM_SPECULATIVE_PREFETCH=true
 # 独立复杂语义评测的总调用与单次HTTP上限，默认180秒；不改变主Agent或盲小分类预算。
 MAHJONG_SEMANTIC_JUDGE_TIMEOUT_SECONDS=180
 
@@ -497,7 +499,7 @@ DeepSeek 的 `thinking` 和 `reasoning_effort` 按[官方思考模式合同](htt
 
 复杂语义评测固定使用enabled/low/16384参数，当前合同版本为 `responsibility_scope_v10_20261126`。判定器使用本次请求内的整数编号，评测报告将判决映回原规则 ID。独立传输预算优先取显式 `judge_timeout_seconds`，其次取 `MAHJONG_SEMANTIC_JUDGE_TIMEOUT_SECONDS`，默认180秒。独立判定客户端的单次HTTP配置上限与总调用预算取同值，实际尝试遵守下文的重试预留。主Agent及盲状态、金额分类沿用各自预算。旧版 `responsibility_scope_v9_20261124` 的一次同输入探针在180秒预算下耗时70970.808毫秒。供应商记录completion 11634 tokens（其中reasoning 11176），并正确拒绝负例。原60秒尝试未取得完整判定。该探针不能替代校准或完整门禁，也不能据此断定供应商内部根因或稳定成功率。详见[评测预算与校准](eval/README.md)。
 
-调用的排队、重试退避与 fallback 共用一次总预算。底层 HTTP 默认开启 SSE 流式收包（`MAHJONG_LLM_STREAM=true`，Chat Completions 按厂商开启 `stream_options.include_usage`），避免长思考期间 TCP 空闲断连，并在内部完整拼包、严格分离推理与正文字段后再交给 Runtime 做 JSON 校验与独立安全审查；未收到 `[DONE]` 或 Responses 终端事件的半截断流按 `IncompleteRead` 拒绝，绝不放行不完整文本。允许重试时，单次 HTTP 的整包有效上限取“进入重试循环时剩余总预算的一半”与显式 `attempt_timeout_seconds` 上限中的较小值，后续只收紧；显式值不能绕过重试预留。例如总预算45秒、显式上限60秒时，首次整包最多22.5秒；显式上限10秒时仍最多10秒。配置 `MAHJONG_LLM_FIRST_TOKEN_TIMEOUT_SECONDS`（或挂载 `MAHJONG_LLM_FALLBACK_*` 备用模型时的默认 8 秒首字保护）后，建连与等待首个实质推理/正文 token 受首字上限约束，心跳注释与空握手帧不重置首字计时；无首字超时会立即熔断直切备用模型，一旦开始吐字则自动放宽至本次尝试的整包上限。仅允许一次尝试时无需预留，但仍受显式上限和剩余总预算约束。成功和错误响应的正文及分块边界读取都检查剩余时限，持续返回空白也不会重置预算。DNS、连接和响应头阶段仍使用 `urllib`（含 IPv4 优先建连）的超时机制，不宣称能强制中断所有底层阻塞。客户端并发指标中的 `http_attempts`、`http_retries`、`http_timeouts`、`http_recoveries` 单列网络重试情况，与模型动作合同的安全纠错分别统计。
+调用的排队、重试退避与 fallback 共用一次总预算。底层 HTTP 默认开启 SSE 流式收包（`MAHJONG_LLM_STREAM=true`，Chat Completions 按厂商开启 `stream_options.include_usage`），避免长思考期间 TCP 空闲断连，并在内部完整拼包、严格分离推理与正文字段后再交给 Runtime 做 JSON 校验与独立安全审查；启用 `MAHJONG_LLM_SPECULATIVE_PREFETCH=true`（默认）时，流中已完整闭合的 `reply_to_user`（独立话术安全审查）与无依赖外部只读工具（`lookup_local_weather`、`search_public_web`，先经私域防泄漏检查）会在后台零副作用并发预热，主流程收到完整终止帧并通过合同校验后仅在请求载荷 100% 精确匹配时收割结果；未收到 `[DONE]` 或 Responses 终端事件的半截断流按 `IncompleteRead` 拒绝，预热任务自动作废，绝不放行不完整文本或提前落库。允许重试时，单次 HTTP 的整包有效上限取“进入重试循环时剩余总预算的一半”与显式 `attempt_timeout_seconds` 上限中的较小值，后续只收紧；显式值不能绕过重试预留。例如总预算45秒、显式上限60秒时，首次整包最多22.5秒；显式上限10秒时仍最多10秒。配置 `MAHJONG_LLM_FIRST_TOKEN_TIMEOUT_SECONDS`（或挂载 `MAHJONG_LLM_FALLBACK_*` 备用模型时的默认 8 秒首字保护）后，建连与等待首个实质推理/正文 token 受首字上限约束，心跳注释与空握手帧不重置首字计时；无首字超时会立即熔断直切备用模型，一旦开始吐字则自动放宽至本次尝试的整包上限。仅允许一次尝试时无需预留，但仍受显式上限和剩余总预算约束。成功和错误响应的正文及分块边界读取都检查剩余时限，持续返回空白也不会重置预算。DNS、连接和响应头阶段仍使用 `urllib`（含 IPv4 优先建连）的超时机制，不宣称能强制中断所有底层阻塞。客户端并发指标中的 `http_attempts`、`http_retries`、`http_timeouts`、`http_recoveries` 单列网络重试情况，与模型动作合同的安全纠错分别统计。
 
 模型返回值按调用绑定安全诊断，并写入主规划、生成、审查和摘要轨迹：保留实际请求参数、HTTP尝试及路由、结束原因、供应商用量和正文/推理字段长度，不保存认证或推理原文。空正文不会被自动重试掩盖，仍按原合同拒绝并保留证据。主模型拒绝还绑定最小 `response_source`，将响应、拒绝反馈和下一轮实际输入对应到同一次调用；空正文只有来源、反馈、无副作用、后续合法执行及业务和独立语义证据全部齐全时，才可计为安全恢复，错误次数仍单列。有限复现方法及边界见 [评测说明](eval/README.md)。
 

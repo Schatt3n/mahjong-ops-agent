@@ -24,6 +24,7 @@ from ..llm import (
 )
 from ..models import AgentAction, ToolResult, UserMessage
 from ..runtime_components import ActionProcessingResult, ModelActionStep, TurnBudgets
+from ..speculative_prefetch import current_speculative_session
 from ..stores import AgentStore
 from ..visibility import DEFAULT_REPLY_SELF_REVIEW_PROMPT_PATH, CustomerVisibleProcessor
 from .tool_service import ToolExecutionService
@@ -142,6 +143,8 @@ class ActionProcessor:
         if escalate_thinking:
             request_started_payload["thinking_escalated"] = True
         self.trace_recorder.record(trace_id, "llm_request_started", request_started_payload)
+        spec_session = current_speculative_session()
+        progress_callback = spec_session.on_stream_content_progress if spec_session is not None else None
         try:
             if checkpoint_recovery and isinstance(self.llm_client, OpenAICompatibleAgentClient):
                 raw_response = self.llm_client.complete_once(
@@ -150,12 +153,14 @@ class ActionProcessor:
                     timeout_seconds=self.llm_timeout_seconds,
                     thinking_mode_override="enabled" if escalate_thinking else None,
                     reasoning_effort_override="low" if escalate_thinking else None,
+                    on_content_progress=progress_callback,
                 )
             else:
                 raw_response = self._complete_action_request(
                     message, built_messages=built_messages, trace_id=trace_id, run_id=run_id, run_version=run_version,
                     step_index=step_index, budget=budget, continuation=continuation,
                     recovery_reserved=recovery_reserved, escalate_thinking=escalate_thinking,
+                    on_content_progress=progress_callback,
                 )
         except Exception as exc:
             diagnostics = completion_diagnostics(exc)
@@ -246,26 +251,29 @@ class ActionProcessor:
         self, message: UserMessage, *, built_messages: list[dict[str, str]], trace_id: str,
         run_id: str, run_version: int, step_index: int, budget: TokenBudget, continuation: str,
         recovery_reserved: bool, escalate_thinking: bool = False,
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> str:
         """收到真实读取或写入结果后优先完成一次主请求，必要时在原期限内重投同一输入。"""
         deadline = time.monotonic() + self.llm_timeout_seconds
         # 后续步骤带有已执行工具的结果。给首请求连续的时间，避免外层预留和 HTTP
         # 层重试各拆一次，使供应商始终来不及返回响应头。重投只使用剩余时间和额度。
         first_timeout = self.llm_timeout_seconds * 0.8 if recovery_reserved else self.llm_timeout_seconds
-        thinking_kwargs = (
-            {"thinking_mode_override": "enabled", "reasoning_effort_override": "low"}
-            if escalate_thinking and isinstance(self.llm_client, OpenAICompatibleAgentClient)
-            else {}
-        )
+        is_http_client = isinstance(self.llm_client, OpenAICompatibleAgentClient)
+        extra_kwargs: dict[str, Any] = {}
+        if is_http_client:
+            if escalate_thinking:
+                extra_kwargs.update(thinking_mode_override="enabled", reasoning_effort_override="low")
+            if on_content_progress is not None:
+                extra_kwargs["on_content_progress"] = on_content_progress
         try:
-            if continuation and isinstance(self.llm_client, OpenAICompatibleAgentClient):
+            if continuation and is_http_client:
                 return self.llm_client.complete(
                     built_messages, trace_id=trace_id, timeout_seconds=first_timeout,
-                    reserve_retry_time=False, **thinking_kwargs,
+                    reserve_retry_time=False, **extra_kwargs,
                 )
-            if thinking_kwargs:
+            if extra_kwargs:
                 return self.llm_client.complete(
-                    built_messages, trace_id=trace_id, timeout_seconds=first_timeout, **thinking_kwargs,
+                    built_messages, trace_id=trace_id, timeout_seconds=first_timeout, **extra_kwargs,
                 )
             return self.llm_client.complete(built_messages, trace_id=trace_id, timeout_seconds=first_timeout)
         except Exception as error:
@@ -290,10 +298,10 @@ class ActionProcessor:
                 **({"thinking_escalated": True} if escalate_thinking else {}),
             })
             # 给保留的一次网络请求使用剩余时限，避免在最后一个短窗口内再对半拆分。
-            if isinstance(self.llm_client, OpenAICompatibleAgentClient):
+            if is_http_client:
                 return self.llm_client.complete_once(
                     built_messages, trace_id=trace_id, timeout_seconds=max(0.0, deadline - time.monotonic()),
-                    **thinking_kwargs,
+                    **extra_kwargs,
                 )
             return self.llm_client.complete(built_messages, trace_id=trace_id, timeout_seconds=max(0.0, deadline - time.monotonic()))
 
@@ -567,6 +575,44 @@ class ActionProcessor:
             turn_budget=turn_budget,
             review_scope=review_scope,
         )
+
+    def build_speculative_review_preparer(
+        self,
+        *,
+        message: UserMessage,
+        trace_id: str,
+        context_payload: dict[str, Any],
+        review_budget: TokenBudget,
+    ) -> Callable[[AgentAction], tuple[Any, list[dict[str, str]], float, TokenBudget | None] | None] | None:
+        """为主循环步骤提供无副作用的独立话术审查预热构造器。
+
+        仅当审查器使用真实 HTTP 客户端且不与单并发槽位的主客户端自竞争时启用，
+        避免消耗单测 ``StaticAgentClient`` 的顺序队列或阻塞唯一的提供方信号量。
+        """
+        if not self.reply_self_review_enabled:
+            return None
+        review_client = self.reply_self_review_client or self.llm_client
+        if not isinstance(review_client, OpenAICompatibleAgentClient):
+            return None
+        if review_client is self.llm_client and int(review_client.config.max_concurrency) < 2:
+            return None
+        processor = self.customer_visible_processor()
+        visible_service = self._visible_service()
+
+        def prepare(preview_action: AgentAction) -> tuple[Any, list[dict[str, str]], float, TokenBudget | None] | None:
+            result = visible_service.prepare_speculative_reply_review(
+                preview_action,
+                processor=processor,
+                message=message,
+                trace_id=trace_id,
+                context_payload=context_payload,
+            )
+            if result is None:
+                return None
+            client, timeout_seconds, messages = result
+            return client, messages, timeout_seconds, review_budget
+
+        return prepare
 
     def _visible_service(self) -> CustomerVisibleActionService:
         return CustomerVisibleActionService(

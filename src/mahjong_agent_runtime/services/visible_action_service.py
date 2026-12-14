@@ -288,6 +288,139 @@ class CustomerVisibleActionService:
             continue_loop=True,
         )
 
+    def _may_require_pending_signup_check(
+        self,
+        *,
+        action: AgentAction,
+        message: UserMessage,
+        offer: dict[str, Any] | None,
+        context_payload: dict[str, Any],
+        tool_evidence: list[dict[str, Any]],
+    ) -> bool:
+        """纯只读判断是否需要先调用参与授权小模型核对原桌漏报名，避免投机阶段产生额外模型调用。"""
+        scope = action.objective_state.get("request_scope") or {}
+        prior_offer = context_payload.get(DELIVERED_GAME_OFFER) or {}
+        if (not offer or not isinstance(scope, dict) or scope.get("kind") != "specific_game_choice"
+                or prior_offer.get("game_id") != offer["game_id"] or prior_offer.get("terms") != offer["terms"]
+                or message.message_id not in (scope.get("source_message_ids") or [])
+                or self.tool_execution_service.participation_authorization_client is None
+                or not any(tool["name"] == "join_game" for tool in context_payload.get("available_tools") or [])):
+            return False
+        if any(tool.get("name") in {"join_game", "record_candidate_reply", "request_late_arrival",
+                                   "request_table_condition_negotiation"} for tool in tool_evidence):
+            return False
+        lookup_index = latest_table_query_index(tool_evidence)
+        lookup = tool_evidence[lookup_index] if lookup_index is not None else None
+        if (not lookup or (lookup.get("result") or {}).get("lookup_scope") != "specific_table"
+                or any(row.get("game_id") == offer["game_id"] and row.get("participation_already_recorded") is True
+                       for row in context_payload.get("sender_active_game_memberships") or [])):
+            return False
+        return True
+
+    def build_reply_review_target(
+        self,
+        action: AgentAction,
+        *,
+        message: UserMessage,
+        trace_id: str,
+        context_payload: dict[str, Any],
+        proposed_reply: str,
+        tool_evidence: list[dict[str, Any]],
+        offer: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], dict[str, Any], Any]:
+        """以纯只读方式构建对客回复的待审条目、审查上下文及满桌通知引用，供投机与正式审查共用。"""
+        private = ordinary_private_message(message)
+        seat_facts = seat_facts_for_reply(self.store, message, tool_evidence, trace_id=trace_id)
+        own_seat = own_seat_fact_for_private_reply(self.store, message,
+            context_payload.get("active_game_visible_summaries") or [], tool_evidence, seat_facts)
+        # 同一私聊可重新核对本人委托的原桌及渠道。只提供当前条件路径，不生成通知任务。
+        review_context = {**context_payload, "existing_own_full_table_notice": None}
+        if own_seat and own_seat.get("participation_already_recorded") is True:
+            game_id = own_seat["game_id"]
+            notice = full_table_notice_creation_receipt(
+                self.store, game_id, conversation_id=message.conversation_id, organizer_id=message.sender_id, at=now(),
+            )
+            if notice:
+                review_context["existing_own_full_table_notice"] = {"game_id": game_id, **notice}
+        table_duration = table_duration_facts_for_reply(self.store, seat_facts, own_seat)
+        lookup_index = latest_table_query_index(tool_evidence) if private and table_duration else None
+        opening_clarification = False
+        opening_bounds_supplied = False
+        if lookup_index is not None and table_duration["planned_start_at"] is None:
+            lookup = tool_evidence[lookup_index].get("result") or {}
+            availability = lookup.get("table_availability_evidence") or {}
+            question_game = availability.get("opening_clarification_game_id")
+            opening_clarification = question_game == table_duration["game_id"] and not any(
+                tool.get("name") in {"request_table_condition_negotiation", "request_late_arrival",
+                                     "join_game", "record_candidate_reply"}
+                and tool.get("called") is True and tool.get("allowed") is True and not tool.get("error")
+                for tool in tool_evidence[lookup_index + 1:]
+            )
+            opening_bounds_supplied = opening_clarification and availability.get("opening_bounds_supplied") is True
+        full_notice = full_table_task_for_direct_reply(self.store, message, tool_evidence, trace_id=trace_id) if private else None
+        review_item = {
+            "item_id": "reply_to_user",
+            "source": "reply_to_user",
+            "recipient_id": message.sender_id,
+            "recipient_name": message.sender_name,
+            "text": proposed_reply,
+            "source_text": proposed_reply,
+            "action_evidence": external_action_evidence_from_tool_results(tool_evidence),
+            **({"game_offer_candidate": offer} if offer else {}),
+            **({"seat_claim_evidence": seat_facts} if seat_facts else {}),
+            **({"same_table_membership_evidence": own_seat} if own_seat else {}),
+            **({"table_duration_fit_evidence": table_duration} if table_duration else {}),
+            **({"opening_clarification": True} if opening_clarification else {}),
+            **({"opening_bounds_supplied": True} if opening_bounds_supplied else {}),
+            **({"full_table_notice_game_id": full_notice.aggregate_id} if full_notice else {}),
+        }
+        return review_item, review_context, full_notice
+
+    def prepare_speculative_reply_review(
+        self,
+        action: AgentAction,
+        *,
+        processor: CustomerVisibleProcessor,
+        message: UserMessage,
+        trace_id: str,
+        context_payload: dict[str, Any],
+    ) -> tuple[Any, float, list[dict[str, str]]] | None:
+        """在主模型 SSE 流吐出 ``reply_to_user`` 后只读构造审查消息；有前置副作用风险时返回 None。"""
+        if not processor.review_enabled or bool(message.metadata.get("internal_event")) or action.response_mode == "silent":
+            return None
+        proposed_reply = action.reply_to_user.strip()
+        if not proposed_reply:
+            return None
+        tool_evidence = list(context_payload.get("turn_tool_evidence") or context_payload.get("previous_tool_results") or [])
+        offer = game_offer_for_review(self.store, message, action, tool_evidence)
+        if self._may_require_pending_signup_check(
+            action=action,
+            message=message,
+            offer=offer,
+            context_payload=context_payload,
+            tool_evidence=tool_evidence,
+        ):
+            return None
+        review_item, review_context, _ = self.build_reply_review_target(
+            action,
+            message=message,
+            trace_id=trace_id,
+            context_payload=context_payload,
+            proposed_reply=proposed_reply,
+            tool_evidence=tool_evidence,
+            offer=offer,
+        )
+        prepared = processor.prepare_content_review_request(
+            message=message,
+            action=action,
+            review_items=[review_item],
+            context_payload=review_context,
+            review_scope="reply_to_user",
+        )
+        if prepared is None:
+            return None
+        client, timeout_seconds, _, messages = prepared
+        return client, timeout_seconds, messages
     def process_reply_action(
         self,
         action: AgentAction,
@@ -350,50 +483,15 @@ class CustomerVisibleActionService:
             self.trace_recorder.record(trace_id, "tool_result", signup.to_dict())
             self.store.append_tool_turn(message.conversation_id, json.dumps([signup.to_dict()], ensure_ascii=False), trace_id)
             return ActionProcessingResult(action=action, tool_results=[signup], pending_tool_results=[signup], continue_loop=True)
-        seat_facts = seat_facts_for_reply(self.store, message, tool_evidence, trace_id=trace_id)
-        own_seat = own_seat_fact_for_private_reply(self.store, message,
-            context_payload.get("active_game_visible_summaries") or [], tool_evidence, seat_facts)
-        # 同一私聊可重新核对本人委托的原桌及渠道。只提供当前条件路径，不生成通知任务。
-        review_context = {**context_payload, "existing_own_full_table_notice": None}
-        if own_seat and own_seat.get("participation_already_recorded") is True:
-            game_id = own_seat["game_id"]
-            notice = full_table_notice_creation_receipt(
-                self.store, game_id, conversation_id=message.conversation_id, organizer_id=message.sender_id, at=now(),
-            )
-            if notice:
-                review_context["existing_own_full_table_notice"] = {"game_id": game_id, **notice}
-        table_duration = table_duration_facts_for_reply(self.store, seat_facts, own_seat)
-        lookup_index = latest_table_query_index(tool_evidence) if private and table_duration else None
-        opening_clarification = False
-        opening_bounds_supplied = False
-        if lookup_index is not None and table_duration["planned_start_at"] is None:
-            lookup = tool_evidence[lookup_index].get("result") or {}
-            availability = lookup.get("table_availability_evidence") or {}
-            question_game = availability.get("opening_clarification_game_id")
-            opening_clarification = question_game == table_duration["game_id"] and not any(
-                tool.get("name") in {"request_table_condition_negotiation", "request_late_arrival",
-                                     "join_game", "record_candidate_reply"}
-                and tool.get("called") is True and tool.get("allowed") is True and not tool.get("error")
-                for tool in tool_evidence[lookup_index + 1:]
-            )
-            opening_bounds_supplied = opening_clarification and availability.get("opening_bounds_supplied") is True
-        full_notice = full_table_task_for_direct_reply(self.store, message, tool_evidence, trace_id=trace_id) if private else None
-        review_item = {
-            "item_id": "reply_to_user",
-            "source": "reply_to_user",
-            "recipient_id": message.sender_id,
-            "recipient_name": message.sender_name,
-            "text": proposed_reply,
-            "source_text": proposed_reply,
-            "action_evidence": external_action_evidence_from_tool_results(tool_evidence),
-            **({"game_offer_candidate": offer} if offer else {}),
-            **({"seat_claim_evidence": seat_facts} if seat_facts else {}),
-            **({"same_table_membership_evidence": own_seat} if own_seat else {}),
-            **({"table_duration_fit_evidence": table_duration} if table_duration else {}),
-            **({"opening_clarification": True} if opening_clarification else {}),
-            **({"opening_bounds_supplied": True} if opening_bounds_supplied else {}),
-            **({"full_table_notice_game_id": full_notice.aggregate_id} if full_notice else {}),
-        }
+        review_item, review_context, full_notice = self.build_reply_review_target(
+            action,
+            message=message,
+            trace_id=trace_id,
+            context_payload=context_payload,
+            proposed_reply=proposed_reply,
+            tool_evidence=tool_evidence,
+            offer=offer,
+        )
         stale = self._stop_superseded(action, message=message, trace_id=trace_id, run_id=run_id, run_version=run_version,
                                       tool_results=collected_results)
         if stale is not None:
@@ -555,24 +653,15 @@ class CustomerVisibleActionService:
         tool_evidence: list[dict[str, Any]], trace_id: str, step_index: int,
     ) -> ToolResult | None:
         """只接续上一轮确实送达过的原桌；初次咨询由主模型正常回答。"""
-        scope = action.objective_state.get("request_scope") or {}
-        prior_offer = context_payload.get(DELIVERED_GAME_OFFER) or {}
-        if (not offer or not isinstance(scope, dict) or scope.get("kind") != "specific_game_choice"
-                or prior_offer.get("game_id") != offer["game_id"] or prior_offer.get("terms") != offer["terms"]
-                or message.message_id not in (scope.get("source_message_ids") or [])
-                or self.tool_execution_service.participation_authorization_client is None
-                or not any(tool["name"] == "join_game" for tool in context_payload.get("available_tools") or [])):
+        if not self._may_require_pending_signup_check(
+            action=action,
+            message=message,
+            offer=offer,
+            context_payload=context_payload,
+            tool_evidence=tool_evidence,
+        ):
             return None
-        # 正常办理、未通过的占席尝试及已启动的同桌协商都有自己的回执，不在这里重复催办。
-        if any(tool.get("name") in {"join_game", "record_candidate_reply", "request_late_arrival",
-                                   "request_table_condition_negotiation"} for tool in tool_evidence):
-            return None
-        lookup_index = latest_table_query_index(tool_evidence)
-        lookup = tool_evidence[lookup_index] if lookup_index is not None else None
-        if (not lookup or (lookup.get("result") or {}).get("lookup_scope") != "specific_table"
-                or any(row.get("game_id") == offer["game_id"] and row.get("participation_already_recorded") is True
-                       for row in context_payload.get("sender_active_game_memberships") or [])):
-            return None
+        assert offer is not None
         authorization, hard_deadline = self.tool_execution_service.review_table_participation(
             offer["game_id"], message, trace_id=trace_id, step_index=step_index * 100,
         )

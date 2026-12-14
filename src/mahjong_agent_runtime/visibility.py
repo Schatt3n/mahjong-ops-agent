@@ -45,6 +45,7 @@ from .llm import (
 )
 from .models import AgentAction, ToolResult, UserMessage
 from .review_config import reply_review_runtime_config
+from .speculative_prefetch import current_speculative_session
 
 
 DEFAULT_REPLY_SELF_REVIEW_PROMPT_PATH = Path(__file__).with_name("prompts").joinpath("agent_runtime_reply_self_review.md")
@@ -162,6 +163,34 @@ class CustomerVisibleProcessor:
         self.trace_recorder.record(trace_id, "customer_visible_text_generation_result", result.to_dict())
         return result
 
+    def prepare_content_review_request(
+        self,
+        *,
+        message: UserMessage,
+        action: AgentAction,
+        review_items: list[dict[str, Any]],
+        context_payload: dict[str, Any],
+        review_scope: str,
+    ) -> tuple[AgentLLMClient, float, dict[str, Any], list[dict[str, str]]] | None:
+        """以纯只读方式构建独立内容审查请求载荷，供正式审查与流式投机预审共享。"""
+        if not self.review_enabled or not review_items:
+            return None
+        client = self.review_client or self.llm_client
+        timeout_seconds = self.timeout_seconds if self.review_timeout_seconds is None else self.review_timeout_seconds
+        review_payload = build_reply_self_review_payload(
+            message=message,
+            action=action,
+            review_items=review_items,
+            context_payload=context_payload,
+            review_scope=review_scope,
+        )
+        review_prompt = self.review_prompt_path.read_text(encoding="utf-8")
+        messages = [
+            *reply_review_system_messages(review_prompt, review_payload),
+            reply_review_user_message(review_payload),
+        ]
+        return client, timeout_seconds, review_payload, messages
+
     def run_content_review(
         self,
         *,
@@ -181,22 +210,16 @@ class CustomerVisibleProcessor:
         当审查模型异常或预算不足时，返回 allowed=False，要求主流程走安全兜底或人工。
         """
 
-        if not self.review_enabled or not review_items:
-            return None
-        client = self.review_client or self.llm_client
-        timeout_seconds = self.timeout_seconds if self.review_timeout_seconds is None else self.review_timeout_seconds
-        review_payload = build_reply_self_review_payload(
+        prepared = self.prepare_content_review_request(
             message=message,
             action=action,
             review_items=review_items,
             context_payload=context_payload,
             review_scope=review_scope,
         )
-        review_prompt = self.review_prompt_path.read_text(encoding="utf-8")
-        messages = [
-            *reply_review_system_messages(review_prompt, review_payload),
-            reply_review_user_message(review_payload),
-        ]
+        if prepared is None:
+            return None
+        client, timeout_seconds, review_payload, messages = prepared
         self.trace_recorder.record(trace_id, "customer_visible_content_review_prompt", {
             "messages": messages,
             "review_runtime_config": reply_review_runtime_config(client, timeout_seconds),
@@ -219,9 +242,19 @@ class CustomerVisibleProcessor:
         started = time.perf_counter()
         attempted_retry = False
         transport_timed_out = False
+        spec_session = current_speculative_session()
         try:
             try:
-                raw_response = client.complete(messages, trace_id=trace_id, timeout_seconds=timeout_seconds)
+                prefetched = (
+                    spec_session.consume_prefetched_reply_review(client=client, messages=messages)
+                    if spec_session is not None
+                    else None
+                )
+                raw_response = (
+                    prefetched
+                    if prefetched is not None
+                    else client.complete(messages, trace_id=trace_id, timeout_seconds=timeout_seconds)
+                )
             except Exception as first_error:
                 if on_failure is None:
                     raise

@@ -343,6 +343,18 @@ class ResponsesStreamAssembler:
                 self.first_token_received = True
             self._terminal_response = merged
 
+    def current_content_text(self) -> str:
+        """拼接当前已流式收到的非 commentary 助手输出文本前缀，供只读投机预热扫描。"""
+        parts: list[str] = []
+        for index in sorted(self._items_by_index):
+            item = self._items_by_index[index]
+            if not isinstance(item, dict) or item.get("type") != "message" or item.get("phase") == "commentary":
+                continue
+            for block in item.get("content") or ():
+                if isinstance(block, dict) and block.get("type") == "output_text" and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+        return "".join(parts)
+
     def finalize(self) -> dict[str, Any]:
         """校验终端事件是否完整送达，返回可供 ``parse_responses_output`` 消费的对象。"""
         if self._terminal_response is None:

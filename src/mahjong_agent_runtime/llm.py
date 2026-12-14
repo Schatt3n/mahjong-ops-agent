@@ -25,7 +25,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import date
 from socket import EAI_AGAIN, SocketIO, gaierror
-from typing import Any, Iterator, Protocol
+from typing import Any, Callable, Iterator, Protocol
 
 from .responses_api import (
     ResponsesStreamAssembler,
@@ -927,6 +927,10 @@ class _ChatCompletionsStreamAssembler:
                 elif not self._saw_content_str:
                     self._saw_content_non_str = content_val
 
+    def current_content_text(self) -> str:
+        """返回截至当前帧已收到的可见正文拼接前缀（严格不含任何推理字段）。"""
+        return "".join(self._content_parts)
+
     def finalize(self) -> dict[str, Any]:
         """确认收到 ``[DONE]`` 终止帧并构造完整响应字典；半截断流抛出 ``IncompleteRead``。"""
         if not self._done_received:
@@ -1162,6 +1166,7 @@ class OpenAICompatibleAgentClient:
         reserve_retry_time: bool = True,
         thinking_mode_override: str | None = None,
         reasoning_effort_override: str | None = None,
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> str:
         """发起有界调用。由上游单独预留重投窗口时，HTTP 首请求可以使用整个当前时段。"""
         return self._complete(
@@ -1169,12 +1174,14 @@ class OpenAICompatibleAgentClient:
             attempts=max(1, self.config.retry_attempts), reserve_retry_time=reserve_retry_time,
             thinking_mode_override=thinking_mode_override,
             reasoning_effort_override=reasoning_effort_override,
+            on_content_progress=on_content_progress,
         )
 
     def complete_once(
         self, messages: list[dict[str, str]], *, trace_id: str, timeout_seconds: float,
         thinking_mode_override: str | None = None,
         reasoning_effort_override: str | None = None,
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> str:
         """给已经预留时限的恢复调用一次完整的主路由网络尝试，共用并发和凭证约束。"""
         return self._complete(
@@ -1182,6 +1189,7 @@ class OpenAICompatibleAgentClient:
             use_fallback=False,
             thinking_mode_override=thinking_mode_override,
             reasoning_effort_override=reasoning_effort_override,
+            on_content_progress=on_content_progress,
         )
 
     def _effective_config(
@@ -1207,6 +1215,7 @@ class OpenAICompatibleAgentClient:
         use_fallback: bool = True, reserve_retry_time: bool = True,
         thinking_mode_override: str | None = None,
         reasoning_effort_override: str | None = None,
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> str:
         """在已选路由策略下保留相同的调用级预算、并发门禁和诊断合同。"""
         started = time.perf_counter()
@@ -1254,6 +1263,7 @@ class OpenAICompatibleAgentClient:
                 use_fallback=use_fallback,
                 thinking_mode_override=thinking_mode_override,
                 reasoning_effort_override=reasoning_effort_override,
+                on_content_progress=on_content_progress,
             )
             diagnostics["total_elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
             return LLMCompletionText(content, diagnostics)
@@ -1267,7 +1277,15 @@ class OpenAICompatibleAgentClient:
             if remaining <= 0:
                 raise primary_error
             try:
-                content = self.fallback_client.complete(messages, trace_id=trace_id, timeout_seconds=remaining)
+                if on_content_progress is not None and isinstance(self.fallback_client, OpenAICompatibleAgentClient):
+                    content = self.fallback_client.complete(
+                        messages,
+                        trace_id=trace_id,
+                        timeout_seconds=remaining,
+                        on_content_progress=on_content_progress,
+                    )
+                else:
+                    content = self.fallback_client.complete(messages, trace_id=trace_id, timeout_seconds=remaining)
                 _remaining_response_seconds(deadline, self.monotonic_fn)
                 return LLMCompletionText(content, {
                     "schema_version": 1, "call_id": diagnostics["call_id"], "route": "fallback",
@@ -1298,6 +1316,7 @@ class OpenAICompatibleAgentClient:
         use_fallback: bool = True,
         thinking_mode_override: str | None = None,
         reasoning_effort_override: str | None = None,
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> str:
         """在启动重试循环前应用提供方背压。
 
@@ -1340,7 +1359,8 @@ class OpenAICompatibleAgentClient:
                                              reserve_retry_time=reserve_retry_time,
                                              use_fallback=use_fallback,
                                              thinking_mode_override=thinking_mode_override,
-                                             reasoning_effort_override=reasoning_effort_override)
+                                             reasoning_effort_override=reasoning_effort_override,
+                                             on_content_progress=on_content_progress)
         finally:
             with self._concurrency_metrics_lock:
                 self._active_provider_requests -= 1
@@ -1424,6 +1444,7 @@ class OpenAICompatibleAgentClient:
         ttft_deadline: float | None,
         attempt_deadline: float,
         attempt_diagnostics: dict[str, Any],
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> Any:
         """流式读取并解析 SSE 或向后兼容的非流式 JSON 响应，支持首字到达后放宽截止时间。
 
@@ -1469,12 +1490,22 @@ class OpenAICompatibleAgentClient:
             if proxy is not None:
                 proxy.set_deadline(attempt_deadline)
 
+        last_reported_content_len = 0
+
         def consume_sse_bytes(data: bytes, *, eof: bool) -> None:
+            nonlocal last_reported_content_len
             assert sse_parser is not None and assembler is not None
             for event_type, event_data in sse_parser.feed(data, eof=eof):
                 assembler.feed_event(event_type, event_data)
                 if assembler.first_token_received:
                     mark_first_token()
+                if on_content_progress is not None and assembler.partial_content_length > last_reported_content_len:
+                    last_reported_content_len = assembler.partial_content_length
+                    try:
+                        on_content_progress(assembler.current_content_text())
+                    except Exception:
+                        # 投机预热回调异常必须与主传输隔离，不能中断正常模型收包。
+                        pass
 
         def flush_stream_diagnostics() -> None:
             if assembler is None:
@@ -1589,6 +1620,7 @@ class OpenAICompatibleAgentClient:
         use_fallback: bool = True,
         thinking_mode_override: str | None = None,
         reasoning_effort_override: str | None = None,
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> str:
         """在同一总超时和次数预算内重试传输失败，支持 TTFT 首字超时快速熔断切备用。"""
         effective_config = self._effective_config(
@@ -1675,6 +1707,7 @@ class OpenAICompatibleAgentClient:
                         ttft_deadline=ttft_deadline,
                         attempt_deadline=attempt_deadline,
                         attempt_diagnostics=attempt_diagnostics,
+                        on_content_progress=on_content_progress,
                     )
                     attempt_diagnostics["body_complete"] = True
                     attempt_diagnostics.update(_response_diagnostics(

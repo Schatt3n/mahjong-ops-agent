@@ -11,6 +11,7 @@ from ..customer_visible_contract import CUSTOMER_EXECUTION_FAILURE_REPLY
 from ..models import AgentAction, StateTransition, ToolResult, UserMessage
 from ..progress import ProgressMonitor, build_progress_hint
 from ..runtime_components import TurnBudgets
+from ..speculative_prefetch import activate_step_speculative_session
 from .action_service import ActionProcessor
 from .context_service import ContextLifecycleManager
 from .contracts import LoopStepOutcome
@@ -86,99 +87,112 @@ class AgentLoopStepService:
         )
         if self.action_processor.run_is_stale(message, run_version):
             return self._superseded(message, trace_id=trace_id, run_id=run_id, run_version=run_version)
-        model_step = self.action_processor.call_agent_action(
-            message,
-            trace_id=trace_id,
-            built_messages=built.messages,
-            step_index=step_index,
-            budget=budgets.agent,
-            run_id=run_id,
-            run_version=run_version,
-            turn_tool_evidence=turn_tool_evidence,
-            previous_step_tool_results=pending_tool_results,
-            allow_checkpoint_recovery=allow_checkpoint_recovery,
-            checkpoint_recovery=checkpoint_recovery,
-        )
-        # 在途网络请求可以自然返回，但旧计划不能越过这一安全边界执行。
-        if self.action_processor.run_is_stale(message, run_version):
-            return self._superseded(message, trace_id=trace_id, run_id=run_id, run_version=run_version, action=model_step.action)
-        if model_step.planner_recovery_reason:
-            return LoopStepOutcome(summary_transition=summary_transition, planner_recovery_reason=model_step.planner_recovery_reason)
-        if model_step.stop_loop:
-            return LoopStepOutcome(
-                summary_transition=summary_transition,
-                final_reply=model_step.final_reply or "",
-                stop_loop=True,
-            )
-        action = model_step.action
-        if action is None:
-            return LoopStepOutcome(
-                summary_transition=summary_transition,
-                final_reply=CUSTOMER_EXECUTION_FAILURE_REPLY,
-                stop_loop=True,
-            )
-        if model_step.errors:
-            return self._handle_contract_error(
-                action=action,
-                raw_response=model_step.raw_response,
-                errors=model_step.errors,
-                message=message,
-                trace_id=trace_id,
-                run_id=run_id,
-                run_version=run_version,
-                step_index=step_index,
-                summary_transition=summary_transition,
-                progress_monitor=progress_monitor,
-            )
-
-        self.action_processor.trace_action_plan(
-            action,
-            trace_id=trace_id,
-            step_index=step_index,
-            previous_tool_result_count=len(turn_tool_evidence),
-        )
-        if private_loop:
-            self_assessment = self.progress_guard.handle_self_assessment(
-                action,
-                message=message,
-                trace_id=trace_id,
-                run_id=run_id,
-                run_version=run_version,
-                step_index=step_index,
-            )
-            if self_assessment is not None and self_assessment.stop_loop:
-                return LoopStepOutcome(
-                    action=action,
-                    summary_transition=summary_transition,
-                    final_reply=self_assessment.final_reply,
-                    stop_loop=True,
-                    runtime_status=self_assessment.runtime_status,
-                )
-        # 责任由真实工具结果产生，与本轮来自群聊还是私聊无关；群业务不能跳过失败闭环。
-        continuation = blocking_continuation(action, turn_tool_evidence)
-        if continuation is not None:
-            return self._handle_continuation_rejection(
-                action=action,
-                continuation=continuation,
-                message=message,
-                trace_id=trace_id,
-                run_id=run_id,
-                run_version=run_version,
-                step_index=step_index,
-                summary_transition=summary_transition,
-                progress_monitor=progress_monitor,
-            )
-        processed = self.action_processor.process_action(
-            action,
+        review_preparer = self.action_processor.build_speculative_review_preparer(
             message=message,
             trace_id=trace_id,
             context_payload=built.payload,
-            previous_pending_tool_results=turn_tool_evidence,
-            step_index=step_index,
-            budgets=budgets,
-            run_id=run_id,
-            run_version=run_version,
+            review_budget=budgets.review,
         )
+        with activate_step_speculative_session(
+            store=self.action_processor.store,
+            trace_id=trace_id,
+            sender_id=message.sender_id,
+            review_preparer=review_preparer,
+            is_stale_fn=lambda: self.action_processor.run_is_stale(message, run_version),
+        ):
+            model_step = self.action_processor.call_agent_action(
+                message,
+                trace_id=trace_id,
+                built_messages=built.messages,
+                step_index=step_index,
+                budget=budgets.agent,
+                run_id=run_id,
+                run_version=run_version,
+                turn_tool_evidence=turn_tool_evidence,
+                previous_step_tool_results=pending_tool_results,
+                allow_checkpoint_recovery=allow_checkpoint_recovery,
+                checkpoint_recovery=checkpoint_recovery,
+            )
+            # 在途网络请求可以自然返回，但旧计划不能越过这一安全边界执行。
+            if self.action_processor.run_is_stale(message, run_version):
+                return self._superseded(message, trace_id=trace_id, run_id=run_id, run_version=run_version, action=model_step.action)
+            if model_step.planner_recovery_reason:
+                return LoopStepOutcome(summary_transition=summary_transition, planner_recovery_reason=model_step.planner_recovery_reason)
+            if model_step.stop_loop:
+                return LoopStepOutcome(
+                    summary_transition=summary_transition,
+                    final_reply=model_step.final_reply or "",
+                    stop_loop=True,
+                )
+            action = model_step.action
+            if action is None:
+                return LoopStepOutcome(
+                    summary_transition=summary_transition,
+                    final_reply=CUSTOMER_EXECUTION_FAILURE_REPLY,
+                    stop_loop=True,
+                )
+            if model_step.errors:
+                return self._handle_contract_error(
+                    action=action,
+                    raw_response=model_step.raw_response,
+                    errors=model_step.errors,
+                    message=message,
+                    trace_id=trace_id,
+                    run_id=run_id,
+                    run_version=run_version,
+                    step_index=step_index,
+                    summary_transition=summary_transition,
+                    progress_monitor=progress_monitor,
+                )
+
+            self.action_processor.trace_action_plan(
+                action,
+                trace_id=trace_id,
+                step_index=step_index,
+                previous_tool_result_count=len(turn_tool_evidence),
+            )
+            if private_loop:
+                self_assessment = self.progress_guard.handle_self_assessment(
+                    action,
+                    message=message,
+                    trace_id=trace_id,
+                    run_id=run_id,
+                    run_version=run_version,
+                    step_index=step_index,
+                )
+                if self_assessment is not None and self_assessment.stop_loop:
+                    return LoopStepOutcome(
+                        action=action,
+                        summary_transition=summary_transition,
+                        final_reply=self_assessment.final_reply,
+                        stop_loop=True,
+                        runtime_status=self_assessment.runtime_status,
+                    )
+            # 责任由真实工具结果产生，与本轮来自群聊还是私聊无关；群业务不能跳过失败闭环。
+            continuation = blocking_continuation(action, turn_tool_evidence)
+            if continuation is not None:
+                return self._handle_continuation_rejection(
+                    action=action,
+                    continuation=continuation,
+                    message=message,
+                    trace_id=trace_id,
+                    run_id=run_id,
+                    run_version=run_version,
+                    step_index=step_index,
+                    summary_transition=summary_transition,
+                    progress_monitor=progress_monitor,
+                )
+            processed = self.action_processor.process_action(
+                action,
+                message=message,
+                trace_id=trace_id,
+                context_payload=built.payload,
+                previous_pending_tool_results=turn_tool_evidence,
+                step_index=step_index,
+                budgets=budgets,
+                run_id=run_id,
+                run_version=run_version,
+            )
         if self.action_processor.run_is_stale(message, run_version):
             return self._superseded(message, trace_id=trace_id, run_id=run_id, run_version=run_version,
                                     action=processed.action, tool_results=processed.tool_results)
