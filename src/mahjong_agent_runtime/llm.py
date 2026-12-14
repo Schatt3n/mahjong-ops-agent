@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import hashlib
 import hmac
@@ -24,10 +25,21 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import date
 from socket import EAI_AGAIN, SocketIO, gaierror
-from typing import Any, Iterator, Protocol
+from typing import Any, Callable, Iterator, Protocol
 
-from .responses_api import parse_responses_output, responses_content_matches
+from .responses_api import (
+    ResponsesStreamAssembler,
+    ResponsesStreamError,
+    parse_responses_output,
+    responses_content_matches,
+)
 from .token_estimation import estimate_tokens
+
+
+DEFAULT_FALLBACK_FIRST_TOKEN_TIMEOUT_SECONDS = 8.0
+_STREAM_OPTIONS_UNSUPPORTED_PROVIDERS = frozenset({"zai", "glm", "bigmodel"})
+_NON_RETRYABLE_STREAM_ERROR_CODES = frozenset({400, 401, 403, 404, 422})
+_SSE_SNIFF_PREFIXES = (b"data:", b"event:", b"id:", b"retry:", b":", b"data\n", b"data\r")
 
 
 RETRYABLE_HTTP_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
@@ -161,6 +173,16 @@ class ExternalCallBudgetExhausted(RuntimeError):
         }
 
 
+class _SSEUpstreamError(RuntimeError):
+    """表示 HTTP 200 SSE 流建立后由上游在事件帧内推送的错误，不把半截输出当作响应。"""
+
+    def __init__(self, message: str, *, status_code: int | None = None, retryable: bool = True) -> None:
+        """保留可重试性与可选状态码，供失败归因与重试/切备用决策使用。"""
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
+
+
 def completion_diagnostics(value: Any) -> dict[str, Any]:
     """读取本次返回值或异常的独立诊断快照；普通字符串及无诊断异常返回空字典。"""
     diagnostics = getattr(value, "_completion_diagnostics", None)
@@ -190,6 +212,8 @@ def _eval_failure_reason(exc: Exception, phase: str) -> str:
     """根据 HTTP 边界及原异常类型判因，避免从耗时、异常文本或状态码推断具体提供方。"""
     if isinstance(exc, urllib.error.HTTPError):
         return "retryable_http_status" if exc.code in _EVAL_RETRYABLE_HTTP_STATUS else "other_http_status"
+    if isinstance(exc, (_SSEUpstreamError, ResponsesStreamError)):
+        return "retryable_http_status" if exc.retryable else "other_http_status"
     error = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     if isinstance(error, TimeoutError):
         return {
@@ -516,10 +540,13 @@ class AgentLLMConfig:
     thinking_mode: str = "disabled"
     reasoning_effort: str | None = None
     attempt_timeout_seconds: float | None = None
+    first_token_timeout_seconds: float | None = None
+    stream: bool = True
+    stream_include_usage: bool | None = None
     api_protocol: str = "chat_completions"
 
     def __post_init__(self) -> None:
-        """限制客户端发出的请求格式、推理选项及传输预算。"""
+        """限制客户端发出的请求格式、推理选项、流式参数及传输预算。"""
         if self.provider == "opencode_go" and self.base_url.rstrip("/") not in {OPENCODE_GO_BASE_URL, _OPENCODE_GO_LEGACY_BASE_URL}:
             raise ValueError("OpenCode Go credentials require the official Go endpoint")
         if self.api_protocol not in {"chat_completions", "responses"}:
@@ -530,6 +557,10 @@ class AgentLLMConfig:
             raise ValueError("thinking_mode must be enabled or disabled")
         if self.reasoning_effort is not None and self.reasoning_effort not in ("low", "high", "max"):
             raise ValueError("reasoning_effort must be None, low, high or max")
+        if not isinstance(self.stream, bool):
+            raise ValueError("stream must be a boolean")
+        if self.stream_include_usage is not None and not isinstance(self.stream_include_usage, bool):
+            raise ValueError("stream_include_usage must be None or a boolean")
         if self.attempt_timeout_seconds is not None and (
             isinstance(self.attempt_timeout_seconds, bool)
             or not isinstance(self.attempt_timeout_seconds, (int, float))
@@ -537,6 +568,13 @@ class AgentLLMConfig:
             or self.attempt_timeout_seconds <= 0
         ):
             raise ValueError("attempt_timeout_seconds must be None or a finite positive number")
+        if self.first_token_timeout_seconds is not None and (
+            isinstance(self.first_token_timeout_seconds, bool)
+            or not isinstance(self.first_token_timeout_seconds, (int, float))
+            or not math.isfinite(self.first_token_timeout_seconds)
+            or self.first_token_timeout_seconds <= 0
+        ):
+            raise ValueError("first_token_timeout_seconds must be None or a finite positive number")
 
     @classmethod
     def from_env(cls) -> "AgentLLMConfig | None":
@@ -566,6 +604,9 @@ class AgentLLMConfig:
             thinking_mode=os.getenv("MAHJONG_LLM_THINKING_MODE", "disabled"),
             reasoning_effort=os.getenv("MAHJONG_LLM_REASONING_EFFORT"),
             attempt_timeout_seconds=optional_positive_env_float("MAHJONG_LLM_ATTEMPT_TIMEOUT_SECONDS"),
+            first_token_timeout_seconds=optional_positive_env_float("MAHJONG_LLM_FIRST_TOKEN_TIMEOUT_SECONDS"),
+            stream=strict_env_bool("MAHJONG_LLM_STREAM", True),
+            stream_include_usage=optional_env_bool("MAHJONG_LLM_STREAM_INCLUDE_USAGE"),
             api_protocol=os.getenv("MAHJONG_LLM_API_PROTOCOL", "chat_completions"),
         )
 
@@ -584,6 +625,19 @@ class AgentLLMConfig:
             diagnostics["api_protocol"] = self.api_protocol
         return diagnostics
 
+    def _should_send_stream_include_usage(self) -> bool:
+        """按协议和供应商决定是否附带 ``stream_options.include_usage``。
+
+        Responses 流在 ``response.completed`` 事件内原生携带用量且不接受 ``stream_options``；
+        智谱 GLM / Z.ai 原生流末尾自带 ``usage``，部分兼容网关会拒绝未知 ``stream_options``，
+        其余 OpenAI / DeepSeek / 火山方舟 / OpenCode Go 等默认开启以保留完整用量诊断。
+        """
+        if not self.stream or self.api_protocol != "chat_completions":
+            return False
+        if self.stream_include_usage is not None:
+            return self.stream_include_usage
+        return self.provider not in _STREAM_OPTIONS_UNSUPPORTED_PROVIDERS
+
     def _request_payload(self, messages: list[dict[str, str]]) -> tuple[str, dict[str, Any]]:
         """按供应商和协议构造请求，保留 Runtime 的消息角色和顺序。"""
         base_url = self.base_url.rstrip("/")
@@ -594,6 +648,8 @@ class AgentLLMConfig:
                 "max_output_tokens": self.max_tokens,
                 "store": False,
             }
+            if self.stream:
+                payload["stream"] = True
             if self.response_format:
                 payload["text"] = {"format": {"type": self.response_format}}
             if self.thinking_mode == "enabled" and self.reasoning_effort is not None:
@@ -608,6 +664,10 @@ class AgentLLMConfig:
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         }
+        if self.stream:
+            payload["stream"] = True
+            if self._should_send_stream_include_usage():
+                payload["stream_options"] = {"include_usage": True}
         if self.response_format:
             payload["response_format"] = {"type": self.response_format}
         if self.provider in {"deepseek", "opencode_go"}:
@@ -643,6 +703,10 @@ class _DeadlineSocket:
         self._deadline = deadline
         self._monotonic_fn = monotonic_fn
 
+    def set_deadline(self, deadline: float) -> None:
+        """在收到首个实质生成 token 后将读取期限切换为整包截止时间，不突破总预算。"""
+        self._deadline = deadline
+
     def recv_into(self, *args: Any, **kwargs: Any) -> int:
         """每次实际接收前收紧 socket 等待时间，并拒绝超时后才到达的数据。"""
         self._socket.settimeout(_remaining_response_seconds(self._deadline, self._monotonic_fn))
@@ -653,6 +717,282 @@ class _DeadlineSocket:
     def __getattr__(self, name: str) -> Any:
         """委托关闭及 _decref_socketios 等原协议，避免代理延长底层连接生命周期。"""
         return getattr(self._socket, name)
+
+
+class _SSEEventParser:
+    """增量解码 UTF-8 字节流并按 WHATWG Server-Sent Events 规范切分事件帧。
+
+    跨 TCP 分片的多字节中文字符和 ``\\r\\n`` 折行均在缓冲器内严格对齐；未遇到事件空行前
+    就发生 EOF 的半截 JSON 行不会被误当作完整事件派发，交由上层按截断流处理。
+    """
+
+    def __init__(self) -> None:
+        """初始化增量 UTF-8 解码器与单次响应独立的事件行缓冲。"""
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+        self._stripped_bom = False
+        self._buffer = ""
+        self._event_type: str | None = None
+        self._data_lines: list[str] = []
+
+    def feed(self, chunk: bytes, *, eof: bool = False) -> list[tuple[str | None, str]]:
+        """喂入新到达的字节块，返回本次已完成边界的所有 ``(event_type, data)`` 事件。"""
+        try:
+            text = self._decoder.decode(chunk, final=eof)
+        except UnicodeDecodeError as exc:
+            if eof:
+                # 连接在多字节 UTF-8 字符中间提前断开，属于不完整响应体而非业务 JSON 格式错误。
+                raise IncompleteRead(b"", 1) from exc
+            raise
+        if not self._stripped_bom and (text or eof):
+            if text.startswith("\ufeff"):
+                text = text[1:]
+            if text or eof:
+                self._stripped_bom = True
+        self._buffer += text
+        lines, self._buffer = self._extract_lines(self._buffer, eof=eof)
+        events: list[tuple[str | None, str]] = []
+        for line in lines:
+            self._consume_line(line, events)
+        if eof and self._data_lines:
+            # 仅容忍末尾 data: [DONE] 省略最后一个空行；未闭合的 JSON 帧保持截断语义。
+            trailing = "\n".join(self._data_lines)
+            if trailing.strip() == "[DONE]":
+                events.append((self._event_type, trailing))
+            self._event_type = None
+            self._data_lines.clear()
+        return events
+
+    @staticmethod
+    def _extract_lines(buffer: str, *, eof: bool) -> tuple[list[str], str]:
+        """按 ``\\r\\n``、``\\n`` 或独立 ``\\r`` 提取完整行，避免跨分片把 ``\\r\\n`` 拆成两行。"""
+        if not buffer:
+            return [], ""
+        pending_cr = ""
+        work = buffer
+        if not eof and work.endswith("\r"):
+            pending_cr = "\r"
+            work = work[:-1]
+        lines: list[str] = []
+        start = 0
+        index = 0
+        length = len(work)
+        while index < length:
+            ch = work[index]
+            if ch == "\r":
+                lines.append(work[start:index])
+                if index + 1 < length and work[index + 1] == "\n":
+                    index += 2
+                else:
+                    index += 1
+                start = index
+            elif ch == "\n":
+                lines.append(work[start:index])
+                index += 1
+                start = index
+            else:
+                index += 1
+        remainder = work[start:] + pending_cr
+        if eof and remainder:
+            lines.append(remainder)
+            remainder = ""
+        return lines, remainder
+
+    def _consume_line(self, line: str, events: list[tuple[str | None, str]]) -> None:
+        """消费单行 SSE 文本，忽略 ``:`` 开头的心跳注释行并在空行处派发累积事件。"""
+        if line == "":
+            if self._data_lines:
+                events.append((self._event_type, "\n".join(self._data_lines)))
+                self._data_lines.clear()
+            self._event_type = None
+            return
+        if line.startswith(":"):
+            return
+        if ":" in line:
+            field_name, _, value = line.partition(":")
+            if value.startswith(" "):
+                value = value[1:]
+        else:
+            field_name, value = line, ""
+        if field_name == "data":
+            self._data_lines.append(value)
+        elif field_name == "event":
+            self._event_type = value
+
+
+@dataclass(slots=True)
+class _ChatCompletionsStreamAssembler:
+    """按 OpenAI 兼容 Chat Completions SSE 协议拼包，严格分离推理增量与正文增量。
+
+    必须收到 ``data: [DONE]`` 终止帧才视为流完整结束；末尾 ``choices: []`` 的独立 ``usage``
+    帧会保留先前累积的候选与 ``finish_reason``，最终输出与非流式响应等价的字典结构。
+    """
+
+    event_count: int = 0
+    first_token_received: bool = False
+    partial_content_length: int = 0
+    partial_reasoning_length: int = 0
+    stream_stage: str = "waiting_first_token"
+    response_id: str | None = None
+    returned_model: str | None = None
+    finish_reason: str | None = None
+    _latest_usage: dict[str, Any] | None = None
+    _choice_indices: set[int] = field(default_factory=set)
+    _content_parts: list[str] = field(default_factory=list)
+    _saw_content_str: bool = False
+    _saw_content_key: bool = False
+    _saw_content_non_str: Any = None
+    _reasoning_content_parts: list[str] = field(default_factory=list)
+    _saw_reasoning_content_str: bool = False
+    _reasoning_parts: list[str] = field(default_factory=list)
+    _saw_reasoning_str: bool = False
+    _done_received: bool = False
+
+    def feed_event(self, _event_type: str | None, data: str) -> None:
+        """处理单条 Chat Completions SSE ``data`` 载荷，更新首字标记与脱敏长度计数。"""
+        stripped = data.strip()
+        if not stripped:
+            return
+        if stripped == "[DONE]":
+            self._done_received = True
+            return
+        payload = json.loads(data)
+        if not isinstance(payload, dict):
+            raise ValueError("Chat Completions SSE data frame must be a JSON object")
+        if "error" in payload and payload["error"] is not None and not payload.get("choices"):
+            err = payload["error"]
+            code = err.get("code") if isinstance(err, dict) else None
+            status_code = code if type(code) is int else None
+            msg = err.get("message") if isinstance(err, dict) and isinstance(err.get("message"), str) else "SSE stream upstream error"
+            retryable = status_code not in _NON_RETRYABLE_STREAM_ERROR_CODES
+            raise _SSEUpstreamError(msg, status_code=status_code, retryable=retryable)
+
+        self.event_count += 1
+        if isinstance(payload.get("id"), str) and payload["id"]:
+            self.response_id = payload["id"]
+        if isinstance(payload.get("model"), str) and payload["model"]:
+            self.returned_model = payload["model"]
+        if isinstance(payload.get("usage"), dict):
+            self._latest_usage = payload["usage"]
+
+        choices = payload.get("choices")
+        if not isinstance(choices, list):
+            return
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            raw_index = choice.get("index")
+            index = raw_index if type(raw_index) is int and raw_index >= 0 else 0
+            self._choice_indices.add(index)
+            if index != 0:
+                continue
+            reason = choice.get("finish_reason")
+            if isinstance(reason, str) and reason:
+                self.finish_reason = reason
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                delta = choice.get("message") if isinstance(choice.get("message"), dict) else None
+            if not isinstance(delta, dict):
+                continue
+
+            if isinstance(delta.get("reasoning_content"), str):
+                self._saw_reasoning_content_str = True
+                piece = delta["reasoning_content"]
+                if piece:
+                    self._reasoning_content_parts.append(piece)
+                    self.partial_reasoning_length += len(piece)
+                    self.first_token_received = True
+                    if self.stream_stage == "waiting_first_token":
+                        self.stream_stage = "streaming_reasoning"
+
+            if isinstance(delta.get("reasoning"), str):
+                self._saw_reasoning_str = True
+                piece = delta["reasoning"]
+                if piece:
+                    self._reasoning_parts.append(piece)
+                    self.partial_reasoning_length += len(piece)
+                    self.first_token_received = True
+                    if self.stream_stage == "waiting_first_token":
+                        self.stream_stage = "streaming_reasoning"
+
+            if "content" in delta:
+                self._saw_content_key = True
+                content_val = delta["content"]
+                if isinstance(content_val, str):
+                    self._saw_content_str = True
+                    if content_val:
+                        self._content_parts.append(content_val)
+                        self.partial_content_length += len(content_val)
+                        self.first_token_received = True
+                        self.stream_stage = "streaming_content"
+                elif not self._saw_content_str:
+                    self._saw_content_non_str = content_val
+
+    def current_content_text(self) -> str:
+        """返回截至当前帧已收到的可见正文拼接前缀（严格不含任何推理字段）。"""
+        return "".join(self._content_parts)
+
+    def finalize(self) -> dict[str, Any]:
+        """确认收到 ``[DONE]`` 终止帧并构造完整响应字典；半截断流抛出 ``IncompleteRead``。"""
+        if not self._done_received:
+            raise IncompleteRead(b"", 1)
+        self.stream_stage = "completed"
+        message: dict[str, Any] = {"role": "assistant"}
+        if self._saw_content_str:
+            message["content"] = "".join(self._content_parts)
+        elif self._saw_content_key:
+            message["content"] = self._saw_content_non_str
+        if self._saw_reasoning_content_str:
+            message["reasoning_content"] = "".join(self._reasoning_content_parts)
+        if self._saw_reasoning_str:
+            message["reasoning"] = "".join(self._reasoning_parts)
+
+        choices_out: list[dict[str, Any]] = []
+        if self._choice_indices:
+            choices_out.append({
+                "index": 0,
+                "finish_reason": self.finish_reason,
+                "message": message,
+            })
+            for extra_index in sorted(self._choice_indices - {0}):
+                choices_out.append({"index": extra_index})
+
+        synthesized: dict[str, Any] = {"choices": choices_out}
+        if self.response_id is not None:
+            synthesized["id"] = self.response_id
+        if self.returned_model is not None:
+            synthesized["model"] = self.returned_model
+        if self._latest_usage is not None:
+            synthesized["usage"] = self._latest_usage
+        return synthesized
+
+
+def _response_content_type(response: Any) -> str:
+    """提取小写响应 Content-Type，兼容无 headers 属性的轻量单测响应替身。"""
+    headers = getattr(response, "headers", None)
+    if headers is None or not callable(getattr(headers, "get", None)):
+        return ""
+    raw = headers.get("Content-Type") or headers.get("content-type") or ""
+    return raw.lower() if isinstance(raw, str) else ""
+
+
+def _sniff_wire_mode(buffer: bytes, *, eof: bool) -> str | None:
+    """在响应头未声明类型时区分 SSE 帧与离线测试桩返回的非流式整包 JSON。
+
+    返回 ``"sse"``、``"json"`` 或 ``None``（分片过短尚不足以排除 SSE 前缀且未到 EOF）。
+    """
+    trimmed = buffer
+    if trimmed.startswith(b"\xef\xbb\xbf"):
+        trimmed = trimmed[3:]
+    trimmed = trimmed.lstrip(b" \t\r\n")
+    if not trimmed:
+        return "json" if eof else None
+    if trimmed.startswith((b"{", b"[")):
+        return "json"
+    if any(trimmed.startswith(prefix) for prefix in _SSE_SNIFF_PREFIXES):
+        return "sse"
+    if not eof and len(trimmed) < 6 and any(prefix.startswith(trimmed) for prefix in _SSE_SNIFF_PREFIXES):
+        return None
+    return "json"
 
 
 class DailyTokenLedger:
@@ -826,6 +1166,7 @@ class OpenAICompatibleAgentClient:
         reserve_retry_time: bool = True,
         thinking_mode_override: str | None = None,
         reasoning_effort_override: str | None = None,
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> str:
         """发起有界调用。由上游单独预留重投窗口时，HTTP 首请求可以使用整个当前时段。"""
         return self._complete(
@@ -833,12 +1174,14 @@ class OpenAICompatibleAgentClient:
             attempts=max(1, self.config.retry_attempts), reserve_retry_time=reserve_retry_time,
             thinking_mode_override=thinking_mode_override,
             reasoning_effort_override=reasoning_effort_override,
+            on_content_progress=on_content_progress,
         )
 
     def complete_once(
         self, messages: list[dict[str, str]], *, trace_id: str, timeout_seconds: float,
         thinking_mode_override: str | None = None,
         reasoning_effort_override: str | None = None,
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> str:
         """给已经预留时限的恢复调用一次完整的主路由网络尝试，共用并发和凭证约束。"""
         return self._complete(
@@ -846,6 +1189,7 @@ class OpenAICompatibleAgentClient:
             use_fallback=False,
             thinking_mode_override=thinking_mode_override,
             reasoning_effort_override=reasoning_effort_override,
+            on_content_progress=on_content_progress,
         )
 
     def _effective_config(
@@ -871,6 +1215,7 @@ class OpenAICompatibleAgentClient:
         use_fallback: bool = True, reserve_retry_time: bool = True,
         thinking_mode_override: str | None = None,
         reasoning_effort_override: str | None = None,
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> str:
         """在已选路由策略下保留相同的调用级预算、并发门禁和诊断合同。"""
         started = time.perf_counter()
@@ -915,8 +1260,10 @@ class OpenAICompatibleAgentClient:
                 diagnostics=diagnostics,
                 attempts=attempts,
                 reserve_retry_time=reserve_retry_time,
+                use_fallback=use_fallback,
                 thinking_mode_override=thinking_mode_override,
                 reasoning_effort_override=reasoning_effort_override,
+                on_content_progress=on_content_progress,
             )
             diagnostics["total_elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
             return LLMCompletionText(content, diagnostics)
@@ -930,7 +1277,15 @@ class OpenAICompatibleAgentClient:
             if remaining <= 0:
                 raise primary_error
             try:
-                content = self.fallback_client.complete(messages, trace_id=trace_id, timeout_seconds=remaining)
+                if on_content_progress is not None and isinstance(self.fallback_client, OpenAICompatibleAgentClient):
+                    content = self.fallback_client.complete(
+                        messages,
+                        trace_id=trace_id,
+                        timeout_seconds=remaining,
+                        on_content_progress=on_content_progress,
+                    )
+                else:
+                    content = self.fallback_client.complete(messages, trace_id=trace_id, timeout_seconds=remaining)
                 _remaining_response_seconds(deadline, self.monotonic_fn)
                 return LLMCompletionText(content, {
                     "schema_version": 1, "call_id": diagnostics["call_id"], "route": "fallback",
@@ -958,8 +1313,10 @@ class OpenAICompatibleAgentClient:
         diagnostics: dict[str, Any],
         attempts: int,
         reserve_retry_time: bool,
+        use_fallback: bool = True,
         thinking_mode_override: str | None = None,
         reasoning_effort_override: str | None = None,
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> str:
         """在启动重试循环前应用提供方背压。
 
@@ -1000,8 +1357,10 @@ class OpenAICompatibleAgentClient:
             return self._complete_with_retry(messages, trace_id=trace_id, deadline=deadline,
                                              diagnostics=diagnostics, attempts=attempts,
                                              reserve_retry_time=reserve_retry_time,
+                                             use_fallback=use_fallback,
                                              thinking_mode_override=thinking_mode_override,
-                                             reasoning_effort_override=reasoning_effort_override)
+                                             reasoning_effort_override=reasoning_effort_override,
+                                             on_content_progress=on_content_progress)
         finally:
             with self._concurrency_metrics_lock:
                 self._active_provider_requests -= 1
@@ -1076,6 +1435,179 @@ class OpenAICompatibleAgentClient:
             if socket_io is not None and socket_io._sock is proxy:
                 socket_io._sock = original_socket
 
+    def _read_and_parse_response(
+        self,
+        response: Any,
+        *,
+        api_protocol: str,
+        attempt_started_monotonic: float,
+        ttft_deadline: float | None,
+        attempt_deadline: float,
+        attempt_diagnostics: dict[str, Any],
+        on_content_progress: Callable[[str], None] | None = None,
+    ) -> Any:
+        """流式读取并解析 SSE 或向后兼容的非流式 JSON 响应，支持首字到达后放宽截止时间。
+
+        首字到达前，底层 ``_DeadlineSocket`` 受 ``ttft_deadline`` 约束，心跳注释或空握手帧
+        不能延长等待窗口；一旦收到首个非空推理或正文 token，立即切换为 ``attempt_deadline``，
+        并在失败或超时退出时安全记录已生成长度与阶段诊断（绝不保存推理或正文原文）。
+        """
+        actual = response.fp if isinstance(response, urllib.error.HTTPError) else response
+        socket_io = proxy = original_socket = None
+        active_deadline = ttft_deadline if ttft_deadline is not None else attempt_deadline
+        _remaining_response_seconds(active_deadline, self.monotonic_fn)
+        if isinstance(actual, HTTPResponse) and actual.fp is not None:
+            socket_io = getattr(actual.fp, "raw", None)
+            if not isinstance(socket_io, SocketIO) or getattr(socket_io, "_sock", None) is None:
+                raise RuntimeError("HTTPResponse has no deadline-capable SocketIO")
+            original_socket = socket_io._sock
+            proxy = _DeadlineSocket(original_socket, active_deadline, self.monotonic_fn)
+            socket_io._sock = proxy
+
+        content_type = _response_content_type(response)
+        wire_mode: str | None = (
+            "sse" if "text/event-stream" in content_type
+            else "json" if "application/json" in content_type
+            else None
+        )
+        sse_parser: _SSEEventParser | None = _SSEEventParser() if wire_mode == "sse" else None
+        assembler: _ChatCompletionsStreamAssembler | ResponsesStreamAssembler | None = (
+            (ResponsesStreamAssembler() if api_protocol == "responses" else _ChatCompletionsStreamAssembler())
+            if wire_mode == "sse"
+            else None
+        )
+        first_token_seen = False
+        ttft_ms: float | None = None
+        secrets = (self.config.api_key,)
+
+        def mark_first_token() -> None:
+            nonlocal active_deadline, first_token_seen, ttft_ms
+            if first_token_seen:
+                return
+            first_token_seen = True
+            ttft_ms = round(max(0.0, (self.monotonic_fn() - attempt_started_monotonic) * 1000.0), 3)
+            active_deadline = attempt_deadline
+            if proxy is not None:
+                proxy.set_deadline(attempt_deadline)
+
+        last_reported_content_len = 0
+
+        def consume_sse_bytes(data: bytes, *, eof: bool) -> None:
+            nonlocal last_reported_content_len
+            assert sse_parser is not None and assembler is not None
+            for event_type, event_data in sse_parser.feed(data, eof=eof):
+                assembler.feed_event(event_type, event_data)
+                if assembler.first_token_received:
+                    mark_first_token()
+                if on_content_progress is not None and assembler.partial_content_length > last_reported_content_len:
+                    last_reported_content_len = assembler.partial_content_length
+                    try:
+                        on_content_progress(assembler.current_content_text())
+                    except Exception:
+                        # 投机预热回调异常必须与主传输隔离，不能中断正常模型收包。
+                        pass
+
+        def flush_stream_diagnostics() -> None:
+            if assembler is None:
+                if ttft_deadline is not None:
+                    attempt_diagnostics["first_token_received"] = first_token_seen
+                    if ttft_ms is not None:
+                        attempt_diagnostics["ttft_ms"] = ttft_ms
+                return
+            attempt_diagnostics["streamed"] = True
+            attempt_diagnostics["first_token_received"] = first_token_seen
+            attempt_diagnostics["ttft_ms"] = ttft_ms
+            attempt_diagnostics["stream_stage"] = assembler.stream_stage
+            attempt_diagnostics["sse_event_count"] = assembler.event_count
+            attempt_diagnostics["partial_content_length"] = assembler.partial_content_length
+            attempt_diagnostics["partial_reasoning_length"] = assembler.partial_reasoning_length
+            if assembler.response_id is not None and attempt_diagnostics.get("response_id") is None:
+                attempt_diagnostics["response_id"] = _diagnostic_string(assembler.response_id, secrets=secrets)
+            if assembler.returned_model is not None and attempt_diagnostics.get("returned_model") is None:
+                attempt_diagnostics["returned_model"] = _diagnostic_string(assembler.returned_model, secrets=secrets)
+            finish_reason = getattr(assembler, "finish_reason", None)
+            if finish_reason is not None and attempt_diagnostics.get("finish_reason") is None:
+                attempt_diagnostics["finish_reason"] = _diagnostic_string(finish_reason, secrets=secrets)
+
+        try:
+            read1 = getattr(actual, "read1", None)
+            if not callable(read1):
+                body = actual.read()
+                _remaining_response_seconds(active_deadline, self.monotonic_fn)
+                if wire_mode is None:
+                    wire_mode = _sniff_wire_mode(body, eof=True)
+                if wire_mode == "sse":
+                    sse_parser = _SSEEventParser()
+                    assembler = ResponsesStreamAssembler() if api_protocol == "responses" else _ChatCompletionsStreamAssembler()
+                    consume_sse_bytes(body, eof=True)
+                    _remaining_response_seconds(attempt_deadline, self.monotonic_fn)
+                    return assembler.finalize()
+                if body.strip():
+                    mark_first_token()
+                _remaining_response_seconds(attempt_deadline, self.monotonic_fn)
+                return json.loads(body.decode("utf-8"))
+
+            expected_length = actual.length if isinstance(actual, HTTPResponse) and not actual.chunked else None
+            sniff_buffer = bytearray()
+            json_chunks: list[bytes] = []
+            received = 0
+            while True:
+                _remaining_response_seconds(active_deadline, self.monotonic_fn)
+                chunk = read1(64 * 1024)
+                _remaining_response_seconds(active_deadline, self.monotonic_fn)
+                if not chunk:
+                    break
+                received += len(chunk)
+                if wire_mode is None:
+                    sniff_buffer.extend(chunk)
+                    decided = _sniff_wire_mode(bytes(sniff_buffer), eof=False)
+                    if decided is None:
+                        continue
+                    wire_mode = decided
+                    buffered = bytes(sniff_buffer)
+                    sniff_buffer.clear()
+                    if wire_mode == "sse":
+                        sse_parser = _SSEEventParser()
+                        assembler = ResponsesStreamAssembler() if api_protocol == "responses" else _ChatCompletionsStreamAssembler()
+                        consume_sse_bytes(buffered, eof=False)
+                    else:
+                        json_chunks.append(buffered)
+                        if buffered.strip():
+                            mark_first_token()
+                elif wire_mode == "sse":
+                    consume_sse_bytes(chunk, eof=False)
+                else:
+                    json_chunks.append(chunk)
+                    if not first_token_seen and chunk.strip():
+                        mark_first_token()
+
+            if wire_mode is None:
+                buffered = bytes(sniff_buffer)
+                sniff_buffer.clear()
+                wire_mode = _sniff_wire_mode(buffered, eof=True)
+                if wire_mode == "sse":
+                    sse_parser = _SSEEventParser()
+                    assembler = ResponsesStreamAssembler() if api_protocol == "responses" else _ChatCompletionsStreamAssembler()
+                    consume_sse_bytes(buffered, eof=True)
+                    if expected_length is not None and received < expected_length:
+                        raise IncompleteRead(b"", expected_length - received)
+                    return assembler.finalize()
+                json_chunks.append(buffered)
+                if buffered.strip():
+                    mark_first_token()
+
+            if expected_length is not None and received < expected_length:
+                raise IncompleteRead(b"", expected_length - received)
+
+            if wire_mode == "sse":
+                consume_sse_bytes(b"", eof=True)
+                return assembler.finalize()
+            return json.loads(b"".join(json_chunks).decode("utf-8"))
+        finally:
+            flush_stream_diagnostics()
+            if socket_io is not None and socket_io._sock is proxy:
+                socket_io._sock = original_socket
+
     def _complete_with_retry(
         self,
         messages: list[dict[str, str]],
@@ -1085,10 +1617,12 @@ class OpenAICompatibleAgentClient:
         diagnostics: dict[str, Any],
         attempts: int,
         reserve_retry_time: bool,
+        use_fallback: bool = True,
         thinking_mode_override: str | None = None,
         reasoning_effort_override: str | None = None,
+        on_content_progress: Callable[[str], None] | None = None,
     ) -> str:
-        """在同一总超时和次数预算内重试传输失败，完整返回后不替业务判断重跑模型。"""
+        """在同一总超时和次数预算内重试传输失败，支持 TTFT 首字超时快速熔断切备用。"""
         effective_config = self._effective_config(
             thinking_mode_override=thinking_mode_override,
             reasoning_effort_override=reasoning_effort_override,
@@ -1097,6 +1631,14 @@ class OpenAICompatibleAgentClient:
         api_protocol = effective_config.api_protocol
         diagnostics["request"] = effective_config.request_diagnostics(payload)
         last_error: Exception | None = None
+        fast_fail_to_fallback = bool(use_fallback and self.fallback_client is not None)
+        if effective_config.first_token_timeout_seconds is not None:
+            effective_ttft_cap: float | None = effective_config.first_token_timeout_seconds
+        elif fast_fail_to_fallback and effective_config.stream:
+            # 挂载备用模型且开启流式时，默认启用首字超时保护，避免主路由彻底卡死耗尽总预算。
+            effective_ttft_cap = DEFAULT_FALLBACK_FIRST_TOKEN_TIMEOUT_SECONDS
+        else:
+            effective_ttft_cap = None
         # 常规调用给第二次尝试保留时间。上游已分配重投窗口时，首请求使用整个当前时段；
         # 快速失败且仍有时间则按原配置重试，显式单次超时仍是上限。
         attempt_time_divisor = min(2, attempts) if reserve_retry_time else 1
@@ -1108,6 +1650,8 @@ class OpenAICompatibleAgentClient:
             "Content-Type": "application/json; charset=utf-8",
             "X-Trace-Id": trace_id,
         }
+        if effective_config.stream:
+            headers["Accept"] = "text/event-stream, application/json"
         if self.config.provider == "opencode_go":
             # 按前缀或显式会话生成稳定路由键，提升 KV Cache 命中率且不泄露原始会话或渠道 ID。
             scope = _LLM_CONVERSATION_SCOPE.get()
@@ -1118,39 +1662,54 @@ class OpenAICompatibleAgentClient:
             remaining = deadline - self.monotonic_fn()
             if remaining <= 0:
                 break
-            attempt_deadline = min(deadline, self.monotonic_fn() + attempt_cap)
+            attempt_started_monotonic = self.monotonic_fn()
+            attempt_deadline = min(deadline, attempt_started_monotonic + attempt_cap)
             request = urllib.request.Request(
                 endpoint,
                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 headers=headers,
                 method="POST",
             )
-            attempt_diagnostics = {
+            attempt_diagnostics: dict[str, Any] = {
                 "attempt_id": f"llm_attempt_{uuid.uuid4().hex}", "attempt_index": attempt,
                 "body_complete": False, "response_json_parsed": False,
             }
             diagnostics["attempts"].append(attempt_diagnostics)
             http_started = time.perf_counter()
             phase = "before_request"
+            ttft_deadline: float | None = None
             try:
                 request_timeout = _remaining_response_seconds(attempt_deadline, self.monotonic_fn)
                 # 有效单次预算只收紧，不能因后续尝试构建更快而悄悄扩大。
                 attempt_cap = min(attempt_cap, request_timeout)
                 attempt_diagnostics["timeout_seconds"] = request_timeout
+                if effective_ttft_cap is not None:
+                    initial_timeout = min(request_timeout, effective_ttft_cap)
+                    ttft_deadline = min(attempt_deadline, attempt_started_monotonic + initial_timeout)
+                    attempt_diagnostics["first_token_timeout_seconds"] = initial_timeout
+                else:
+                    initial_timeout = request_timeout
                 self._record_http_metric("http_attempts")
                 if attempt > 1:
                     self._record_http_metric("http_retries")
                 self._observe_request(trace_id, "llm_http_attempt_started", diagnostics, attempt)
                 phase = "response_headers"
-                with self.urlopen(request, timeout=request_timeout) as response:
+                with self.urlopen(request, timeout=initial_timeout) as response:
                     phase = "response_body"
                     attempt_diagnostics.update(_response_diagnostics(
                         {}, response, secrets=(self.config.api_key,), api_protocol=api_protocol,
                     ))
                     attempt_diagnostics.update(body_complete=False, response_json_parsed=False)
-                    body = self._read_response_body(response, deadline=attempt_deadline)
+                    raw = self._read_and_parse_response(
+                        response,
+                        api_protocol=api_protocol,
+                        attempt_started_monotonic=attempt_started_monotonic,
+                        ttft_deadline=ttft_deadline,
+                        attempt_deadline=attempt_deadline,
+                        attempt_diagnostics=attempt_diagnostics,
+                        on_content_progress=on_content_progress,
+                    )
                     attempt_diagnostics["body_complete"] = True
-                    raw = json.loads(body.decode("utf-8"))
                     attempt_diagnostics.update(_response_diagnostics(
                         raw, response, secrets=(self.config.api_key,), api_protocol=api_protocol,
                     ))
@@ -1188,14 +1747,32 @@ class OpenAICompatibleAgentClient:
             except LLMResponseFormatError as exc:
                 attempt_diagnostics["failure_reason"] = _eval_failure_reason(exc, phase)
                 raise
-            # 响应体截断发生在JSON解析前；与既有网络失败共用次数与总超时预算，
-            # 不把不完整文本交给模型动作解析，更不据语义判定结果重试。
-            except (urllib.error.URLError, TimeoutError, IncompleteRead, ConnectionError, json.JSONDecodeError) as exc:
+            except (_SSEUpstreamError, ResponsesStreamError) as exc:
+                safe_msg = _diagnostic_string(str(exc), secrets=(self.config.api_key,)) or "SSE stream error"
                 attempt_diagnostics["error_type"] = type(exc).__name__
                 attempt_diagnostics["failure_reason"] = _eval_failure_reason(exc, phase)
-                if self._record_http_timeout(exc):
+                if exc.status_code is not None:
+                    attempt_diagnostics["stream_error_code"] = exc.status_code
+                last_error = RuntimeError(f"LLM stream error: {safe_msg}")
+                if not exc.retryable:
+                    raise last_error from exc
+            # 响应体截断发生在JSON解析前；与既有网络失败共用次数与总超时预算，
+            # 不把不完整文本交给模型动作解析，更不据语义判定结果重试。
+            except (urllib.error.URLError, TimeoutError, IncompleteRead, ConnectionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                attempt_diagnostics["error_type"] = type(exc).__name__
+                attempt_diagnostics["failure_reason"] = _eval_failure_reason(exc, phase)
+                is_timeout = self._record_http_timeout(exc)
+                if is_timeout:
                     attempt_diagnostics["transport_timeout"] = True
+                    if phase == "response_headers" and ttft_deadline is not None:
+                        attempt_diagnostics.setdefault("first_token_received", False)
+                        attempt_diagnostics.setdefault("stream_stage", "waiting_headers")
+                    if ttft_deadline is not None and not attempt_diagnostics.get("first_token_received", False):
+                        attempt_diagnostics["ttft_timeout_triggered"] = True
                 last_error = RuntimeError(f"LLM request failed: {type(exc).__name__}: {exc}")
+                # 首字未到达超时且存在可用备用模型时，立即熔断跳过主路由后续重试，把剩余总预算留给备用模型。
+                if is_timeout and fast_fail_to_fallback and not attempt_diagnostics.get("first_token_received", False):
+                    raise last_error from exc
             finally:
                 attempt_diagnostics["http_elapsed_ms"] = round((time.perf_counter() - http_started) * 1000, 3)
 
@@ -1338,9 +1915,31 @@ def fallback_client_from_env(primary: AgentLLMConfig | None = None) -> "OpenAICo
         ),
         max_concurrency=max(1, env_int("MAHJONG_LLM_FALLBACK_MAX_CONCURRENCY", 2)),
         attempt_timeout_seconds=optional_positive_env_float("MAHJONG_LLM_FALLBACK_ATTEMPT_TIMEOUT_SECONDS"),
+        first_token_timeout_seconds=optional_positive_env_float("MAHJONG_LLM_FALLBACK_FIRST_TOKEN_TIMEOUT_SECONDS"),
+        stream=strict_env_bool("MAHJONG_LLM_FALLBACK_STREAM", True),
+        stream_include_usage=optional_env_bool("MAHJONG_LLM_FALLBACK_STREAM_INCLUDE_USAGE"),
         api_protocol=auxiliary_api_protocol("MAHJONG_LLM_FALLBACK_API_PROTOCOL", provider, base_url, primary=primary),
     )
     return OpenAICompatibleAgentClient(config=config)
+
+
+def optional_env_bool(name: str) -> bool | None:
+    """读取可选布尔环境变量；未设置返回 None，显式非法值报错以避免静默退回。"""
+    raw = os.getenv(name)
+    if raw is None:
+        return None
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean")
+
+
+def strict_env_bool(name: str, default: bool) -> bool:
+    """读取带默认值的严格布尔环境变量；显式空串或未知枚举直接报错。"""
+    parsed = optional_env_bool(name)
+    return default if parsed is None else parsed
 
 
 def env_int(name: str, default: int) -> int:

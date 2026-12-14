@@ -12,6 +12,11 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 
 from ...models import ToolCall, ToolResult
+from ...speculative_prefetch import (
+    current_speculative_session,
+    external_weather_prefetch_key,
+    external_web_search_prefetch_key,
+)
 from ...stores import AgentStore
 from ..external_info import (
     WeatherProvider,
@@ -119,8 +124,16 @@ def lookup_local_weather(
         )
 
     active_provider = provider or default_weather_provider()
+    spec_session = current_speculative_session() if provider is None else None
     try:
-        weather = active_provider.fetch_weather(location, days=days)
+        hit = False
+        weather: dict[str, Any] = {}
+        if spec_session is not None:
+            hit, weather = spec_session.consume_prefetched_external_result(
+                external_weather_prefetch_key(location, days=days),
+            )
+        if not hit:
+            weather = active_provider.fetch_weather(location, days=days)
     except LookupError as exc:
         return ToolResult(
             name=call.name,
@@ -203,8 +216,16 @@ def search_public_web(
         )
 
     active_provider = provider or default_web_search_provider()
+    spec_session = current_speculative_session() if provider is None else None
     try:
-        items = active_provider.search(query, topic=topic, limit=limit)
+        hit = False
+        items: list[dict[str, str]] = []
+        if spec_session is not None:
+            hit, items = spec_session.consume_prefetched_external_result(
+                external_web_search_prefetch_key(query, topic=topic, limit=limit),
+            )
+        if not hit:
+            items = active_provider.search(query, topic=topic, limit=limit)
     except (HTTPError, URLError, OSError, TimeoutError, ValueError) as exc:
         return ToolResult(
             name=call.name,
