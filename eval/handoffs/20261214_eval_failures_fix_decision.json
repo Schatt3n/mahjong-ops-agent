@@ -1,0 +1,26 @@
+{
+  "decision_id": "20261214_eval_failures_fix_decision",
+  "decided_at": "2026-12-14T17:53:54+08:00",
+  "decided_by": "owner",
+  "summary": "维护者确认按三项架构方案修复全量真模型门禁暴露的漏调落盘工具、放宽条件未解除旧过滤、以及 Judge 对麻将缺口短码 173/272/371 的口径分裂。",
+  "approved_changes": [
+    {
+      "topic": "独立审查补齐写工具执行回执核验红线，拦截口头声称已取消/已修改/已保存偏好但缺成功写工具回执的回复，强制退回主模型先落盘再回复（不硬编码工具名、不误杀仅理解收讫）",
+      "scope": [
+        "src/mahjong_agent_runtime/prompts/agent_runtime_reply_self_review.md"
+      ]
+    },
+    {
+      "topic": "在 search_current_games 工具合同中明确顾客放宽或取消先前时间/烟况/底注限制时须移除对应旧过滤字段",
+      "scope": [
+        "src/mahjong_agent_runtime/domains/tools/registry.py"
+      ]
+    },
+    {
+      "topic": "对齐语义 Judge 口径与主提示词既有规范：单独使用麻将行业公开缺口短码 173/272/371 属于顾客可见自然表述，不误判为泄露内部字段（附带内部字段名仍判泄露）",
+      "scope": [
+        "scripts/run_inquiry_grounding_eval.py"
+      ]
+    }
+  ]
+}
