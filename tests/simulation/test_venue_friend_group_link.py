@@ -82,7 +82,7 @@ def test_one_world_links_private_friend_game_to_group_claim_and_back_to_private(
     game_id = created["result"]["game"]["game_id"]
     original_game = store.require_game(game_id)
     assert original_game.conversation_id == channel.private_conversation_id(organizer)
-    assert original_game.organizer_id == organizer and original_game.remaining_seats() == 3
+    assert original_game.primary_participant().customer_id == organizer and original_game.remaining_seats() == 3
     assert channel.events_for(observer) == []
     rolling_board = VenueRollingBoard(channel)
 

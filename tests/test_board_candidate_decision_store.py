@@ -29,9 +29,7 @@ def store(request, tmp_path):
 
 def register(store, *, candidate="B", game=None, question_id="host-question"):
     if game is None:
-        game, _ = store.create_game(conversation_id="group:room:A", organizer_id="A", organizer_name="甲",
-            requirement={"game_type": "hangzhou_mahjong", "recruitment_mode": "board_only", "stake": "1"},
-            known_players=[], trace_id="game-created")
+        game, _ = store.create_game(conversation_id="group:room:A", requirement={"game_type": "hangzhou_mahjong", "recruitment_mode": "board_only", "stake": "1"}, trace_id="game-created", known_players=[{"customer_id": "A", "display_name": "甲"}], registered_by_customer_id="A")
     task_id = f"decision:{game.game_id}:{candidate}"
     task, _ = store.ensure_board_candidate_decision_task(ScheduledAgentTask(
         task_id=task_id, task_type=BOARD_CANDIDATE_DECISION_TASK_TYPE, aggregate_type="game",

@@ -319,13 +319,15 @@ class AgentContextBuilder:
             if group_room_id
             else []
         )
-        # 术语库按当前任务文本按需召回，而不是把所有地方玩法说明塞满上下文。
+        # 术语库按当前任务文本、画像与本轮工具回执按需召回，确保查出的玩法也能命中规范简称（如杭麻/川麻）。
         domain_terminology = self.terminology.context_for_texts(
             _terminology_context_texts(
                 current_message=current_message,
                 recent_conversation=conversation.recent_conversation,
                 quoted_message_context=quoted_message_context,
                 system_trigger=system_trigger,
+                known_profile=customer.profile,
+                turn_tool_evidence=current_turn_evidence,
             )
         )
 
@@ -639,10 +641,10 @@ def _terminology_context_texts(
     recent_conversation: list[dict[str, Any]],
     quoted_message_context: dict[str, Any] | None,
     system_trigger: dict[str, Any] | None,
+    known_profile: dict[str, Any] | None = None,
+    turn_tool_evidence: list[ToolResult] | None = None,
 ) -> list[str]:
-    """选择当前任务的少量文本，用于按需召回麻将领域术语。
-
-"""
+    """选择当前任务文本、画像偏好与本轮工具回执，用于按需召回麻将领域术语。"""
 
     texts = [str(current_message.get("text") or "")]
     for turn in recent_conversation[-8:]:
@@ -651,6 +653,11 @@ def _terminology_context_texts(
         texts.append(str(quoted_message_context.get("text") or quoted_message_context.get("content") or ""))
     if system_trigger is not None:
         texts.append(json.dumps(system_trigger, ensure_ascii=False, sort_keys=True))
+    if isinstance(known_profile, dict) and known_profile.get("preferred_games"):
+        texts.append(" ".join(str(g) for g in (known_profile.get("preferred_games") or [])))
+    for tr in turn_tool_evidence or []:
+        if tr.called and tr.allowed and isinstance(tr.result, dict):
+            texts.append(json.dumps(tr.result, ensure_ascii=False, default=str)[:2000])
     return [item for item in texts if item.strip()]
 
 

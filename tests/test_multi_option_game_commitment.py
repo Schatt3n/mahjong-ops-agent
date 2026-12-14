@@ -37,17 +37,10 @@ def _create_two_person_option(
     shared_customer_id: str,
     requirement: dict,
 ):
-    return store.create_game(
-        conversation_id=conversation_id,
-        organizer_id=organizer_id,
-        organizer_name=organizer_id,
-        requirement=requirement,
-        known_players=[
+    return store.create_game(conversation_id=conversation_id, requirement=requirement, trace_id=f"trace_create_{conversation_id}", known_players=[
             {"customer_id": organizer_id, "display_name": organizer_id, "seat_count": 1},
             {"customer_id": shared_customer_id, "display_name": shared_customer_id, "seat_count": 1},
-        ],
-        trace_id=f"trace_create_{conversation_id}",
-    )[0]
+        ], registered_by_customer_id=organizer_id)[0]
 
 
 def _confirm(store, game_id: str, customer_id: str):
@@ -73,24 +66,17 @@ def _active_customer_ids(game) -> set[str]:
 def test_first_full_option_commits_shared_customer_and_releases_losing_option(kind: str, tmp_path) -> None:
     store = _store(kind, tmp_path)
     start = now() + timedelta(days=1)
-    original = store.create_game(
-        conversation_id="conversation_a",
-        organizer_id="A",
-        organizer_name="A",
-        requirement={
+    original = store.create_game(conversation_id="conversation_a", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoking",
             "start_time_kind": "asap_when_full",
             "known_player_count": 2,
             "needed_seats": 2,
-        },
-        known_players=[
+        }, trace_id="trace_create_a", known_players=[
             {"customer_id": "A", "display_name": "A"},
             {"customer_id": "B", "display_name": "B"},
-        ],
-        trace_id="trace_create_a",
-    )[0]
+        ], registered_by_customer_id="A")[0]
     original, _ = store.update_game_requirement(
         game_id=original.game_id,
         requirement_patch={

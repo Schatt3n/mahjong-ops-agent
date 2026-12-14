@@ -22,12 +22,8 @@ _REBOOK_END = _FINISH + timedelta(hours=1)
 def _confirmed_game(store):
     """先用正式组局和四名具名成员的报名事务建立真实库存。"""
     organizer, *others = _ATTENDEES
-    game, _ = store.create_game(
-        conversation_id="closure-organizer-private", organizer_id=organizer, organizer_name="组织者",
-        known_players=[], trace_id="closure-setup-game",
-        requirement={"start_time_kind": "scheduled", "planned_start_at": _REOPEN.isoformat(),
-                     "smoke_preference": "no_smoking", "duration_kind": "fixed", "duration_hours": 4},
-    )
+    game, _ = store.create_game(conversation_id="closure-organizer-private", trace_id="closure-setup-game", requirement={"start_time_kind": "scheduled", "planned_start_at": _REOPEN.isoformat(),
+                     "smoke_preference": "no_smoking", "duration_kind": "fixed", "duration_hours": 4}, known_players=[{"customer_id": organizer, "display_name": "组织者"}], registered_by_customer_id=organizer)
     for actor_id in others:
         game, _ = store.join_game(game_id=game.game_id, customer_id=actor_id, display_name=actor_id,
                                   trace_id="closure-setup-confirmation")

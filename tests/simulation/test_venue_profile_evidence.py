@@ -80,10 +80,8 @@ def test_venue_counts_attendance_defaults_separately_from_formal_profile_changes
     for day in range(3):
         start = day_one + timedelta(days=day)
         with using_clock(lambda: start - timedelta(hours=1)):
-            game, _ = store.create_game(conversation_id=f"daily:{day}", organizer_id=attendees[0], organizer_name="同名",
-                requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "smoke_preference": "no_smoking",
-                             "start_time_kind": "scheduled", "planned_start_at": start.isoformat(), "duration_hours": 2},
-                known_players=[], trace_id=f"create:{day}")
+            game, _ = store.create_game(conversation_id=f"daily:{day}", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "smoke_preference": "no_smoking",
+                             "start_time_kind": "scheduled", "planned_start_at": start.isoformat(), "duration_hours": 2}, trace_id=f"create:{day}", known_players=[{"customer_id": attendees[0], "display_name": "同名"}], registered_by_customer_id=attendees[0])
             for customer in attendees[1:]:
                 store.join_game(game_id=game.game_id, customer_id=customer, display_name="同名", trace_id=f"join:{day}")
         store.start_game_play(game.game_id, attendee_ids=attendees, room_id="east", at=start, trace_id=f"play:{day}")

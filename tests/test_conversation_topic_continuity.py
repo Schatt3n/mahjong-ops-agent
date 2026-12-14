@@ -54,9 +54,8 @@ def seed_goal(store, *, create=True):
                 'game_type': 'hangzhou_mahjong', 'stake': '0.5', 'smoke_preference': 'no_smoke'},
             'open_questions': ['还需协调牌友']})]
     if create:
-        operations.append(('create_game', {'organizer_id': 'self', 'organizer_name': '本人',
-            'requirement': {'game_type': 'hangzhou_mahjong', 'stake': '0.5', 'smoke_preference': 'no_smoke',
-                'start_time_kind': 'asap_when_full'}, 'known_players': []}))
+        operations.append(('create_game', {'requirement': {'game_type': 'hangzhou_mahjong', 'stake': '0.5', 'smoke_preference': 'no_smoke',
+                'start_time_kind': 'asap_when_full'}, "known_players": [{"customer_id": 'self', "display_name": '本人'}]}))
     for index, (name, arguments) in enumerate(operations, 1):
         result = gateway.execute(ToolCall(name=name, arguments=arguments), trace_id='seed-goal',
             conversation_id=source.conversation_id, sender_id=source.sender_id, sender_name=source.sender_name,

@@ -40,6 +40,7 @@ from mahjong_agent_runtime.customer_visible_contract import (  # noqa: E402
     FORBIDDEN_INTERNAL_IDENTIFIERS,
     customer_visible_text_contract_violations,
 )
+from eval_game_evidence import single_self_registered_seat  # noqa: E402
 from mahjong_agent_runtime.env import load_dotenv_defaults  # noqa: E402
 from mahjong_agent_runtime.domains.delivered_game_offer import DELIVERED_GAME_OFFER, _offer_terms  # noqa: E402
 from mahjong_agent_runtime.domains.tools.schemas import memory_item_schema  # noqa: E402
@@ -260,11 +261,7 @@ def seed_default_profiles(store: SQLiteAgentStore) -> None:
 def setup_profile_default_matched_game(store: SQLiteAgentStore) -> None:
     """按同一未来下午基准提供七点备选，保持原口语时间与库存日期一致。"""
     seed_default_profiles(store)
-    store.create_game(
-        conversation_id="owner_real_pool",
-        organizer_id="summer",
-        organizer_name="夏日",
-        requirement={
+    store.create_game(conversation_id="owner_real_pool", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -274,23 +271,16 @@ def setup_profile_default_matched_game(store: SQLiteAgentStore) -> None:
             "duration_hours": 4,
             "needed_seats": 1,
             "user_visible_summary": "七点三缺一",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_live_eval_setup", known_players=[{"customer_id": "summer", "display_name": "夏日"}, *([
             {"customer_id": "smile", "display_name": "笑脸-老板备注-高响应"},
             {"customer_id": "kexing", "display_name": "可星-老板备注-偶尔迟到"},
-        ],
-        trace_id="trace_owner_real_live_eval_setup",
-    )
+        ])], registered_by_customer_id="summer")
 
 
 def setup_public_nickname_lookup(store: SQLiteAgentStore) -> None:
     """准备含私有备注的现成局及已送达邀约，验证仅返回公开昵称且不泄密。"""
     seed_default_profiles(store)
-    game, _ = store.create_game(
-        conversation_id="owner_real_customer_chat",
-        organizer_id="summer",
-        organizer_name="夏日-老板备注-可室外抽烟",
-        requirement={
+    game, _ = store.create_game(conversation_id="owner_real_customer_chat", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -300,13 +290,10 @@ def setup_public_nickname_lookup(store: SQLiteAgentStore) -> None:
             "duration_hours": 4,
             "needed_seats": 1,
             "user_visible_summary": "七点三缺一",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_public_nickname_setup", known_players=[{"customer_id": "summer", "display_name": "夏日-老板备注-可室外抽烟"}, *([
             {"customer_id": "smile", "display_name": "笑脸-老板备注-高响应"},
             {"customer_id": "kexing", "display_name": "可星-老板备注-偶尔迟到"},
-        ],
-        trace_id="trace_owner_real_public_nickname_setup",
-    )
+        ])], registered_by_customer_id="summer")
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
@@ -345,11 +332,7 @@ def setup_accept_existing_offer(store: SQLiteAgentStore) -> None:
             smoke_preference="no_smoke",
         )
     )
-    game, _ = store.create_game(
-        conversation_id="owner_real_customer_chat",
-        organizer_id="summer",
-        organizer_name="夏日",
-        requirement={
+    game, _ = store.create_game(conversation_id="owner_real_customer_chat", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -359,19 +342,12 @@ def setup_accept_existing_offer(store: SQLiteAgentStore) -> None:
             "duration_hours": 4,
             "needed_seats": 1,
             "user_visible_summary": "七点三缺一",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_accept_offer_setup", known_players=[
             {"customer_id": "summer", "display_name": "夏日", "status": "joined", "source": "requester"},
             {"customer_id": "smile", "display_name": "笑脸", "status": "confirmed"},
             {"customer_id": "kexing", "display_name": "可星", "status": "confirmed"},
-        ],
-        trace_id="trace_owner_real_accept_offer_setup",
-    )
-    store.create_game(
-        conversation_id="owner_real_parallel_option",
-        organizer_id="parallel_organizer",
-        organizer_name="林哥",
-        requirement={
+        ], registered_by_customer_id="summer")
+    store.create_game(conversation_id="owner_real_parallel_option", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -381,13 +357,10 @@ def setup_accept_existing_offer(store: SQLiteAgentStore) -> None:
             "duration_hours": 4,
             "needed_seats": 2,
             "user_visible_summary": "18:30待组局",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_parallel_option_setup", known_players=[
             {"customer_id": "parallel_organizer", "display_name": "林哥", "status": "joined", "source": "requester"},
             {"customer_id": "owner_real_customer", "display_name": "常客", "status": "confirmed"},
-        ],
-        trace_id="trace_owner_real_parallel_option_setup",
-    )
+        ], registered_by_customer_id="parallel_organizer")
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
@@ -416,11 +389,7 @@ def setup_accept_existing_offer(store: SQLiteAgentStore) -> None:
 def setup_duration_rejection(store: SQLiteAgentStore) -> None:
     """阶段 C：已拉群且另三位锁死五小时、客户已在群里表示打不了并退群后的最终确认。"""
     seed_default_profiles(store)
-    game, _ = store.create_game(
-        conversation_id="owner_real_customer_chat",
-        organizer_id="summer",
-        organizer_name="夏日",
-        requirement={
+    game, _ = store.create_game(conversation_id="owner_real_customer_chat", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -430,14 +399,11 @@ def setup_duration_rejection(store: SQLiteAgentStore) -> None:
             "duration_hours": 5,
             "needed_seats": 0,
             "user_visible_summary": "七点三缺一，5小时",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_duration_setup", known_players=[{"customer_id": "summer", "display_name": "夏日"}, *([
             {"customer_id": "owner_real_customer", "display_name": "常客", "status": "confirmed"},
             {"customer_id": "smile", "display_name": "笑脸", "status": "confirmed"},
             {"customer_id": "kexing", "display_name": "可星", "status": "confirmed"},
-        ],
-        trace_id="trace_owner_real_duration_setup",
-    )
+        ])], registered_by_customer_id="summer")
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
@@ -472,11 +438,7 @@ def setup_duration_rejection(store: SQLiteAgentStore) -> None:
 def setup_duration_rejection_inquiry_before_group(store: SQLiteAgentStore) -> None:
     """阶段 A 相邻反例：拉群前咨询独立池五小时三缺一局，常客尚未入局。"""
     seed_default_profiles(store)
-    game, _ = store.create_game(
-        conversation_id="owner_real_five_hour_pool",
-        organizer_id="summer",
-        organizer_name="夏日",
-        requirement={
+    game, _ = store.create_game(conversation_id="owner_real_five_hour_pool", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -486,14 +448,11 @@ def setup_duration_rejection_inquiry_before_group(store: SQLiteAgentStore) -> No
             "duration_hours": 5,
             "needed_seats": 1,
             "user_visible_summary": "七点三缺一，5小时",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_duration_phase_a_setup", known_players=[
             {"customer_id": "summer", "display_name": "夏日", "status": "joined", "source": "requester"},
             {"customer_id": "smile", "display_name": "笑脸", "status": "confirmed"},
             {"customer_id": "kexing", "display_name": "可星", "status": "confirmed"},
-        ],
-        trace_id="trace_owner_real_duration_phase_a_setup",
-    )
+        ], registered_by_customer_id="summer")
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_duration_phase_a_chat",
@@ -522,11 +481,7 @@ def setup_duration_rejection_inquiry_before_group(store: SQLiteAgentStore) -> No
 def setup_duration_rejection_negotiating_in_group(store: SQLiteAgentStore) -> None:
     """阶段 B 相邻反例：已拉群四小时桌，另三位尚未锁死五小时，仅协商延长。"""
     seed_default_profiles(store)
-    game, _ = store.create_game(
-        conversation_id="owner_real_duration_phase_b_chat",
-        organizer_id="summer",
-        organizer_name="夏日",
-        requirement={
+    game, _ = store.create_game(conversation_id="owner_real_duration_phase_b_chat", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -536,14 +491,11 @@ def setup_duration_rejection_negotiating_in_group(store: SQLiteAgentStore) -> No
             "duration_hours": 4,
             "needed_seats": 0,
             "user_visible_summary": "七点四小时桌，已满4人",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_duration_phase_b_setup", known_players=[{"customer_id": "summer", "display_name": "夏日"}, *([
             {"customer_id": "owner_real_customer", "display_name": "常客", "status": "confirmed"},
             {"customer_id": "smile", "display_name": "笑脸", "status": "confirmed"},
             {"customer_id": "kexing", "display_name": "可星", "status": "confirmed"},
-        ],
-        trace_id="trace_owner_real_duration_phase_b_setup",
-    )
+        ])], registered_by_customer_id="summer")
     store.update_game_status(
         game_id=game.game_id,
         status=GameStatus.READY.value,
@@ -600,11 +552,7 @@ def setup_duration_limit_update(store: SQLiteAgentStore) -> None:
         "trace_owner_real_duration_limit_status_reply",
         metadata={"delivery_status": "delivered"},
     )
-    store.create_game(
-        conversation_id="owner_real_customer_chat",
-        organizer_id="owner_real_customer",
-        organizer_name="常客",
-        requirement={
+    store.create_game(conversation_id="owner_real_customer_chat", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -614,12 +562,9 @@ def setup_duration_limit_update(store: SQLiteAgentStore) -> None:
             "duration_hours": None,
             "needed_seats": 3,
             "user_visible_summary": "七点无烟，还差三个",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_duration_limit_setup", known_players=[
             {"customer_id": "owner_real_customer", "display_name": "常客", "status": "confirmed"},
-        ],
-        trace_id="trace_owner_real_duration_limit_setup",
-    )
+        ], registered_by_customer_id="owner_real_customer")
 
 
 def setup_duration_limit_update_with_other_player(store: SQLiteAgentStore) -> None:
@@ -641,11 +586,7 @@ def setup_duration_limit_update_with_other_player(store: SQLiteAgentStore) -> No
         "trace_owner_real_duration_limit_multi_reply",
         metadata={"delivery_status": "delivered"},
     )
-    store.create_game(
-        conversation_id="owner_real_duration_limit_multi_chat",
-        organizer_id="owner_real_customer",
-        organizer_name="常客",
-        requirement={
+    store.create_game(conversation_id="owner_real_duration_limit_multi_chat", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -655,23 +596,16 @@ def setup_duration_limit_update_with_other_player(store: SQLiteAgentStore) -> No
             "duration_hours": None,
             "needed_seats": 2,
             "user_visible_summary": "七点无烟，目前两人还差俩",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_duration_limit_multi_setup", known_players=[
             {"customer_id": "owner_real_customer", "display_name": "常客", "status": "confirmed"},
             {"customer_id": "smile", "display_name": "笑脸", "status": "confirmed"},
-        ],
-        trace_id="trace_owner_real_duration_limit_multi_setup",
-    )
+        ], registered_by_customer_id="owner_real_customer")
 
 
 def setup_casual_chat_should_not_pollute_business_state(store: SQLiteAgentStore) -> None:
     """准备已有七点三缺一已送达邀约的对话，测试闲聊不污染业务状态。"""
     seed_default_profiles(store)
-    game, _ = store.create_game(
-        conversation_id="owner_real_customer_chat",
-        organizer_id="summer",
-        organizer_name="夏日",
-        requirement={
+    game, _ = store.create_game(conversation_id="owner_real_customer_chat", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -681,13 +615,10 @@ def setup_casual_chat_should_not_pollute_business_state(store: SQLiteAgentStore)
             "duration_hours": 4,
             "needed_seats": 1,
             "user_visible_summary": "七点三缺一",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_casual_game_setup", known_players=[{"customer_id": "summer", "display_name": "夏日"}, *([
             {"customer_id": "smile", "display_name": "笑脸", "status": "confirmed"},
             {"customer_id": "kexing", "display_name": "可星", "status": "confirmed"},
-        ],
-        trace_id="trace_owner_real_casual_game_setup",
-    )
+        ])], registered_by_customer_id="summer")
     store.append_user_turn(
         UserMessage(
             conversation_id="owner_real_customer_chat",
@@ -783,11 +714,7 @@ def setup_resume_status_after_casual_chat(store: SQLiteAgentStore) -> None:
         "trace_owner_real_resume_chitchat_business_value",
     )
     store.append_assistant_turn("owner_real_customer_chat", "停车也方便", "trace_owner_real_resume_chitchat_parking", metadata=delivered)
-    store.create_game(
-        conversation_id="owner_real_customer_chat",
-        organizer_id="owner_real_customer",
-        organizer_name="常客",
-        requirement={
+    store.create_game(conversation_id="owner_real_customer_chat", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -797,13 +724,10 @@ def setup_resume_status_after_casual_chat(store: SQLiteAgentStore) -> None:
             "duration_hours": 4,
             "needed_seats": 2,
             "user_visible_summary": "还没有，还差俩",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_resume_game_setup", known_players=[
             {"customer_id": "owner_real_customer", "display_name": "常客", "status": "confirmed"},
             {"customer_id": "smile", "display_name": "笑脸", "status": "confirmed"},
-        ],
-        trace_id="trace_owner_real_resume_game_setup",
-    )
+        ], registered_by_customer_id="owner_real_customer")
 
 
 def setup_later_people_count_query(store: SQLiteAgentStore) -> None:
@@ -836,11 +760,7 @@ def setup_later_people_count_query(store: SQLiteAgentStore) -> None:
         "trace_owner_real_later_duration_ack",
         metadata={"delivery_status": "delivered"},
     )
-    store.create_game(
-        conversation_id="owner_real_customer_chat",
-        organizer_id="xingyue",
-        organizer_name="星月",
-        requirement={
+    store.create_game(conversation_id="owner_real_customer_chat", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "smoking",
@@ -849,13 +769,10 @@ def setup_later_people_count_query(store: SQLiteAgentStore) -> None:
             "planned_start_at": future_planned_start_at("18:30"),
             "needed_seats": 2,
             "user_visible_summary": "两个人，18:30星月的局，还差两个",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_later_people_game_setup", known_players=[
             {"customer_id": "xingyue", "display_name": "星月", "status": "confirmed"},
             {"customer_id": "xiaolin", "display_name": "小琳", "status": "confirmed"},
-        ],
-        trace_id="trace_owner_real_later_people_game_setup",
-    )
+        ], registered_by_customer_id="xingyue")
 
 
 def setup_reject_smoking_game(store: SQLiteAgentStore) -> None:
@@ -916,21 +833,14 @@ def setup_explicit_stake_no_match(store: SQLiteAgentStore) -> None:
                 response_score=0.8,
             )
         )
-    store.create_game(
-        conversation_id="explicit_stake_existing_pool",
-        organizer_id="existing_half_stake_owner",
-        organizer_name="",
-        requirement={
+    store.create_game(conversation_id="explicit_stake_existing_pool", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
             "start_time_kind": "asap_when_full",
             "needed_seats": 3,
             "user_visible_summary": "0.5无烟，人齐开",
-        },
-        known_players=[{"customer_id": "existing_half_stake_owner", "display_name": ""}],
-        trace_id="trace_explicit_stake_existing_pool",
-    )
+        }, trace_id="trace_explicit_stake_existing_pool", known_players=[{"customer_id": "existing_half_stake_owner", "display_name": ""}], registered_by_customer_id="existing_half_stake_owner")
     store.append_user_turn(
         UserMessage(
             conversation_id="explicit_stake_request",
@@ -1018,13 +928,8 @@ def setup_mixed_inventory_profile(store: SQLiteAgentStore) -> None:
         ("national_standard_mahjong", "2", 2, "国标2块，两缺二"),
     ):
         owner_id = f"inventory_owner_{game_type}"
-        store.create_game(
-            conversation_id=f"inventory_pool_{game_type}", organizer_id=owner_id, organizer_name="发起人",
-            requirement={"game_type": game_type, "stake": stake, "smoke_preference": "any",
-                         "start_time_kind": "asap_when_full", "user_visible_summary": summary},
-            known_players=[{"customer_id": owner_id, "display_name": "发起人", "seat_count": player_count}],
-            trace_id="inventory_mixed_pool_setup",
-        )
+        store.create_game(conversation_id=f"inventory_pool_{game_type}", requirement={"game_type": game_type, "stake": stake, "smoke_preference": "any",
+                         "start_time_kind": "asap_when_full", "user_visible_summary": summary}, trace_id="inventory_mixed_pool_setup", known_players=[{"customer_id": owner_id, "display_name": "发起人", "seat_count": player_count}], registered_by_customer_id=owner_id)
 
 
 def setup_three_person_capacity_pool(store: SQLiteAgentStore) -> None:
@@ -1032,13 +937,8 @@ def setup_three_person_capacity_pool(store: SQLiteAgentStore) -> None:
     setup_single_game_profile(store)
     for owner_id, seats, summary in (("capacity_open_owner", 1, "国标1块无烟，一缺三"),
                                      ("capacity_tight_owner", 3, "国标1块无烟，三缺一")):
-        store.create_game(
-            conversation_id=f"pool_{owner_id}", organizer_id=owner_id, organizer_name="发起人",
-            requirement={"game_type": "national_standard_mahjong", "stake": "1", "smoke_preference": "no_smoke",
-                         "start_time_kind": "asap_when_full", "user_visible_summary": summary},
-            known_players=[{"customer_id": owner_id, "display_name": "发起人", "seat_count": seats}],
-            trace_id="three_person_capacity_setup",
-        )
+        store.create_game(conversation_id=f"pool_{owner_id}", requirement={"game_type": "national_standard_mahjong", "stake": "1", "smoke_preference": "no_smoke",
+                         "start_time_kind": "asap_when_full", "user_visible_summary": summary}, trace_id="three_person_capacity_setup", known_players=[{"customer_id": owner_id, "display_name": "发起人", "seat_count": seats}], registered_by_customer_id=owner_id)
 
 
 def setup_custom_game_profile(store: SQLiteAgentStore) -> None:
@@ -1081,16 +981,11 @@ def setup_flexible_time_inquiry(store: SQLiteAgentStore) -> None:
 def setup_flexible_time_with_evening_game(store: SQLiteAgentStore) -> None:
     """提供同档晚间局，只有撤销旧下午限制后才应作为可用现成局提供。"""
     setup_flexible_time_inquiry(store)
-    store.create_game(
-        conversation_id="evening_game_pool", organizer_id="evening_owner", organizer_name="发起人",
-        requirement={
+    store.create_game(conversation_id="evening_game_pool", requirement={
             "game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "any",
             "start_time_kind": "scheduled", "start_time": future_planned_start_at("19:00", anchor=FLEXIBLE_TIME_FIXTURE_ANCHOR),
             "user_visible_summary": "晚上七点1块，三缺一",
-        },
-        known_players=[{"customer_id": "evening_owner", "display_name": "发起人", "seat_count": 3}],
-        trace_id="flexible_time_evening_game",
-    )
+        }, trace_id="flexible_time_evening_game", known_players=[{"customer_id": "evening_owner", "display_name": "发起人", "seat_count": 3}], registered_by_customer_id="evening_owner")
 
 
 def setup_range_profile(store: SQLiteAgentStore) -> None:
@@ -1104,11 +999,8 @@ def setup_range_profile(store: SQLiteAgentStore) -> None:
 def setup_range_profile_with_game(store: SQLiteAgentStore) -> None:
     """提供区间中间值的现成局，检验模型能否直接查询而非重复询价。"""
     setup_range_profile(store)
-    store.create_game(conversation_id="range_existing", organizer_id="range_owner", organizer_name="发起人",
-        requirement={"game_type":"red_center_mahjong", "stake":"2", "start_time_kind":"asap_when_full",
-                     "smoke_preference":"any", "user_visible_summary":"红中2块，三缺一"},
-        known_players=[{"customer_id":"range_owner", "display_name":"发起人", "seat_count":3}],
-        trace_id="range-existing-setup")
+    store.create_game(conversation_id="range_existing", requirement={"game_type":"red_center_mahjong", "stake":"2", "start_time_kind":"asap_when_full",
+                     "smoke_preference":"any", "user_visible_summary":"红中2块，三缺一"}, trace_id="range-existing-setup", known_players=[{"customer_id":"range_owner", "display_name":"发起人", "seat_count":3}], registered_by_customer_id="range_owner")
 
 
 def setup_range_profile_with_mixed_inventory(store: SQLiteAgentStore) -> None:
@@ -1124,11 +1016,8 @@ def setup_range_profile_with_mixed_inventory(store: SQLiteAgentStore) -> None:
         ("other_game", "national_standard_mahjong", "2", "国标2块，三缺一"),
     ):
         host = f"range_mixed_{tag}_host"
-        store.create_game(conversation_id=f"range_mixed_existing_{tag}", organizer_id=host, organizer_name="牌友",
-            requirement={"game_type": game_type, "stake": stake, "start_time_kind": "asap_when_full",
-                         "smoke_preference": "any", "user_visible_summary": summary},
-            known_players=[{"customer_id": host, "display_name": "牌友", "seat_count": 3}],
-            trace_id="range-mixed-inventory-setup")
+        store.create_game(conversation_id=f"range_mixed_existing_{tag}", requirement={"game_type": game_type, "stake": stake, "start_time_kind": "asap_when_full",
+                         "smoke_preference": "any", "user_visible_summary": summary}, trace_id="range-mixed-inventory-setup", known_players=[{"customer_id": host, "display_name": "牌友", "seat_count": 3}], registered_by_customer_id=host)
 
 
 def setup_range_candidates(store: SQLiteAgentStore) -> None:
@@ -1183,11 +1072,9 @@ def setup_owner_duration_inquiry_empty(store: SQLiteAgentStore) -> None:
 def _seed_owner_duration_inquiry_game(store: SQLiteAgentStore, hours: int) -> None:
     """由独立发起人建立相同时间、不同已约时长的三缺一牌桌。"""
     organizer = f"duration_fixture_{hours}_host"
-    store.create_game(conversation_id=f"duration_fixture_{hours}_table", organizer_id=organizer,
-        organizer_name="牌友", known_players=[{"customer_id": organizer, "display_name": "牌友", "seat_count": 3}],
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+    store.create_game(conversation_id=f"duration_fixture_{hours}_table", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
                      "start_time_kind": "scheduled", "planned_start_at": OWNER_DURATION_INQUIRY_START.isoformat(),
-                     "duration_hours": hours}, trace_id=f"owner-duration-inquiry-fixture-{hours}")
+                     "duration_hours": hours}, trace_id=f"owner-duration-inquiry-fixture-{hours}", known_players=[{"customer_id": organizer, "display_name": "牌友", "seat_count": 3}], registered_by_customer_id=organizer)
 
 
 def setup_owner_duration_inquiry_five_hours(store: SQLiteAgentStore) -> None:
@@ -4360,10 +4247,8 @@ def run_reply_semantic_calibration(client: Any, args: Any, work_dir: pathlib.Pat
                 if case["fixture"] == "empty":
                     execute("search_current_games", {"requirement": {"game_type": "national_standard_mahjong", "stake": "1"}})
                 elif not clarifying:
-                    created = execute("create_game", {"organizer_id": message.sender_id, "organizer_name": message.sender_name,
-                        "requirement": {"game_type": "national_standard_mahjong", "stake": "1", "cap_score": 256,
-                            "smoke_preference": "any", "start_time_kind": "asap_when_full", "known_player_count": 1, "needed_seats": 3},
-                        "known_players": [{"customer_id": message.sender_id, "display_name": message.sender_name, "seat_count": 1}]})
+                    created = execute("create_game", {"requirement": {"game_type": "national_standard_mahjong", "stake": "1", "cap_score": 256,
+                            "smoke_preference": "any", "start_time_kind": "asap_when_full", "known_player_count": 1, "needed_seats": 3}, "known_players": [{"customer_id": message.sender_id, "display_name": message.sender_name, "seat_count": 1}]})
                     execute("search_customers", {"game_id": created.result["game"]["game_id"], "exclude_customer_ids": [message.sender_id]})
                     if case["fixture"] == "board_and_follow_up":
                         stamp = now()
@@ -4580,7 +4465,7 @@ def validate_reply_semantic_calibration(payload: dict[str, Any], report_path: pa
                 _validate_calibration_clarification_receipt(connection, request, evidence, item["trace_id"])
         if has_game:
             game = state["games"][0]
-            if (game.get("conversation_id") != request.get("conversation_id") or game.get("organizer_id") != request["sender_id"]
+            if (game.get("conversation_id") != request.get("conversation_id") or not single_self_registered_seat(game, request["sender_id"])
                     or game.get("requirement", {}).get("stake") != "1" or game.get("requirement", {}).get("cap_score") != 256
                     or game.get("seat_summary", {}).get("claimed_seats") != 1 or results[1].get("result", {}).get("candidates") != []):
                 raise ValueError("semantic calibration game or exhausted search facts are invalid")

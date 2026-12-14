@@ -203,7 +203,7 @@ class VenueRollingPlayLink:
         else:
             for game_id in _written_games(row, {"create_game"}) & candidates.keys():
                 game = candidates[game_id]
-                if (game.organizer_id, game.conversation_id) == (source["sender_id"], source["conversation_id"]):
+                if (game.primary_participant().customer_id, game.conversation_id) == (source["sender_id"], source["conversation_id"]):
                     games[game_id] = "private_create"
         return games
 

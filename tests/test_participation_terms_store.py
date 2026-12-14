@@ -17,11 +17,7 @@ def test_participation_transaction_rechecks_current_table_before_side_effects(tm
     store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "participation.sqlite3")
     clock = datetime.fromisoformat("2026-11-25T19:37:00+08:00")
     with using_clock(lambda: clock):
-        game, _ = store.create_game(
-            conversation_id="host-thread", organizer_id="host", organizer_name="发起人", known_players=[],
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "planned_start_at": "2026-11-25T20:45:00+08:00"},
-            trace_id="fixture",
-        )
+        game, _ = store.create_game(conversation_id="host-thread", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "planned_start_at": "2026-11-25T20:45:00+08:00"}, trace_id="fixture", known_players=[{"customer_id": "host", "display_name": "发起人"}], registered_by_customer_id="host")
         drafts, _ = store.create_invite_drafts(
             game_id=game.game_id,
             invitations=[{"customer_id": "guest", "display_name": "顾客", "message_text": "这桌打吗？"}],

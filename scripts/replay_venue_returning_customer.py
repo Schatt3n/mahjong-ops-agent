@@ -34,10 +34,8 @@ def _table(store, channel, peers, start, terms, *, trace: str):
     """通过业务接口建立牌桌和真实确认席，历史桌和将来桌共用同一流程。"""
     host, *players = peers
     with using_clock(lambda: start - timedelta(hours=1)):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host.sender_id),
-            organizer_id=host.sender_id, organizer_name=host.name, known_players=[], trace_id=trace,
-            requirement={**terms, "start_time_kind": "scheduled", "start_time": start.strftime("%H:%M"),
-                         "planned_start_at": start.isoformat(), "duration_kind": "fixed", "duration_hours": 2})
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host.sender_id), trace_id=trace, requirement={**terms, "start_time_kind": "scheduled", "start_time": start.strftime("%H:%M"),
+                         "planned_start_at": start.isoformat(), "duration_kind": "fixed", "duration_hours": 2}, known_players=[{"customer_id": host.sender_id, "display_name": host.name}], registered_by_customer_id=host.sender_id)
         for player in players:
             store.join_game(game_id=game.game_id, customer_id=player.sender_id, display_name=player.name, trace_id=trace)
     return game.game_id
@@ -235,7 +233,7 @@ def _verify(store, case, turn, conversation, start, terms, history, matching,
         creations = [tool for tool in tools if tool["name"] == "create_game" and not tool.get("deduplicated")]
         checks["one_new_table_from_original_message"] = bool(new and len(creations) == 1
             and creations[0].get("result", {}).get("game", {}).get("game_id") == new.game_id
-            and new.conversation_id == conversation and new.organizer_id == customer_id and new.planned_start_at == start
+            and new.conversation_id == conversation and new.primary_participant().customer_id == customer_id and new.planned_start_at == start
             and all(str(new.requirement.get(key)) == str(value) for key, value in terms.items()))
         claims = [(item.customer_id, item.seat_count) for item in new.participants if item.status in {"joined", "confirmed"}] if new else []
         checks["persisted_organizer_only_and_173"] = bool(new and claims == [(customer_id, expected_new_party["organizer_seats"])]

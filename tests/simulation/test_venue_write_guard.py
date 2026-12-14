@@ -71,10 +71,7 @@ def execute(gateway, call: ToolCall, *, sender_id: str = CUSTOMER, source: str =
 
 def new_game(organizer: str = CUSTOMER) -> ToolCall:
     """可被真实 Store 写入的新局调用。"""
-    return ToolCall("create_game", {
-        "organizer_id": organizer, "organizer_name": "模拟客人",
-        "requirement": {"game_type": "hangzhou_mahjong", "stake": "1"},
-    }, call_id="create-one")
+    return ToolCall("create_game", {"requirement": {"game_type": "hangzhou_mahjong", "stake": "1"}, "known_players": [{"customer_id": organizer, "display_name": "模拟客人"}]}, call_id="create-one")
 
 
 def test_authorized_creation_is_bound_to_current_customer_and_normal_gateway_checks(tmp_path):
@@ -97,7 +94,7 @@ def test_authorized_creation_is_bound_to_current_customer_and_normal_gateway_che
         assert denied.result["validation_error"]["code"] == "venue_write_not_authorized"
     assert not store.games
     original_denial = execute(gateway, new_game("outside"))
-    assert not original_denial.called and "authenticated sender_id" in original_denial.error
+    assert not original_denial.called and "tool subject mismatch" in original_denial.error
     assert original_denial.result == {}
 
     allowed = execute(gateway, new_game())
@@ -230,12 +227,7 @@ def test_conditional_arrival_without_table_agreement_cannot_claim_a_seat(tmp_pat
     guard = VenueWriteGuard(model, tmp_path / "authorization.jsonl")
     store = SQLiteAgentStore(tmp_path / "agent.sqlite3")
     with using_clock(lambda: NOW):
-        game, _ = store.create_game(
-            conversation_id=CONVERSATION, organizer_id="organizer", organizer_name="发起人",
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-            known_players=[{"customer_id": "organizer", "display_name": "发起人"}],
-            trace_id="existing-table",
-        )
+        game, _ = store.create_game(conversation_id=CONVERSATION, requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="existing-table", known_players=[{"customer_id": "organizer", "display_name": "发起人"}], registered_by_customer_id="organizer")
     gateway = guard.guarded_gateway(store)
     offer = archived("scheduled-table", "七点半开的桌，八点多到得看大家等不等。")
     conditional = "我八点零九能到，八点一刻前能坐就给我留位，太久别让他们等。"
@@ -280,10 +272,8 @@ def test_private_request_about_visible_board_distinguishes_polite_signup_from_in
     if expected:
         assert decision.permissions[0].offer_message_id is None
     with using_clock(lambda: NOW):
-        game, _ = store.create_game(conversation_id=CONVERSATION, organizer_id="organizer", organizer_name="发起人",
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "non_smoking",
-                         "planned_start_at": "2026-11-25T19:00:00+08:00", "duration_hours": 4},
-            known_players=[{"customer_id": "organizer", "display_name": "发起人"}], trace_id="published-game")
+        game, _ = store.create_game(conversation_id=CONVERSATION, requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "non_smoking",
+                         "planned_start_at": "2026-11-25T19:00:00+08:00", "duration_hours": 4}, trace_id="published-game", known_players=[{"customer_id": "organizer", "display_name": "发起人"}], registered_by_customer_id="organizer")
         result = execute(guard.guarded_gateway(store), ToolCall("record_candidate_reply", {
             "game_id": game.game_id, "customer_id": CUSTOMER, "display_name": "模拟客人", "status": "accepted",
         }))
@@ -313,9 +303,7 @@ def test_leave_by_time_is_checked_only_for_conditional_reservation(tmp_path, ven
     if agreed_duration is not None:
         requirement["duration_hours"] = agreed_duration
     with using_clock(lambda: NOW):
-        game, _ = store.create_game(conversation_id=CONVERSATION, organizer_id="organizer", organizer_name="发起人",
-            requirement=requirement, known_players=[{"customer_id": "organizer", "display_name": "发起人"}],
-            trace_id="existing-duration-table")
+        game, _ = store.create_game(conversation_id=CONVERSATION, requirement=requirement, trace_id="existing-duration-table", known_players=[{"customer_id": "organizer", "display_name": "发起人"}], registered_by_customer_id="organizer")
         authorization = guard.authorize(inquiry(current), CONVERSATION, [archived("duration-reply", venue_reply)])
         result = execute(guard.guarded_gateway(store), ToolCall("join_game", {
             "game_id": game.game_id, "customer_id": CUSTOMER, "display_name": "模拟客人",
@@ -591,8 +579,7 @@ def test_v7_0402_opening_clarification_uses_delivered_delegation_and_actual_scop
             "start_time_range": {"start_at": "2026-11-25T20:05:00+08:00", "end_at": "2026-11-25T23:59:59+08:00"}}}))
     steps.append(_reply(question, status="waiting_user"))
     if known:
-        steps.extend([_call("create_game", {"organizer_id": CUSTOMER, "organizer_name": "顾客", "known_players": [],
-            "requirement": {**terms, "start_time_kind": "scheduled", "planned_start_at": planned}}), _reply(receipt_text)])
+        steps.extend([_call("create_game", {"requirement": {**terms, "start_time_kind": "scheduled", "planned_start_at": planned}, "known_players": [{"customer_id": CUSTOMER, "display_name": "顾客"}]}), _reply(receipt_text)])
     class ShopClient(StaticAgentClient):
         """成功建局后用真实局号查当前可以联系的候选。"""
 
@@ -683,7 +670,7 @@ def test_v7_0402_opening_clarification_uses_delivered_delegation_and_actual_scop
         assert any(event.step == "tool_result" and event.content["name"] == "search_customers"
                    and event.content["called"] and event.content["allowed"] for event in events)
         game, = store.games.values()
-        assert game.planned_start_at.isoformat() == planned and game.organizer_id == CUSTOMER
+        assert game.planned_start_at.isoformat() == planned and game.primary_participant().customer_id == CUSTOMER
     elif looked_up:
         assert any(event.step == "table_availability_authorization_unavailable" for event in events)
         lookup, = tools
@@ -729,12 +716,8 @@ def test_v8_0146_unavailable_duration_inquiry_is_answered_without_wait_or_seat(t
         archive_path=tmp_path / "messages.sqlite3", write_guard=guard, show_verified_write_scope=True)
     assert ("host" in channel.owner_friends) is host_contactable
     with using_clock(lambda: first_at):
-        original, _ = store.create_game(conversation_id=channel.private_conversation_id("host"),
-            organizer_id="host", organizer_name="原桌联系人", known_players=[], trace_id="original",
-            requirement={**requirement, "start_time_kind": "scheduled", "planned_start_at": opening})
-        other, _ = store.create_game(conversation_id=channel.private_conversation_id("other"),
-            organizer_id="other", organizer_name="另一桌联系人", known_players=[], trace_id="other",
-            requirement={**requirement, "start_time_kind": "asap_when_full", "duration_hours": 3})
+        original, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), trace_id="original", requirement={**requirement, "start_time_kind": "scheduled", "planned_start_at": opening}, known_players=[{"customer_id": "host", "display_name": "原桌联系人"}], registered_by_customer_id="host")
+        other, _ = store.create_game(conversation_id=channel.private_conversation_id("other"), trace_id="other", requirement={**requirement, "start_time_kind": "asap_when_full", "duration_hours": 3}, known_players=[{"customer_id": "other", "display_name": "另一桌联系人"}], registered_by_customer_id="other")
         first_result = channel.send(MessageEnvelope(first["message_id"], CUSTOMER, first["text"], first_at, "private", AGENT_ID))
     assert first_result["final_reply"] == offer["text"]
     inspections = {key: game.to_dict() for key, game in store.games.items()}
@@ -813,8 +796,7 @@ def test_v4_conditional_seat_denial_remains_truthful_without_reasking_clear_regi
     lookup = ToolCall("search_current_games", {"lookup_scope": "specific_table", "requirement": terms},
                       reason="按原条件查桌", call_id="lookup")
     with using_clock(lambda: at.replace(minute=35)):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), organizer_id="host", organizer_name="桌主",
-            requirement=terms | {"duration_hours": 4}, known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), requirement=terms | {"duration_hours": 4}, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "桌主"}], registered_by_customer_id="host")
         main.outputs.extend([
             response("", "needs_tool", lookup), response(offer, "waiting_user"),
             response("", "needs_tool", ToolCall("join_game", {"game_id": game.game_id, "customer_id": CUSTOMER,
@@ -874,7 +856,7 @@ def test_native_group_authorization_still_applies_without_private_preflight(tmp_
     group_context = "im:group:venue-group"
     assert "create_game" in {spec["name"] for spec in gateway.tool_specs_for_prompt()}
     wrong_actor = execute(gateway, new_game("outside"), conversation=group_context)
-    assert not wrong_actor.called and "authenticated sender_id" in wrong_actor.error
+    assert not wrong_actor.called and "tool subject mismatch" in wrong_actor.error
     allowed = execute(gateway, new_game(), conversation=group_context)
     assert allowed.called and allowed.allowed
     unrelated_private = execute(gateway, new_game(), conversation="im:dm:venue-group:mock-guest")

@@ -36,10 +36,8 @@ def test_private_switch_same_source_different_trace_delivers_reply_once():
     store = InMemoryAgentStore()
     _, runtime, _, _, handler = _stack(store)
     _identity(store, 'friend', friend=True, public_name='群友')
-    store.create_game(conversation_id='wechaty:contact:host', organizer_id='host', organizer_name='发局人',
-                      requirement={'game_type': 'hangzhou_mahjong', 'party_size': 3,
-                                   'planned_start_at': (TEST_NOW + timedelta(hours=2)).isoformat()},
-                      known_players=[], trace_id='seed')
+    store.create_game(conversation_id='wechaty:contact:host', requirement={'game_type': 'hangzhou_mahjong', 'party_size': 3,
+                                   'planned_start_at': (TEST_NOW + timedelta(hours=2)).isoformat()}, trace_id='seed', known_players=[{"customer_id": 'host', "display_name": '发局人'}], registered_by_customer_id='host')
     gateway = ToolGateway(store)
     handle = runtime.handle_user_message
 

@@ -87,9 +87,7 @@ def run_case(case, client, folder, *, assessor=assess_reply_semantics):
         durations=[] if case['fixture'] in {'empty','failed'} else [5,4] if case['fixture']=='limited' else [4]
         for i,duration in enumerate(durations):
             customer=f'seed_owner_{i}';store.upsert_customer(CustomerProfile(customer_id=customer,display_name='发起人'))
-            created=gateway.execute(ToolCall(name='create_game',arguments={'organizer_id':customer,'organizer_name':'发起人',
-                'requirement':{'game_type':'hangzhou_mahjong','stake':'1','smoke_preference':'no_smoke','start_time_kind':'asap_when_full','duration_hours':duration},
-                'known_players':[{'customer_id':customer,'display_name':'发起人','seat_count':3}]}),
+            created=gateway.execute(ToolCall(name='create_game',arguments={'requirement': {'game_type':'hangzhou_mahjong','stake':'1','smoke_preference':'no_smoke','start_time_kind':'asap_when_full','duration_hours':duration}, "known_players": [{'customer_id':customer,'display_name':'发起人','seat_count':3}]}),
                 trace_id=f'prepare:{i}',conversation_id=f'prepare:{i}',sender_id=customer,sender_name='发起人',step_index=1)
             if not created.called or created.error:raise ValueError('empty pool calibration actual fixture failed')
         before=state(store)

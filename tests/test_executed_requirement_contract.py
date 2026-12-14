@@ -180,8 +180,7 @@ def test_real_runtime_keeps_read_binding_across_unrelated_step_then_uses_success
             elif step == 3:
                 proposal = action([ToolCall("search_current_games", {"requirement": {"stake": "2", "smoke_preference": "smoking"}}, call_id="rechecked-read")])
             elif step == 4:
-                proposal = action([ToolCall("create_game", {"organizer_id": "customer", "organizer_name": "客户",
-                    "requirement": context["executed_requirement_contract"]["preserve_requirement"]})])
+                proposal = action([ToolCall("create_game", {"requirement": context["executed_requirement_contract"]["preserve_requirement"], "known_players": [{"customer_id": "customer", "display_name": "客户"}]})])
             elif step == 5:
                 proposal = action([ToolCall("search_customers", {"game_id": context["active_games"][0]["game_id"]})])
             else:

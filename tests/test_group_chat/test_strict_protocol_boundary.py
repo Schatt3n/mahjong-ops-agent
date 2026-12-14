@@ -80,13 +80,11 @@ def test_tomorrow_evening_equivalent_phrases_keep_date_at_all_anchor_hours(hour)
 def test_public_display_distinguishes_same_clock_on_different_dates():
     values = []
     for day in (5, 6):
-        game = Game(game_id=f"game-{day}", conversation_id="private", organizer_id="a", organizer_name="A",
-                    requirement={"start_time_kind": "scheduled"}, planned_start_at=ANCHOR.replace(day=day, hour=19, minute=30))
+        game = Game(game_id=f"game-{day}", conversation_id="private", requirement={"start_time_kind": "scheduled"}, planned_start_at=ANCHOR.replace(day=day, hour=19, minute=30))
         values.append(public_game_start_display(game))
     assert values == ["2026-11-05 19:30", "2026-11-06 19:30"]
 
 
 def test_public_display_keeps_asap_semantics():
-    game = Game(game_id="asap", conversation_id="private", organizer_id="a", organizer_name="A",
-                requirement={"start_time_kind": "asap_when_full"}, planned_start_at=ANCHOR)
+    game = Game(game_id="asap", conversation_id="private", requirement={"start_time_kind": "asap_when_full"}, planned_start_at=ANCHOR)
     assert public_game_start_display(game) == "人齐开"

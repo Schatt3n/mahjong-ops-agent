@@ -13,7 +13,7 @@ from hashlib import sha256
 from time import monotonic
 from typing import Any
 
-from ..group_chat.parsing import explicit_numeric_cap_candidates, explicit_own_party_candidates
+from ..group_chat.parsing import explicit_numeric_cap_candidates, explicit_own_party_candidates, parse_explicit_need
 from ..group_chat.tool_scope import tool_execution_scope
 from ..group_chat.topic_context import verified_board_claim_reference
 from ..hooks import HookManager
@@ -42,7 +42,8 @@ from ..tool_consistency import (
 from ..domains.tools import ToolGateway
 from ..domains.creation_authorization import (
     check_creation_authorization, creation_clock_conflict, customer_authorization_evidence,
-    delegated_private_creation_needs_gameplay, private_creation_needs_party_review,
+    delegated_private_creation_needs_gameplay, is_verified_trusted_proxy_creation,
+    private_creation_needs_party_review, private_proxy_creation_requires_lookup,
 )
 from ..domains.customer_play_preference import attendance_preference_agrees
 from ..domains.delivered_game_offer import DELIVERED_GAME_OFFER, ordinary_private_message
@@ -58,6 +59,7 @@ from ..domains.participation_authorization import (
     check_booked_withdrawal, check_unknown_duration_participation, customer_participation_deadline,
     ordinary_private_withdrawal,
 )
+from ..domains.recruitment_options import declared_companion_conflict
 from ..domains.stake_values import parse_number, stake_options
 from ..domains.table_availability_authorization import (
     check_table_availability, has_table_duration_mention, qualified_table_clock, requires_table_clock_review,
@@ -85,8 +87,23 @@ def input_batch_run_is_stale(store: Any, message: UserMessage) -> bool:
     return current is None or current.batch_id != batch_id or current.version != batch_version
 
 
+def _normalized_unique_profile_game(customer: Any) -> str | None:
+    """将客户画像中的唯一常打玩法归一为标准玩法标识（如『杭州麻将』-> hangzhou_mahjong）。"""
+    prefs = {
+        parse_explicit_need(str(v)).get("requested_game", str(v))
+        for v in (getattr(customer, "preferred_games", None) or [])
+        if str(v).strip()
+    }
+    return next(iter(prefs)) if len(prefs) == 1 else None
+
+
 def _label_exploratory_gameplay(
-    store: AgentStore, message: UserMessage, result: ToolResult, verified: dict | None, context: dict,
+    store: AgentStore,
+    message: UserMessage,
+    result: ToolResult,
+    verified: dict | None,
+    context: dict,
+    observed_results: list[ToolResult] | None = None,
 ) -> ToolResult:
     """本人范围无玩法来源时保留实际查询，将玩法筛选仅作为候选探索。"""
     metadata = message.metadata or {}
@@ -102,11 +119,22 @@ def _label_exploratory_gameplay(
         return result
     customer = store.customers.get(message.sender_id)
     if customer is not None:
-        if set(customer.preferred_games) == {game_type}:
+        if _normalized_unique_profile_game(customer) == game_type:
             return result
         preference = store.completed_game_preference(message.sender_id)
         if preference and preference["game_type"] == game_type and attendance_preference_agrees(customer, preference):
             return result
+    for obs in observed_results or []:
+        if obs.name != "search_customers" or not obs.called or not obs.allowed or obs.error:
+            continue
+        eligible_ids = [
+            str((c.get("customer") or {}).get("customer_id") or "")
+            for c in ((obs.result or {}).get("candidates") or [])
+            if isinstance(c, dict) and c.get("trusted_proxy_booking_eligible") is True
+        ]
+        if len(eligible_ids) == 1 and (beneficiary := store.customers.get(eligible_ids[0])) is not None:
+            if _normalized_unique_profile_game(beneficiary) == game_type:
+                return result
     prior_offer = context.get(DELIVERED_GAME_OFFER) or {}
     if (prior_offer.get("terms") or {}).get("game_type") == game_type:
         return result
@@ -359,6 +387,22 @@ class ToolExecutionService:
         ``after_tool_execute`` Hook 会间接唤起 Runtime 注册的匹配和群看板触发器。
         """
 
+        # 原席仍被占用时无需先修复建局人数。先回填原桌事实，待顾客厘清再进入写入校验。
+        if call.name == "create_game" and ordinary_private_message(message):
+            definition = self.tool_gateway.tools.get(call.name)
+            if definition is not None and validate_schema(call.arguments, definition.schema) is None:
+                conflict = declared_companion_conflict(
+                    self.store, arguments=call.arguments, conversation_id=message.conversation_id,
+                    actor_customer_id=message.sender_id,
+                )
+                if conflict:
+                    result = ToolResult(
+                        name=call.name, called=False, allowed=False, call_id=call_id,
+                        error=str(conflict), result=conflict.feedback(),
+                    )
+                    self.trace_recorder.record(trace_id, "tool_result", result.to_dict(), level="WARN")
+                    return SingleToolExecution(result=result, blocked_by_consistency=True)
+
         explicit_fact_error, explicit_fact_reference = validate_explicit_task_fact_consistency(
             call,
             context_payload,
@@ -400,7 +444,6 @@ class ToolExecutionService:
                 and self.creation_authorization_client is not None and ordinary_private_message(message)
                 and not (metadata.get("source") == "group_private_continuation"
                          or metadata.get("group_topic_source") or metadata.get("input_source") == "system_trigger")
-                and call.arguments.get("organizer_id") == message.sender_id
                 and tool_execution_scope(self.tool_gateway.store, message) is None):
             availability = (context_payload or {}).get("verified_table_availability") or {}
             if floor := verified_flexible_arrival_floor(
@@ -506,7 +549,13 @@ class ToolExecutionService:
             rechecked = (context.get("verified_table_read_rechecks", {}).get(lookup_scope)
                          if call.name == "search_current_games" and lookup_scope in ("personal", "specific_table") else None)
             verified = rechecked or primary
-            error = validate_table_availability(call, verified, require_duration_evidence=duration_write)
+            effective_verified = (
+                {**(verified or {}), "lookup_scope": "personal"}
+                if (call.name in {"search_current_games", "create_game"}
+                    and is_verified_trusted_proxy_creation(self.store, call, message))
+                else verified
+            )
+            error = validate_table_availability(call, effective_verified, require_duration_evidence=duration_write)
             smoke_source = (verified or {}).get("specific_table_smoke") or context.get("verified_named_table_smoke") or {}
             smoke_question_conflict = not error and named_smoke and smoke_source and named_smoke != {smoke_source["value"]}
             if smoke_question_conflict:
@@ -596,6 +645,14 @@ class ToolExecutionService:
         creation_scope = None
         if (call.name == "create_game" and tool_execution_scope(self.tool_gateway.store, message) is None
                 and definition is not None and validate_schema(call.arguments, definition.schema) is None):
+            if private_proxy_creation_requires_lookup(self.store, call, message, observed_results):
+                error = "替熟客代约建局前，尚未查询核验该熟客的关系与画像。"
+                result = ToolResult(name=call.name, called=False, allowed=False, call_id=call_id, error=error, result={
+                    "validation_error": {"code": "proxy_booking_relationship_unverified", "message": error},
+                    "instruction": "先调用 search_customers(name_query=...) 核验熟客关系与画像；确认 trusted_proxy_booking_eligible=true 且条件明确后，再将对方放入 known_players（占1席）调用 create_game。",
+                })
+                self.trace_recorder.record(trace_id, "tool_result", result.to_dict(), level="WARN")
+                return SingleToolExecution(result=result, blocked_by_consistency=True)
             if self.creation_authorization_client is not None:
                 # 审核可能等待模型，必须在输入栅栏之外执行。写入前重新核对运行版本。
                 creation_scope = check_creation_authorization(
@@ -607,7 +664,7 @@ class ToolExecutionService:
                 creation_scope = CREATION_PARTY_UNCONFIRMED
         continued_play_until = None
         if (creation_scope == "create" and self.table_availability_client is not None and not verified
-                and ordinary_private_message(message) and call.arguments.get("organizer_id") == message.sender_id
+                and ordinary_private_message(message)
                 and not call.arguments.get("alternative_to_game_id") and isinstance(proposed_requirement, dict)):
             # 带回同一待组桌的已约定时间，或只给本人解释的旧偏好。
             continued_play_until = check_table_availability(
@@ -730,7 +787,7 @@ class ToolExecutionService:
             )
         result.call_id = call_id
         result = apply_approximate_opening_search_evidence(result, verified)
-        result = _label_exploratory_gameplay(self.store, message, result, verified, context)
+        result = _label_exploratory_gameplay(self.store, message, result, verified, context, observed_results)
         if (call.name == "search_current_games" and result.called and result.allowed and not result.error
                 and result.result.get("lookup_scope") == "specific_table" and ordinary_private_message(message)
                 and ((verified or {}).get("conditional_opening_quote") or (primary or {}).get("conditional_opening_quote"))):
@@ -753,12 +810,12 @@ class ToolExecutionService:
                         ),
                     }})
         if (call.name == "create_game" and result.called and result.allowed and not result.error
-                and ordinary_private_message(message) and call.arguments.get("organizer_id") == message.sender_id):
+                and ordinary_private_message(message)):
             # 只回灌给本人。成局提醒按已提交的局况核对当前资格；柔性时点仍须有本轮或同目标原话。
             game = result.result.get("game")
             if isinstance(game, dict) and (game_id := game.get("game_id")):
                 notice = full_table_notice_creation_receipt(
-                    self.store, game_id, conversation_id=message.conversation_id, organizer_id=message.sender_id, at=now(),
+                    self.store, game_id, conversation_id=message.conversation_id, customer_id=message.sender_id, at=now(),
                 )
                 if notice is not None:
                     result = replace(result, result={**result.result, "full_table_notice": notice})

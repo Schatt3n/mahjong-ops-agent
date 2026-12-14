@@ -181,11 +181,7 @@ def test_pure_visual_context_cannot_authorize_booking(local_agent_http):
     )
     scope = tool_execution_scope(runtime.store, message)
     assert scope == "visual_read_only"
-    call = ToolCall(name="create_game", arguments={
-        "organizer_id": THREAD, "organizer_name": "合成联系人",
-        "requirement": {"requested_game": "hangzhou_mahjong", "stake": "0.5", "known_player_count": 2},
-        "known_players": [],
-    })
+    call = ToolCall(name="create_game", arguments={"requirement": {"requested_game": "hangzhou_mahjong", "stake": "0.5", "known_player_count": 2}, "known_players": [{"customer_id": THREAD, "display_name": "合成联系人"}]})
     result = runtime.tool_gateway.execute(
         call, trace_id="visual-business-scope", conversation_id=CONVERSATION,
         sender_id=THREAD, sender_name="合成联系人", step_index=1, execution_scope=scope,

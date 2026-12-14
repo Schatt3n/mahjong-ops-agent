@@ -20,21 +20,14 @@ def store(request, tmp_path):
 
 
 def _create_open_game(store, *, stake: str = "0.5") -> None:
-    store.create_game(
-        conversation_id="source-conversation",
-        organizer_id="owner-customer",
-        organizer_name="发起人",
-        requirement={
+    store.create_game(conversation_id="source-conversation", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": stake,
             "smoke_preference": "no_smoke",
             "start_time_kind": "asap_when_full",
             "needed_seats": 3,
             "user_visible_summary": f"{stake}无烟，人齐开",
-        },
-        known_players=[{"customer_id": "owner-customer", "display_name": "发起人"}],
-        trace_id="setup-search-classification",
-    )
+        }, trace_id="setup-search-classification", known_players=[{"customer_id": "owner-customer", "display_name": "发起人"}], registered_by_customer_id="owner-customer")
 
 
 def _execute_search(store, *, sender_id: str) -> dict:
@@ -186,11 +179,7 @@ def test_candidate_search_excludes_requester_and_existing_players(store) -> None
 
 
 def _create_three_seat_party_game(store):
-    game, _ = store.create_game(
-        conversation_id="candidate-search-conversation",
-        organizer_id="requester",
-        organizer_name="发起人",
-        requirement={
+    game, _ = store.create_game(conversation_id="candidate-search-conversation", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "1",
             "smoke_preference": "no_smoke",
@@ -198,8 +187,7 @@ def _create_three_seat_party_game(store):
             "known_player_count": 3,
             "needed_seats": 1,
             "seat_format": "371",
-        },
-        known_players=[
+        }, trace_id="setup-three-seat-party-game", known_players=[
             {
                 "customer_id": "requester",
                 "display_name": "发起人",
@@ -207,9 +195,7 @@ def _create_three_seat_party_game(store):
                 "known_member_ids": ["requester"],
                 "anonymous_seat_count": 2,
             }
-        ],
-        trace_id="setup-three-seat-party-game",
-    )
+        ], registered_by_customer_id="requester")
     return game
 
 

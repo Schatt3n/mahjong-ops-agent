@@ -144,9 +144,8 @@ def test_owner_replay_0146_uses_scoped_lookup_or_actual_unbounded_table_receipt(
                 "table": table, "prior_reads": [],
                 "soft_end": terms | {"play_until_at": "2026-11-25T23:00:00+08:00", "source_message_id": current["message_id"]}}
     tool_name, args, reply = (
-        ("create_game", {"organizer_id": guest, "organizer_name": "顾客", "known_players": [
-            {"customer_id": guest, "display_name": "顾客"}],
-            "requirement": terms | {"start_time_kind": "asap_when_full"}},
+        ("create_game", {"requirement": terms | {"start_time_kind": "asap_when_full"}, "known_players": [
+            {"customer_id": guest, "display_name": "顾客"}]},
          "给你记上了，还差三个人。几点散场还没定。") if create else
         ("search_current_games", {"lookup_scope": "personal", "requirement": terms},
          "这会儿红中两三块的没查到。"))

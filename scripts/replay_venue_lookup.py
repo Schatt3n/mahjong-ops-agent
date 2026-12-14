@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 from mahjong_agent_runtime import SQLiteAgentStore  # noqa: E402
+from scripts.eval_game_evidence import single_self_registered_seat  # noqa: E402
 from scripts.replay_venue_consent import (  # noqa: E402
     ReplaySource, _deliver_replay_message, _delivered_reply, _load_archived_turns, _load_portable_fixture,
     _run_venue_replay, _snapshot, _successful_tools,
@@ -122,7 +123,7 @@ def _control_game_created(game: dict | None, creates: list[dict], control: Messa
     tool_game = (creates[0].get("result", {}).get("game") or {}) if len(creates) == 1 else {}
     return bool(
         game and tool_game.get("status") == "forming" and tool_game.get("game_id") == game["game_id"]
-        and game["status"] in {"forming", "inviting"} and game["organizer_id"] == control.sender_id
+        and game["status"] in {"forming", "inviting"} and single_self_registered_seat(game, control.sender_id)
         and _control_terms_match(game["requirement"], control, game_type)
     )
 

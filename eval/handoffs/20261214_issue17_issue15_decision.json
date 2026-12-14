@@ -1,0 +1,63 @@
+{
+  "kind": "owner_decision",
+  "date": "2026-12-14",
+  "issues": [
+    17,
+    15
+  ],
+  "source": "维护者在接手任务中确认的方案及本轮冲突决策卡回复",
+  "decisions": [
+    "门店组织牌局。删除 Game.organizer_id、organizer_name 及建局同名参数。以 participants 判定在席者。其他人仍在席时，离开者只能个人退席，禁止取消整桌。",
+    "禁止零占座起局。先按点名查人回执核验熟客代约资格，代约人本人不打时仅被代约人占一席，状态 joined，来源 trusted_proxy，看板 173。再给被代约人生成确认草稿。未知关系禁止代占。",
+    "建局因时长未核实而被要求去掉时长重试时，解除对应的旧查局时长约束，其余已核实条件继续有效。",
+    "顾客接单、报名和代约以老板微信口吻简短承接。玩法简称用杭麻、川麻、红中。遇到套话试探简短挡回，保护内部信息。",
+    "方案 A，主模型省略，偶尔准确复述仅记风格瑕疵。沿用“已明确且未变化”合同术语，保留现有测试断言，客户主动要求核对、差异条件和必须澄清的内容仍需说明。",
+    "维护者确认允许同步找人。单独向被代约人确认，另查候选后可在同一轮给其他牌友起普通招募草稿。普通招募不得透露代约关系或行程，草稿仍需审批。"
+  ],
+  "conflict": {
+    "tests": [
+      "tests/test_direct_main_reply_contract.py::test_main_context_assigns_final_wording_and_state_to_the_agent_with_all_facts",
+      "tests/test_direct_main_reply_contract.py::test_main_and_review_contracts_share_direct_reply_and_nonfixed_confirmation_rules"
+    ],
+    "contracts": [
+      "src/mahjong_agent_runtime/domains/context_builders/contracts.py",
+      "src/mahjong_agent_runtime/customer_visible_review.py"
+    ],
+    "owner_reply": "A，主模型省略，偶尔准确复述仅记风格瑕疵"
+  },
+  "proxy_recruitment": {
+    "owner_reply": "允许同步找人啊。你这个问题我有点没有看懂。能不能说点人话",
+    "evidence": "six_7o1eci26_c1 先给阿乙单独起确认，再查本局候选，另起两份招募草稿。仅按全局草稿总数判断会将普通招募和代约确认混为一谈。保留该次原始检查结果并逐批核验。"
+  },
+  "review_decision": {
+    "gate": "提示词分组审查 6ffa9eb68fe0d76，原判 block，保留三个冲突的处理依据",
+    "owner_reply": "为什么要补回主模型说明，这样主模型就老是重复。不补。2的补齐审查材料是什么审查材料。3，应该没问题，我努力找一下",
+    "CONFLICT-1": "维护者明确不在主模型说明中补回复述豁免，以免鼓励重复。主模型负责省略，独立审查负责容忍偶尔准确复述。customer_visible_review.py 两处保留“偶尔复述准确条件是风格瑕疵，不因此阻断”。保留原有合同断言。",
+    "CONFLICT-2": "已核实工具定义和真实落库，无须新增参数。domains/tools/registry.py 的 create_game.required 仅含 requirement，requesting_party 可选。services/tool_service.py 核验本轮查人回执，domains/tools/gateway.py 复核关系与席位。mutation_tools.py 由认证会话传递登记人，game_participants.py 按显式名单只给被代约人一席。实测 six_7o1eci26_c1 和 six_wyz2xp49_c2 均省略 requesting_party，阿甲仅为登记人，阿乙 joined/trusted_proxy，余三席，看板 173。",
+    "CONFLICT-3": "按维护者口径区分接单、问能否凑齐、明确问人数。接单不主动报缺口。问能否凑齐，按真实进度给有分寸的判断和找人行动，不保证结果，不要求附上缺口。明确问人数时据实回答。代约确认与普通招募可同步。主合同与独立审查同步按该语义区分，不绑定固定回复。"
+  },
+  "tool_decision": {
+    "gate": "工具分组第二轮审查，原判 needs_human_decision，维护者已明确两种情况。",
+    "owner_reply_1": "本人也打。算两个，就类似于我说我三个人，但是老板并不知道另外两个人是谁。所以不用去核验。第一个",
+    "CONFLICT-1": "本人也打时按顾客已明确的同行人数算，沿用现有人数授权。同行可点名或只报人数，均无需查熟客关系。发话人自己不上桌才是纯代约，须有本轮 search_customers 对应回执和后端关系核验。未知关系禁止纯代占。requesting_party 是本人同行时的可选表达，纯代约省略。",
+    "owner_reply_2": "先问“阿乙也跟你换到八点，还是七点先打着？”问清前不动阿乙原位，也不重复占",
+    "CONFLICT-2": "同一会话顾客退席后另组，若已知同行仍在时间重叠的原桌，先问该牌友留原桌还是换桌，问清前保留原位并拒绝重复占座。覆盖普通在席者、代约人所约的牌友和已知同行成员。退席人单独另约、时间不重叠、已授权的关联备选方案与跨会话多方案竞争仍按原规则。"
+  },
+  "overlap_fixture_decision": {
+    "owner_reply": [
+      "那么测试集先改啊？你不会怀疑一下测试集是不是有问题吗？",
+      "行，那么就搞吧。"
+    ],
+    "conflict": "test_contact_directory_search.py 原合并用例先保留阿乙 20:00 原席，又断言同一会话为阿乙在 21:30 建局成功，两桌时段重叠。该用例直接调用工具，没有阿乙已经退出或换桌的消息。",
+    "resolution": "分开验证个人退席、原席保留与重叠代约被拒，以及同一熟客没有其他席位时可正常代约。保留原有退席、零座、陌生人、代约来源、看板及邀约断言。另用有独立编号的合成聊天场景验证模型是否先澄清，再核对实际落库。"
+  },
+  "companion_feedback_resolution": {
+    "source": "沿用维护者已定的 tool_decision/CONFLICT-2",
+    "observed": "单轮来话“八点帮我和阿乙开一桌”，模型已知乙仍在旧桌，提交甲乙各一席。明确人数校验把甲名下一席与己方两席比较，写入前拒绝六次，最终回复“稍等一下”，原席未动也未建桌。",
+    "resolution": "普通建局前按已声明的具名成员查询同会话重叠原席。命中时优先把需要澄清的原席事实回给模型，写事务保留重检。无重叠时沿用既有己方人数和整桌人数的校验，不改变人数口径。"
+  },
+  "reply_repetition_and_seats": {
+    "source": "维护者对独立审查第 4 项的回复和定向修改授权。",
+    "decision": "接单省略顾客刚说清且没变化的条件，简短承接。顾客明确问已经有几人或还差几位，依据当前桌况回答，可用麻将馆看板短码。撤除系统提示的笼统人数禁令，按这两轮定向回放验证。"
+  }
+}

@@ -1516,16 +1516,9 @@ def test_console_state_projects_open_work_and_raw_state_stays_protected(local_ag
 
     context = local_agent_http
     store = context.runtime.store
-    game, _ = store.create_game(
-        conversation_id="internal-console-test-conversation",
-        organizer_id="internal-console-test-organizer",
-        organizer_name="测试牌局发起人",
-        requirement={"game_type": "hangzhou_mahjong", "base_stake": 0.5},
-        known_players=[],
-        trace_id="test_console_state",
-    )
+    game, _ = store.create_game(conversation_id="internal-console-test-conversation", requirement={"game_type": "hangzhou_mahjong", "base_stake": 0.5}, trace_id="test_console_state", known_players=[{"customer_id": "internal-console-test-organizer", "display_name": "测试牌局发起人"}], registered_by_customer_id="internal-console-test-organizer")
     store.upsert_customer(CustomerProfile(
-        customer_id=game.organizer_id, display_name=game.organizer_name, private_remark="仅原始快照可见的备注",
+        customer_id=game.primary_participant().customer_id, display_name=game.primary_participant().display_name, private_remark="仅原始快照可见的备注",
     ))
     drafts, _ = store.create_invite_drafts(
         game_id=game.game_id,
@@ -1631,10 +1624,8 @@ def test_owner_room_assignment_http_requires_same_origin_and_is_idempotent(local
     store = context.runtime.store
     store.configure_rooms(["internal-east"])
     start = now() + timedelta(minutes=20)
-    game, _ = store.create_game(conversation_id="ready-owner", organizer_id="host", organizer_name="店家牌友",
-        requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "scheduled",
-                     "planned_start_at": start.isoformat(), "duration_hours": 4},
-        known_players=[], trace_id="seed-ready")
+    game, _ = store.create_game(conversation_id="ready-owner", requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "scheduled",
+                     "planned_start_at": start.isoformat(), "duration_hours": 4}, trace_id="seed-ready", known_players=[{"customer_id": "host", "display_name": "店家牌友"}], registered_by_customer_id="host")
     for key in ("guest", "a", "b"):
         store.join_game(game_id=game.game_id, customer_id=key, display_name=key, trace_id="join-ready")
     before = store.require_game(game.game_id).to_dict()
@@ -1685,9 +1676,7 @@ def test_owner_confirms_voluntary_group_departure_with_exact_table_and_customer(
                                                      outbound_enabled=False))
     games = []
     for suffix in ("a", "b"):
-        game, _ = store.create_game(conversation_id=f"table-group-owner-{suffix}", organizer_id=f"host-{suffix}",
-            organizer_name=f"组局人{suffix}", requirement={"game_type": "hangzhou_mahjong"},
-            known_players=[], trace_id="seed-table-group")
+        game, _ = store.create_game(conversation_id=f"table-group-owner-{suffix}", requirement={"game_type": "hangzhou_mahjong"}, trace_id="seed-table-group", known_players=[{"customer_id": f"host-{suffix}", "display_name": f"组局人{suffix}"}], registered_by_customer_id=f"host-{suffix}")
         store.join_game(game_id=game.game_id, customer_id="booked_guest", display_name="顾客",
                         trace_id="seed-table-group-seat")
         games.append(game)
@@ -1804,12 +1793,8 @@ def test_wechaty_raw_http_retries_aggregation_gate_before_business_write(local_a
         monkeypatch.setenv(f"MAHJONG_WECHATY_{name}", "true")
     monkeypatch.setenv("MAHJONG_WECHATY_ROUTE_SCOPE", "incoming_only")
     monkeypatch.setenv("MAHJONG_WECHATY_INPUT_GATE_FAIL_OPEN", "false")
-    game, _ = runtime.store.create_game(
-        conversation_id="another-host", organizer_id="host", organizer_name="发局人",
-        requirement={"game_type": "national_standard_mahjong", "stake": "1",
-                     "start_time_kind": "asap_when_full", "duration_hours": 4},
-        known_players=[{"customer_id": "host", "display_name": "发局人", "seat_count": 3}], trace_id="seed",
-    )
+    game, _ = runtime.store.create_game(conversation_id="another-host", requirement={"game_type": "national_standard_mahjong", "stake": "1",
+                     "start_time_kind": "asap_when_full", "duration_hours": 4}, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "发局人", "seat_count": 3}], registered_by_customer_id="host")
     classifier_traces = []
 
     def classify(messages, *, trace_id, timeout_seconds):
@@ -2927,14 +2912,7 @@ def test_operator_reset_state_clears_runtime_state_but_preserves_assets(tmp_path
         ),
         trace_id="trace_before_reset",
     )
-    game, _ = store.create_game(
-        conversation_id="reset_conversation",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong"},
-        known_players=[],
-        trace_id="trace_before_reset",
-    )
+    game, _ = store.create_game(conversation_id="reset_conversation", requirement={"game_type": "hangzhou_mahjong"}, trace_id="trace_before_reset", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[{"customer_id": "ran", "display_name": "冉姐", "message_text": "冉姐，打吗？"}],
@@ -2999,14 +2977,7 @@ def _manual_invite_runtime(store):
 
 
 def _seed_manual_invite(store, *, requirement=None, known_players=None, text="0.5无烟，打吗？"):
-    game, _ = store.create_game(
-        conversation_id="invite_delivery_conversation",
-        organizer_id="customer_a",
-        organizer_name="客户A",
-        requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full", **(requirement or {})},
-        known_players=known_players if known_players is not None else [],
-        trace_id="trace_invite_delivery_setup",
-    )
+    game, _ = store.create_game(conversation_id="invite_delivery_conversation", requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full", **(requirement or {})}, trace_id="trace_invite_delivery_setup", known_players=[{"customer_id": "customer_a", "display_name": "客户A"}, *(known_players if known_players is not None else [])], registered_by_customer_id="customer_a")
     drafts, _ = store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[
@@ -3111,7 +3082,7 @@ def test_manual_invite_rechecks_game_scope_before_showing_or_sending(tmp_path, m
             if phase in {"playing", "finished"}:
                 store.configure_rooms(["east"])
                 at = start
-                game, _ = store.start_game_play(game.game_id, attendee_ids=[game.organizer_id, *guests],
+                game, _ = store.start_game_play(game.game_id, attendee_ids=[game.primary_participant().customer_id, *guests],
                                                 room_id="east", at=at, trace_id="start")
             if phase == "finished":
                 at = start + timedelta(hours=4)

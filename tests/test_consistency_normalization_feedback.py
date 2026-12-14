@@ -46,9 +46,7 @@ def action_payload(call=None, *, assertions=(), reply='', status='completed', kn
 
 
 def create_call(requirement, *, call_id):
-    return ToolCall(name='create_game', call_id=call_id, arguments={
-        'organizer_id': 'customer', 'organizer_name': '客户', 'requirement': requirement,
-        'requesting_party': {'contact_id': 'customer', 'contact_name': '客户', 'seat_count': 1}}, reason='创建已授权组局')
+    return ToolCall(name='create_game', call_id=call_id, arguments={'requirement': requirement, 'requesting_party': {'contact_id': 'customer', 'contact_name': '客户', 'seat_count': 1}}, reason='创建已授权组局')
 
 
 def assert_no_business_effects(store, gateway):

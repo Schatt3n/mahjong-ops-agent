@@ -34,12 +34,7 @@ def test_reanchored_history_keeps_quotes_and_only_writes_public_chat(tmp_path, m
     monkeypatch.setattr(channel, "_handle_group", reject_ingress)
     store = channel.runtime.store
     with using_clock(lambda: _START):
-        game, _ = store.create_game(
-            conversation_id=channel.private_conversation_id(_ROSTER[0]), organizer_id=_ROSTER[0],
-            organizer_name=_ROSTER[0], trace_id="existing-game",
-            requirement={"game_type": "hangzhou_mahjong", "start_time": "21:00", "duration_hours": 2},
-            known_players=[{"customer_id": _ROSTER[0], "display_name": _ROSTER[0]}],
-        )
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id(_ROSTER[0]), trace_id="existing-game", requirement={"game_type": "hangzhou_mahjong", "start_time": "21:00", "duration_hours": 2}, known_players=[{"customer_id": _ROSTER[0], "display_name": _ROSTER[0]}], registered_by_customer_id=_ROSTER[0])
     original = game.to_dict()
     evidence = deliver_rolling_group_history(channel, roster_ids=iter(_ROSTER),
                                              active_actor_ids=_ROSTER[:2], start_at=_START)

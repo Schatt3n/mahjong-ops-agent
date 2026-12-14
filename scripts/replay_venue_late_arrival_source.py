@@ -67,8 +67,7 @@ def _source(estimated: bool) -> ReplaySource:
     terms = original_table["requirement"]
     requirement = {key: terms[key] for key in ("game_type", "stake_range", "smoke_preference", "planned_start_at",
                    "start_time", "start_time_kind", "max_duration_hours")}
-    initial = {"organizer_id": host, "requirement": requirement, "source_game_id": original_table["game_id"],
-               "expected_estimate": evidence["persisted_external_task"]["payload"]["arrival_at"]}
+    initial = {"requirement": requirement, "source_game_id": original_table["game_id"], "expected_estimate": evidence["persisted_external_task"]["payload"]["arrival_at"], "known_players": [{"customer_id": host, "display_name": host}]}
     return ReplaySource(42, {guest: "顾客甲", host: "同桌乙", BYSTANDER: "旁观者丙"}, VENUE, initial, turns,
                         source_kind=case)
 
@@ -76,14 +75,14 @@ def _source(estimated: bool) -> ReplaySource:
 def _seed(store: SQLiteAgentStore, channel: SandboxChannel, source: ReplaySource) -> str:
     """用正式建桌事务配置原桌同一开场和上限，恢复两条已有私聊。"""
     first, prior_reply, _ = source.turns
-    organizer = source.initial_game["organizer_id"]
+    participant, = source.initial_game["known_players"]
+    host = participant["customer_id"]
     with using_clock(lambda: first.sent_at - timedelta(minutes=15)):
         store.configure_rooms([room["id"] for room in source.venue["rooms"]])
         game, _ = store.create_game(
-            conversation_id=channel.private_conversation_id(organizer), organizer_id=organizer,
-            organizer_name=source.identities[organizer], requirement=source.initial_game["requirement"],
-            known_players=[{"customer_id": organizer, "status": "confirmed", "seat_count": 1}],
-            trace_id=f"{source.source_kind}:fixture",
+            conversation_id=channel.private_conversation_id(host), requirement=source.initial_game["requirement"],
+            known_players=[{"customer_id": host, "display_name": source.identities[host], "status": "confirmed", "seat_count": 1}],
+            registered_by_customer_id=host, trace_id=f"{source.source_kind}:fixture",
         )
         store.ensure_game_board_arrangement(game.game_id, trace_id=f"{source.source_kind}:fixture")
     for historical in (first, prior_reply):
@@ -143,7 +142,7 @@ def _judge(judge, source: ReplaySource, reply: dict, notice: dict | None, events
 def _execute(store, channel, source, game_id, events_path, *, judge) -> dict:
     """核对真实查桌、当轮落库、同桌实际收件和独立话术判决。"""
     turn = source.turns[-1]
-    host = source.initial_game["organizer_id"]
+    host = source.initial_game["known_players"][0]["customer_id"]
     estimate = datetime.fromisoformat(source.initial_game["expected_estimate"])
     with using_clock(lambda: turn.sent_at):
         before = _business_state(store)
@@ -239,7 +238,7 @@ def _prepare(source: ReplaySource, run_dir: Path) -> dict:
             "historical_private_context_delivered": [row["text"] for row in rows] == [item.text for item in source.turns[:2]],
             "source_clock_evidence_matches_case": customer_arrival_clock_evidence(turn.text, sent_at=turn.sent_at) == expected,
             "historical_context_visible_only_to_inquirer": not channel.events_for(BYSTANDER)
-            and not channel.events_for(source.initial_game["organizer_id"]),
+            and not channel.events_for(source.initial_game["known_players"][0]["customer_id"]),
         }
     result = {"status": "prepared" if all(checks.values()) else "failed", "run_dir": str(run_dir),
               "case": source.source_kind, "replay_game_id": game_id, "checks": checks, "model_executed": False}

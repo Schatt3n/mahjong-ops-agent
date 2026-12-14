@@ -36,8 +36,7 @@ def open_game_with_empty_candidates(request, tmp_path):
             conversation_id=message.conversation_id, sender_id=message.sender_id, sender_name=message.sender_name,
             step_index=step, source_message_id=message.message_id)
 
-    created = execute("create_game", {"organizer_id": "requester", "organizer_name": "客户",
-        "requirement": requirement, "known_players": [{"customer_id": "requester", "display_name": "客户", "seat_count": 1}]}, 1)
+    created = execute("create_game", {"requirement": requirement, "known_players": [{"customer_id": "requester", "display_name": "客户", "seat_count": 1}]}, 1)
     assert created.called and created.allowed and not created.error
     searched = execute("search_customers", {"game_id": created.result["game"]["game_id"],
         "requirement": requirement, "exclude_customer_ids": ["requester"], "limit": 8}, 2)

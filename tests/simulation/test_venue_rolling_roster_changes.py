@@ -129,11 +129,8 @@ def test_private_overtime_replays_the_actors_choice_on_the_original_game(tmp_pat
     archive = scenario.channel
     store = archive.runtime.store
     with using_clock(lambda: start):
-        game, _ = store.create_game(conversation_id=archive.private_conversation_id(organizer.sender_id),
-            organizer_id=organizer.sender_id, organizer_name=organizer.name, trace_id="controlled-overtime-roster",
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled",
-                         "planned_start_at": open_at.isoformat(), "start_time": "20:00", "duration_hours": 2},
-            known_players=[])
+        game, _ = store.create_game(conversation_id=archive.private_conversation_id(organizer.sender_id), trace_id="controlled-overtime-roster", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled",
+                         "planned_start_at": open_at.isoformat(), "start_time": "20:00", "duration_hours": 2}, known_players=[{"customer_id": organizer.sender_id, "display_name": organizer.name}], registered_by_customer_id=organizer.sender_id)
         for person in (guest, patient, fourth):
             game, _ = store.join_game(game_id=game.game_id, customer_id=person.sender_id, display_name=person.name,
                                       trace_id="controlled-overtime-roster")

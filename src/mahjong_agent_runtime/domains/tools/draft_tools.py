@@ -27,16 +27,8 @@ def create_invite_drafts(store: AgentStore, call: ToolCall, trace_id: str, conve
             "validation_error": {"code": INVITE_AGREED_DURATION_REQUIRED, "agreed_duration_hours": duration},
             "instruction": instruction,
         })
-    anchor_ids = {
-        member_id
-        for p in game.participants
-        if p.status in {"joined", "confirmed", "arrived"}
-        for member_id in (p.known_member_ids or [p.customer_id])
-    }
-    if game.organizer_id:
-        anchor_ids.add(game.organizer_id)
-    if sender_id:
-        anchor_ids.add(sender_id)
+    # 同桌避嫌锚点仅取当前真正在席的参与者，不将不打牌的发起人/代约人避嫌传染给整桌。
+    anchor_ids = game.active_participant_ids()
     for item in invitations:
         if not isinstance(item, dict):
             continue
@@ -56,7 +48,9 @@ def create_invite_drafts(store: AgentStore, call: ToolCall, trace_id: str, conve
                     "instruction": instruction,
                 },
             )
-        if is_avoided_or_unavailable(store, requester_id=sender_id, candidate=customer, anchor_ids=anchor_ids):
+        # 只有当前会话发话人真正在席上桌时，才将其纳入同桌避嫌锚点；纯代约不打牌时不把代约人避嫌传染给整桌。
+        effective_requester = sender_id if game.has_active_participant(sender_id) else ""
+        if is_avoided_or_unavailable(store, requester_id=effective_requester, candidate=customer, anchor_ids=anchor_ids):
             instruction = (
                 "该牌友当前不可邀约（免打扰或与同桌成员存在避嫌）。"
                 "允许不实际联系直接用真人老板口吻简短圆场（如“联系不上”“他不打”）；"

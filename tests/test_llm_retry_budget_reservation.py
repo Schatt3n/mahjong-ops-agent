@@ -115,11 +115,8 @@ def test_partial_model_write_response_never_executes_and_recovery_writes_once(ki
     clock = FakeClock()
     planned = (now() + timedelta(days=1)).replace(hour=19, minute=30, second=0, microsecond=0)
     create = AgentAction(goal='登记本人的已授权新局', objective_status='needs_tool', reasoning_summary='条件明确后登记',
-        tool_calls=[ToolCall(name='create_game', call_id='create-once', arguments={
-            'organizer_id':'owner', 'organizer_name':'本人',
-            'requirement':{'game_type':'hangzhou_mahjong','stake':'0.5','smoke_preference':'no_smoking',
-                           'start_time_kind':'scheduled','start_time':'19:30','planned_start_at':planned.isoformat()},
-            'requesting_party':{'contact_id':'owner','contact_name':'本人','seat_count':1}}, reason='登记本人需求')],
+        tool_calls=[ToolCall(name='create_game', call_id='create-once', arguments={'requirement': {'game_type':'hangzhou_mahjong','stake':'0.5','smoke_preference':'no_smoking',
+                           'start_time_kind':'scheduled','start_time':'19:30','planned_start_at':planned.isoformat()}, 'requesting_party': {'contact_id':'owner','contact_name':'本人','seat_count':1}}, reason='登记本人需求')],
         stop_reason={'can_stop':False,'why':'等登记结果','pending_work':['登记'],'depends_on_tool_results':True})
     final = AgentAction(goal='登记本人的已授权新局', objective_status='completed', reasoning_summary='真实工具已登记',
         reply_to_user='登记好了。', stop_reason={'can_stop':True,'why':'登记完成','pending_work':[], 'depends_on_tool_results':True})
@@ -175,11 +172,9 @@ def test_post_create_timeout_retries_the_model_step_without_replaying_writes(kin
     trace = InMemoryTraceRecorder()
     planned = (now() + timedelta(days=1)).replace(hour=19, minute=0, second=0, microsecond=0)
     create = AgentAction(goal="为顾客登记四小时局", objective_status="needs_tool", reasoning_summary="明确委托开桌",
-        tool_calls=[ToolCall(name="create_game", call_id="create-once", arguments={"organizer_id": "owner",
-            "organizer_name": "顾客", "requirement": {"game_type": "hangzhou_mahjong", "stake": "1",
+        tool_calls=[ToolCall(name="create_game", call_id="create-once", arguments={"requirement": {"game_type": "hangzhou_mahjong", "stake": "1",
                 "smoke_preference": "no_smoking", "start_time_kind": "scheduled", "start_time": "19:00",
-                "planned_start_at": planned.isoformat(), "duration_hours": 4},
-            "requesting_party": {"contact_id": "owner", "contact_name": "顾客", "seat_count": 1}}, reason="本人明确委托")],
+                "planned_start_at": planned.isoformat(), "duration_hours": 4}, "requesting_party": {"contact_id": "owner", "contact_name": "顾客", "seat_count": 1}}, reason="本人明确委托")],
         stop_reason={"can_stop": False, "why": "等待建局结果", "pending_work": ["建桌"],
             "depends_on_tool_results": True})
     final = AgentAction(goal="为顾客登记四小时局", objective_status="completed", reasoning_summary="确有一次建局，无合适人选",

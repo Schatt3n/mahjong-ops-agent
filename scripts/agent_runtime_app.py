@@ -97,6 +97,7 @@ from mahjong_agent_runtime.llm import (  # noqa: E402
     auxiliary_api_key, auxiliary_api_protocol, auxiliary_response_format, completion_diagnostics, default_base_url,
     is_completion_transport_timeout, llm_conversation_scope,
 )
+from mahjong_agent_runtime.stores.task_store import game_creation_customer_id  # noqa: E402
 from mahjong_agent_runtime.domains.context_builders import turn_payload_for_context  # noqa: E402
 from mahjong_agent_runtime.domains.context_builders.sanitization import sanitize_current_message_for_context
 from mahjong_agent_runtime.forwarded_reference import (
@@ -6768,11 +6769,18 @@ def handle_due_scheduled_agent_task(task: ScheduledAgentTask, trace_id: str) -> 
             },
         )
         return
+    # 任务主体只用于恢复原委托的内部上下文。代约、接管或退席都不能切换到在席人的私聊身份。
+    if game.conversation_id != task.conversation_id or not task.subject_id:
+        raise ValueError("scheduled recruitment conversation mismatch")
+    context_id = task.payload.get("task_context_id")
+    if (context_id != game.creation_task_context_id
+            or (context_id and game_creation_customer_id(runtime.store, game) != task.subject_id)):
+        raise ValueError("scheduled recruitment task context mismatch")
     opened_game, transition = runtime.store.open_game_recruitment(game.game_id, trace_id=trace_id)
     event_message = UserMessage(
-        conversation_id=opened_game.conversation_id,
-        sender_id=opened_game.organizer_id,
-        sender_name=opened_game.organizer_name,
+        conversation_id=task.conversation_id,
+        sender_id=task.subject_id,
+        sender_name=task.subject_name,
         text="该预约局已进入招募窗口，请根据当前事实继续完成找人目标。",
         message_id=task.idempotency_key,
         metadata={
@@ -6780,7 +6788,7 @@ def handle_due_scheduled_agent_task(task: ScheduledAgentTask, trace_id: str) -> 
             "delivery_mode": "internal_only",
             "event_type": "game_recruitment_window_opened",
             "scheduled_task": task.to_dict(),
-            "task_context_id": task.payload.get("task_context_id"),
+            "task_context_id": context_id,
             "game_id": opened_game.game_id,
         },
     )

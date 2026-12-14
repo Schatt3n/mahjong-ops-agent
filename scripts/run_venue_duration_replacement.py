@@ -145,11 +145,8 @@ def run(archive: Path, *, continue_from: Path | None = None) -> bool:
             for uid in (decline, replacement):
                 store.upsert_customer(replace(store.customers[uid], preferred_games=["hangzhou_mahjong"],
                     preferred_stakes=["1"], smoke_preference="no_smoking", preferred_time_tags=["晚上"]))
-            game, _ = store.create_game(conversation_id=channel.private_conversation_id(organizer),
-                organizer_id=organizer, organizer_name=people[organizer].name, known_players=[],
-                requirement={"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "no_smoking",
-                             "planned_start_at": start.isoformat(), "start_time_kind": "scheduled", "duration_hours": 3},
-                trace_id="fixture-existing-table")
+            game, _ = store.create_game(conversation_id=channel.private_conversation_id(organizer), requirement={"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "no_smoking",
+                             "planned_start_at": start.isoformat(), "start_time_kind": "scheduled", "duration_hours": 3}, trace_id="fixture-existing-table", known_players=[{"customer_id": organizer, "display_name": people[organizer].name}], registered_by_customer_id=organizer)
             for uid in (first, second):
                 store.join_game(game_id=game.game_id, customer_id=uid, display_name=people[uid].name, trace_id="fixture-existing-seat")
             drafts, _ = store.create_invite_drafts(game_id=game.game_id, invitations=[{

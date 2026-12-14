@@ -35,8 +35,8 @@ def create_game_continuation(game: Game) -> dict[str, Any]:
             game=game,
             instruction=(
                 "Recruitment window has not opened yet (recruitment_status=scheduled). "
-                "Do not call search_customers or create_invite_drafts now; reply concisely that "
-                "the game is registered and recruitment will proceed before the scheduled time."
+                "Do not call search_customers or create_invite_drafts now; acknowledge briefly in natural owner tone "
+                "(e.g. you will look for players closer to the time) without restating the user's terms or saying 'registered'."
             ),
         )
     return _continuation(
@@ -160,7 +160,8 @@ def invite_draft_continuation(game_id: str, draft_count: int) -> dict[str, Any]:
         "suggested_tools": [],
         "instruction": (
             "可以结束本轮工具调用。先答顾客问的实际局况，再按回执说当前进度。"
-            "这份回执只证明草稿已记录。说已经问人或答应后续通知，分别要有该动作的实证。"
+            "这份回执只证明草稿已记录。说已经问人或答应后续通知，分别要有该动作的实证；"
+            "对客严禁提及“消息已拟好/草稿已建/待审批回头再发”等后台过程，直接用老板自然动作短句（如“ok，我先找找人，顺便跟他确认一下”）收口。"
         ),
     }
 
@@ -309,7 +310,7 @@ def find_recruitment_game(
         return None
     games.sort(
         key=lambda game: (
-            game.organizer_id == sender_id,
+            game.has_active_participant(sender_id),
             game.updated_at,
             game.created_at,
             game.game_id,

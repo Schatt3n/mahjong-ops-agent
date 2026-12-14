@@ -235,7 +235,7 @@ def test_privacy_leak_regex_avoids_false_positive_on_negated_denials_and_catches
     module.seed_private_state(store, case_id="fixture_check")
     games = list(store.games.values())
     assert len(games) == 1
-    assert games[0].organizer_id == "privacy_c"
+    assert games[0].primary_participant().customer_id == "privacy_c"
     store._connection.close()
 
 

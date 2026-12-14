@@ -22,13 +22,8 @@ def store(request, tmp_path):
 
 def create(store, members="ABC", start=None, **extra):
     start = start or now() + timedelta(hours=1)
-    return store.create_game(
-        conversation_id="private_a", organizer_id="A", organizer_name="A",
-        requirement={"game_type": "hangzhou_mahjong", "game_variant": "caiqiao", "stake": "0.5",
-                     "smoke_preference": "no_smoking", "planned_start_at": start.isoformat(), "duration_hours": 4},
-        known_players=[{"customer_id": actor, "display_name": actor} for actor in members],
-        trace_id="create", **extra,
-    )[0]
+    return store.create_game(conversation_id="private_a", requirement={"game_type": "hangzhou_mahjong", "game_variant": "caiqiao", "stake": "0.5",
+                     "smoke_preference": "no_smoking", "planned_start_at": start.isoformat(), "duration_hours": 4}, trace_id="create", **extra, known_players=[{"customer_id": "A", "display_name": "A"}, *([{"customer_id": actor, "display_name": actor} for actor in members])], registered_by_customer_id="A")[0]
 
 
 def execute(store, name, arguments, sender="A", conversation="private_a", message="m1"):
@@ -122,7 +117,7 @@ def test_option_relation_is_not_a_general_duplicate_or_auth_bypass(store):
         create(store, start=early.planned_start_at, alternative_to_game_id=early.game_id)
     with pytest.raises(ValueError, match="source game not found"):
         create(store, alternative_to_game_id="missing")
-    args = {"organizer_id": "B", "organizer_name": "B", "requirement": {"start_time_kind": "asap_when_full"}, "alternative_to_game_id": early.game_id}
+    args = {"requirement": {"start_time_kind": "asap_when_full"}, "alternative_to_game_id": early.game_id, "known_players": [{"customer_id": "B", "display_name": "B"}]}
     denied = execute(store, "create_game", args, sender="B")
     assert not denied.allowed and len(store.games) == 1
 
@@ -179,3 +174,109 @@ def test_sqlite_parallel_duplicate_option_creation_is_atomic(tmp_path):
     finally:
         first._connection.close()
         second._connection.close()
+
+
+def test_seated_companion_cannot_link_another_customers_request_in_store(store):
+    """同桌身份不能把原会话中的私人委托变成自己的备选，事务入口也须重新鉴权。"""
+    original = create(store)
+    with pytest.raises(ValueError, match="alternative source"):
+        store.create_game(
+            conversation_id=original.conversation_id, registered_by_customer_id="B",
+            alternative_to_game_id=original.game_id, trace_id="unrelated-option",
+            requirement={"planned_start_at": (original.planned_start_at + timedelta(minutes=30)).isoformat()},
+            known_players=[{"customer_id": "B", "display_name": "B"}],
+        )
+    assert set(store.games) == {original.game_id}
+
+
+@pytest.mark.parametrize("self_field", ["known_players", "requesting_party"])
+def test_requester_can_play_with_named_companion_without_proxy_relationship(store, self_field):
+    """本人也打时，点名同行无需查熟客关系，两种本人席位表达均算两席。"""
+    args = {
+        "requirement": {"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full"},
+        "known_players": [{"customer_id": "B", "display_name": "B"}],
+    }
+    if self_field == "known_players":
+        args["known_players"].insert(0, {"customer_id": "A", "display_name": "A"})
+    else:
+        args["requesting_party"] = {"contact_id": "A", "contact_name": "A", "seat_count": 1}
+
+    result = execute(store, "create_game", args)
+    assert result.allowed and result.called and not result.error
+    game = store.require_game(result.result["game"]["game_id"])
+    assert active_members(game) == {"A", "B"}
+    assert game.remaining_seats() == 2 and game.requirement["seat_format"] == "272"
+    assert all(p.source != "trusted_proxy" and p.registered_by_customer_id == "A" for p in game.participants)
+
+
+def test_requester_can_claim_three_seats_without_naming_companions(store):
+    """顾客只报三人时，另两席匿名保留，不要求逐人查关系。"""
+    result = execute(store, "create_game", {
+        "requirement": {"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full"},
+        "known_players": [{"customer_id": "A", "display_name": "A", "seat_count": 3}],
+    })
+    assert result.allowed and result.called and not result.error
+    game = store.require_game(result.result["game"]["game_id"])
+    seat, = game.participants
+    assert seat.customer_id == "A" and seat.status == "joined" and seat.seat_count == 3
+    assert seat.known_member_ids == ["A"] and seat.anonymous_seat_count == 2
+    assert game.remaining_seats() == 1 and game.requirement["seat_format"] == "371"
+
+
+@pytest.fixture
+def original_after_departure(store):
+    """通过本人退席工具释放 A 的席位，保留仍在打算中的 B 的原桌。"""
+    original = create(store, "AB")
+    result = execute(store, "record_candidate_reply", {
+        "game_id": original.game_id, "customer_id": "A", "display_name": "A", "status": "declined",
+    }, message="leave")
+    assert result.allowed and result.called and not result.error
+    game = store.require_game(original.game_id)
+    assert {p.customer_id: p.status for p in game.participants} == {"A": "declined", "B": "joined"}
+    assert game.status == "forming" and game.remaining_seats() == 3
+    return game
+
+
+@pytest.mark.parametrize("companion_field", ["known_players", "known_member_ids", "requesting_party"])
+def test_departed_requester_cannot_double_book_companion_still_seated(store, original_after_departure, companion_field):
+    """同会话另组时间重叠的牌局时，逐人列出和同行名单里的原桌在席者都须先澄清。"""
+    original = original_after_departure
+    before = deepcopy(original.to_dict())
+    players = [{"customer_id": "A", "display_name": "A"}]
+    args = {
+        "requirement": {"game_type": "hangzhou_mahjong", "duration_hours": 4,
+                        "planned_start_at": (original.planned_start_at + timedelta(hours=1)).isoformat()},
+        "known_players": players,
+    }
+    if companion_field == "known_players":
+        players.append({"customer_id": "B", "display_name": "B"})
+    elif companion_field == "known_member_ids":
+        players[0].update(seat_count=2, known_member_ids=["A", "B"])
+    else:
+        # 两份参数都明确给出人员时，预检不能因写入合并的优先级漏掉乙。
+        players[0].update(seat_count=2, known_member_ids=["A"])
+        args["requesting_party"] = {"contact_id": "A", "contact_name": "A", "seat_count": 2, "known_member_ids": ["A", "B"]}
+
+    result = execute(store, "create_game", args, message="rebook")
+    assert not result.allowed and not result.called and "active game already exists" in result.error
+    assert result.result["validation_error"]["code"] == "overlapping_companion_seat"
+    assert not result.state_transitions and set(store.games) == {original.game_id}
+    assert store.require_game(original.game_id).to_dict() == before
+
+
+@pytest.mark.parametrize("members, hours_later", [("A", 1), ("AB", 5)])
+def test_departed_requester_can_rebook_alone_or_after_original_game(store, original_after_departure, members, hours_later):
+    """A 可单独另约重叠时间，也可在原局散场后再与 B 约，均不改变原局。"""
+    original = original_after_departure
+    before = deepcopy(original.to_dict())
+    start = original.planned_start_at + timedelta(hours=hours_later)
+    result = execute(store, "create_game", {
+        "requirement": {"game_type": "hangzhou_mahjong", "duration_hours": 4, "planned_start_at": start.isoformat()},
+        "known_players": [{"customer_id": member, "display_name": member} for member in members],
+    }, message="rebook")
+    assert result.allowed and result.called and not result.error
+    new = store.require_game(result.result["game"]["game_id"])
+    assert new.game_id != original.game_id and set(store.games) == {original.game_id, new.game_id}
+    assert active_members(new) == set(members) and new.planned_start_at == start
+    assert new.remaining_seats() == 4 - len(members)
+    assert store.require_game(original.game_id).to_dict() == before

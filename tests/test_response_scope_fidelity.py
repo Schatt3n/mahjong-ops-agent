@@ -23,11 +23,8 @@ def scoped_store(request, tmp_path):
     for customer_id, public_name in [('summer', '夏日'), ('smile', '笑脸'), ('kexing', '可星')]:
         store.upsert_customer(CustomerProfile(customer_id=customer_id, display_name='PRIVATE_'+customer_id,
             public_name=public_name, private_remark='PRIVATE_REMARK_'+customer_id))
-    store.create_game(conversation_id='current', organizer_id='summer', organizer_name='PRIVATE_summer',
-        requirement={'game_type':'hangzhou_mahjong','stake':'0.5','start_time_kind':'asap_when_full',
-                     'user_visible_summary':'七点三缺一'},
-        known_players=[{'customer_id':customer_id,'display_name':'PRIVATE_'+customer_id} for customer_id in ('summer','smile','kexing')],
-        trace_id='fixture')
+    store.create_game(conversation_id='current', requirement={'game_type':'hangzhou_mahjong','stake':'0.5','start_time_kind':'asap_when_full',
+                     'user_visible_summary':'七点三缺一'}, trace_id='fixture', known_players=[{"customer_id": 'summer', "display_name": 'PRIVATE_summer'}, *([{'customer_id':customer_id,'display_name':'PRIVATE_'+customer_id} for customer_id in ('summer','smile','kexing')])], registered_by_customer_id='summer')
     yield store
     if request.param == 'sqlite':
         store._connection.close()
@@ -59,12 +56,8 @@ def test_authorized_projection_retains_summary_but_conditions_its_preservation(s
 
 def test_live_seats_take_precedence_over_saved_summary_after_join(scoped_store):
     """同一局加入后，以实时座位核对人数，保留旧摘要中的公开识别信息。"""
-    game, _ = scoped_store.create_game(
-        conversation_id='current', organizer_id='customer', organizer_name='客户',
-        requirement={'game_type': 'hangzhou_mahjong', 'stake': '1', 'start_time_kind': 'asap_when_full',
-                     'user_visible_summary': '七点星月的局，1缺3'},
-        known_players=[{'customer_id': 'customer', 'display_name': '客户'}], trace_id='count-create',
-    )
+    game, _ = scoped_store.create_game(conversation_id='current', requirement={'game_type': 'hangzhou_mahjong', 'stake': '1', 'start_time_kind': 'asap_when_full',
+                     'user_visible_summary': '七点星月的局，1缺3'}, trace_id='count-create', known_players=[{'customer_id': 'customer', 'display_name': '客户'}], registered_by_customer_id='customer')
     scoped_store.join_game(game_id=game.game_id, customer_id='guest', display_name='客人', trace_id='count-join')
     message, context = _build(scoped_store, '我那局现在几个人了')
     summary = next(item for item in context['active_game_visible_summaries'] if item['game_id'] == game.game_id)

@@ -94,9 +94,8 @@ def test_wechaty_room_departure_requires_bridge_proof_and_exact_active_managemen
     with using_clock(lambda: seed_at):
         store.upsert_channel_identity(ChannelIdentity(channel="wechaty", external_user_id=guest, customer_id="customer-guest",
             public_name="客人", private_conversation_id=f"wechaty:contact:{guest}", can_private_message=True, is_friend=True))
-        game, _ = store.create_game(conversation_id="owner", organizer_id="host", organizer_name="老板",
-            requirement={"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "scheduled",
-                         "planned_start_at": (seed_at + timedelta(hours=1)).isoformat()}, known_players=[], trace_id="create")
+        game, _ = store.create_game(conversation_id="owner", requirement={"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "scheduled",
+                         "planned_start_at": (seed_at + timedelta(hours=1)).isoformat()}, trace_id="create", known_players=[{"customer_id": "host", "display_name": "老板"}], registered_by_customer_id="host")
         store.join_game(game_id=game.game_id, customer_id="customer-guest", display_name="客人", trace_id="book")
         store.bind_table_group(game_id=game.game_id, room_id=room_id, trace_id="bind")
 

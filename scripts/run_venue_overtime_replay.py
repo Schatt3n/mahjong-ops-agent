@@ -62,11 +62,9 @@ def _fixture(store, archive: Path, *, client, actor):
     channel = SandboxChannel(runtime, room_id="overtime-probe", archive_path=archive / "chat.sqlite3",
                              identities={person.sender_id: person.name for person in roster})
     with using_clock(lambda: start):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host.sender_id),
-            organizer_id=host.sender_id, organizer_name=host.name, trace_id=f"{CASE}:fixture",
-            requirement={"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "scheduled",
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host.sender_id), trace_id=f"{CASE}:fixture", requirement={"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "scheduled",
                          "planned_start_at": opening.isoformat(), "start_time": opening.strftime("%H:%M"),
-                         "duration_kind": "fixed", "duration_hours": duration}, known_players=[])
+                         "duration_kind": "fixed", "duration_hours": duration}, known_players=[{"customer_id": host.sender_id, "display_name": host.name}], registered_by_customer_id=host.sender_id)
         for person in (guest, member_a, member_b):
             game, _ = store.join_game(game_id=game.game_id, customer_id=person.sender_id, display_name=person.name,
                                       trace_id=f"{CASE}:fixture")

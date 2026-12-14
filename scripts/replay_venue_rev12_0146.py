@@ -23,7 +23,10 @@ from mahjong_agent_runtime.domains.full_table_notice import (  # noqa: E402
 from mahjong_agent_runtime.group_chat import BOARD_TASK_TYPE  # noqa: E402
 from mahjong_agent_runtime.llm import OpenAICompatibleAgentClient  # noqa: E402
 from mahjong_agent_runtime.models import using_clock  # noqa: E402
-from scripts.replay_venue_consent import _deliver_replay_message, _delivered_reply, _successful_tools  # noqa: E402
+from scripts.eval_game_evidence import single_self_registered_seat  # noqa: E402
+from scripts.replay_venue_consent import (  # noqa: E402
+    _deliver_replay_message, _delivered_reply, _successful_tools,
+)
 from scripts.replay_venue_mixed_board import _business_state  # noqa: E402
 from scripts.replay_venue_rev10 import Rev10Archive, _indexed, _prepare_owner, _rows  # noqa: E402
 from scripts.replay_venue_rev10_owner import _FrozenPrivateGuard, _local  # noqa: E402
@@ -131,11 +134,7 @@ def _seed(store: SQLiteAgentStore, channel: SandboxChannel, source: dict) -> str
     if existing:
         host = existing["organizer_id"]
         with using_clock(lambda: _local(existing["created_at"])):
-            game, _ = store.create_game(
-                conversation_id=channel.private_conversation_id(host), organizer_id=host,
-                organizer_name=channel.owner_friends[host], known_players=[], trace_id="rev12-0146-original-table",
-                requirement={field: existing["requirement"][field] for field in _GAME_TERMS},
-            )
+            game, _ = store.create_game(conversation_id=channel.private_conversation_id(host), trace_id="rev12-0146-original-table", requirement={field: existing["requirement"][field] for field in _GAME_TERMS}, known_players=[{"customer_id": host, "display_name": channel.owner_friends[host]}], registered_by_customer_id=host)
             if (game.status.value, game.remaining_seats(), game.planned_end_at.isoformat()) != (
                 existing["status"], existing["remaining_seats"], existing["planned_end_at"]
             ):
@@ -204,8 +203,6 @@ def _creation_checks(before: tuple, after: tuple, tools: list[dict], store: SQLi
     game_id = receipt.get("game", {}).get("game_id")
     game = after[0].get(game_id, {})
     terms = game.get("requirement", {})
-    occupied = [(row["customer_id"], row["seat_count"]) for row in game.get("participants", [])
-                if row["status"] in {"confirmed", "joined"}]
     notice_receipt = receipt.get("full_table_notice")
     notice_tasks = _notice_tasks(store, game_id)
     contact = full_table_private_contact(store, store.require_game(game_id), room_id=_ROOM, customer_id=sender) if game else None
@@ -213,7 +210,7 @@ def _creation_checks(before: tuple, after: tuple, tools: list[dict], store: SQLi
     checks = {
         "only_authorized_table_and_one_owner_seat": bool(game and game_id not in before[0]
             and {key: value for key, value in after[0].items() if key != game_id} == before[0]
-            and before[1:] == after[1:] and game["organizer_id"] == sender and occupied == [(sender, 1)]
+            and before[1:] == after[1:] and single_self_registered_seat(game, sender)
             and game["status"] == "forming" and game["remaining_seats"] == 3
             and terms.get("game_type") == "red_center_mahjong" and terms.get("stake_range") == {"min": 2.0, "max": 3.0}),
         "approximate_duration_does_not_form_an_agreement": bool(game and not _APPROXIMATE_NOT_FIXED & terms.keys()
@@ -313,7 +310,7 @@ def _publish_controlled_board(store: SQLiteAgentStore, channel: SandboxChannel, 
     try:
         durable = reopened.get_board_snapshot_by_message_id(_ROOM, snapshot["external_message_id"])
         game = reopened.require_game(game_id)
-        seat_fact = {"organizer": game.organizer_id.removeprefix("venue-sender-"),
+        seat_fact = {"organizer": game.primary_participant().customer_id.removeprefix("venue-sender-"),
                      "seats_total": game.seats_total, "open": game.remaining_seats(),
                      "people": [{"customer": person.customer_id.removeprefix("venue-sender-"),
                                  "seat_count": person.seat_count, "status": person.status}

@@ -100,10 +100,7 @@ def _ready_game(channel, *, host=_HOST, confirmed=(_B, _C), anonymous=1, planned
     if planned_start is not None:
         requirement.update(start_time_kind="scheduled", planned_start_at=planned_start.isoformat())
     with using_clock(lambda: _AT - timedelta(minutes=1)):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host.sender_id),
-            organizer_id=host.sender_id, organizer_name=host.name, requirement=requirement,
-            known_players=[{"customer_id": host.sender_id, "seat_count": anonymous + 1, "anonymous_seat_count": anonymous}],
-            trace_id=f"offline-companion-table:{host.sender_id}")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host.sender_id), requirement=requirement, trace_id=f"offline-companion-table:{host.sender_id}", known_players=[{"display_name": host.name, "customer_id": host.sender_id, "seat_count": anonymous + 1, "anonymous_seat_count": anonymous}], registered_by_customer_id=host.sender_id)
         for person in confirmed:
             game, _ = store.join_game(game_id=game.game_id, customer_id=person.sender_id, display_name=person.name,
                                      trace_id=f"offline-companion-claim:{host.sender_id}:{person.sender_id}")

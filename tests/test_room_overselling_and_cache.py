@@ -46,21 +46,14 @@ class _CaptureMessenger:
 
 
 def _create_forming(store, *, organizer_id: str, start_at: datetime, smoke: str = "any", duration_hours: int = 4):
-    game, _ = store.create_game(
-        conversation_id=f"dm:{organizer_id}",
-        organizer_id=organizer_id,
-        organizer_name=organizer_id,
-        requirement={
+    game, _ = store.create_game(conversation_id=f"dm:{organizer_id}", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "1",
             "smoke_preference": smoke,
             "start_time_kind": "scheduled",
             "planned_start_at": start_at.isoformat(),
             "duration_hours": duration_hours,
-        },
-        known_players=[],
-        trace_id=f"create:{organizer_id}",
-    )
+        }, trace_id=f"create:{organizer_id}", known_players=[{"customer_id": organizer_id, "display_name": organizer_id}], registered_by_customer_id=organizer_id)
     return game
 
 
@@ -207,10 +200,7 @@ def test_full_rooms_reject_new_3pm_game_with_4pm_next_available_and_allow_371_fi
 
         # 2. 新建 15:00 必超售局被拒绝并返回最早空房时刻 16:00
         rejected = gateway.execute(
-            ToolCall("create_game", {
-                "organizer_id": "newguest", "organizer_name": "新客",
-                "requirement": {"game_type": "hangzhou_mahjong", "planned_start_at": three_pm.isoformat(), "duration_hours": 4},
-            }),
+            ToolCall("create_game", {"requirement": {"game_type": "hangzhou_mahjong", "planned_start_at": three_pm.isoformat(), "duration_hours": 4}, "known_players": [{"customer_id": "newguest", "display_name": "新客"}]}),
             trace_id="create-3pm", conversation_id="dm:newguest", sender_id="newguest", sender_name="新客",
             step_index=2, source_message_id="msg-c1",
         )
@@ -220,10 +210,7 @@ def test_full_rooms_reject_new_3pm_game_with_4pm_next_available_and_allow_371_fi
 
         # 3. 改约 16:00 成功建局
         accepted_4pm = gateway.execute(
-            ToolCall("create_game", {
-                "organizer_id": "newguest", "organizer_name": "新客",
-                "requirement": {"game_type": "hangzhou_mahjong", "planned_start_at": four_pm.isoformat(), "duration_hours": 4},
-            }),
+            ToolCall("create_game", {"requirement": {"game_type": "hangzhou_mahjong", "planned_start_at": four_pm.isoformat(), "duration_hours": 4}, "known_players": [{"customer_id": "newguest", "display_name": "新客"}]}),
             trace_id="create-4pm", conversation_id="dm:newguest", sender_id="newguest", sender_name="新客",
             step_index=3, source_message_id="msg-c2",
         )
@@ -260,13 +247,10 @@ def test_smoke_room_isolation_and_post_smoking_clearance_notice(store):
         # 仅有烟房时，无烟局建局即被拦截
         gateway = ToolGateway(store)
         no_smoke_blocked = gateway.execute(
-            ToolCall("create_game", {
-                "organizer_id": "ns1", "organizer_name": "无烟客",
-                "requirement": {
+            ToolCall("create_game", {"requirement": {
                     "game_type": "hangzhou_mahjong", "smoke_preference": "no_smoking",
                     "planned_start_at": play_start.isoformat(), "duration_hours": 4,
-                },
-            }),
+                }, "known_players": [{"customer_id": "ns1", "display_name": "无烟客"}]}),
             trace_id="ns-blocked", conversation_id="dm:ns1", sender_id="ns1", sender_name="无烟客",
             step_index=1, source_message_id="msg-ns",
         )

@@ -220,11 +220,8 @@ def test_venue_table_condition_flow(tmp_path, monkeypatch, scenario, last_decisi
         channel = SandboxChannel(runtime, room_id=ROOM, identities=PLAYERS, archive_path=tmp_path / "receipts.sqlite3",
                                  production_private_routing=True, production_private_aggregation=True)
         with using_clock(lambda: AT - timedelta(minutes=5)):
-            game, _ = store.create_game(conversation_id=channel.private_conversation_id("first"),
-                organizer_id="first", organizer_name=PLAYERS["first"],
-                requirement=LOOKUP["requirement"] | {"smoke_preference": "any"},
-                known_players=[{"customer_id": member, "display_name": PLAYERS[member], "seat_count": 1}
-                               for member in scenario.members], trace_id="starting-table")
+            game, _ = store.create_game(conversation_id=channel.private_conversation_id("first"), requirement=LOOKUP["requirement"] | {"smoke_preference": "any"}, trace_id="starting-table", known_players=[{"customer_id": "first", "display_name": PLAYERS["first"]}, *([{"customer_id": member, "display_name": PLAYERS[member], "seat_count": 1}
+                               for member in scenario.members])], registered_by_customer_id="first")
             store.ensure_game_board_arrangement(game.game_id, trace_id="starting-table")
         planner.original_game_id = game.game_id
         original = store.require_game(game.game_id).to_dict()

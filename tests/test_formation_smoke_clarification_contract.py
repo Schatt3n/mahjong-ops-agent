@@ -31,11 +31,8 @@ def test_delegated_table_smoke_evidence_reaches_planning_and_review(formation_st
     requirement = {"game_type": "sichuan_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}
     if smoke is not None:
         requirement["smoke_preference"] = smoke
-    result = gateway.execute(ToolCall(name="create_game", arguments={
-        "requirement": requirement, "organizer_id": message.sender_id, "organizer_name": message.sender_name,
-        "requesting_party": {"seat_count": 1, "contact_id": message.sender_id,
-                             "contact_name": message.sender_name, "known_member_ids": [message.sender_id]},
-    }), trace_id="new-table", conversation_id=message.conversation_id, sender_id=message.sender_id,
+    result = gateway.execute(ToolCall(name="create_game", arguments={"requirement": requirement, "requesting_party": {"seat_count": 1, "contact_id": message.sender_id,
+                             "contact_name": message.sender_name, "known_member_ids": [message.sender_id]}}), trace_id="new-table", conversation_id=message.conversation_id, sender_id=message.sender_id,
         sender_name=message.sender_name, source_message_id=message.message_id, step_index=1)
     assert result.called and result.allowed and result.error is None
     game = formation_store.games[result.result["game"]["game_id"]]

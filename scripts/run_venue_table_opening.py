@@ -75,12 +75,8 @@ def _group_fixture(archive: Path, opened_at: datetime, people) -> VenueTableGrou
     with using_clock(lambda: opened_at - timedelta(minutes=5)):
         store.configure_rooms(["东二包间"])
         owner, *others = people
-        game, _ = store.create_game(
-            conversation_id="opening-organizer-private", organizer_id=owner.sender_id, organizer_name=owner.name,
-            known_players=[], requirement={"game_type": "hangzhou_mahjong", "stake": 1,
-                "smoke_preference": "no_smoking", "start_time_kind": "asap_when_full", "duration_hours": 4},
-            trace_id="table-opening-seed",
-        )
+        game, _ = store.create_game(conversation_id="opening-organizer-private", requirement={"game_type": "hangzhou_mahjong", "stake": 1,
+                "smoke_preference": "no_smoking", "start_time_kind": "asap_when_full", "duration_hours": 4}, trace_id="table-opening-seed", known_players=[{"customer_id": owner.sender_id, "display_name": owner.name}], registered_by_customer_id=owner.sender_id)
         for person in others:
             store.join_game(game_id=game.game_id, customer_id=person.sender_id, display_name=person.name,
                             trace_id=f"participant:{person.sender_id}")
@@ -230,12 +226,9 @@ def _prepare_companion(archive: Path, *, unavailable: bool, main_client=None, kn
     channel = SandboxChannel(runtime, room_id="companion-probe", archive_path=archive / "chat.sqlite3",
                              identities={person.sender_id: person.name for person in people})
     with using_clock(lambda: at - timedelta(minutes=1)):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host.sender_id),
-            organizer_id=host.sender_id, organizer_name=host.name, trace_id="companion-probe-captain",
-            known_players=[{"customer_id": host.sender_id, "seat_count": 1 if known_members else 2,
-                            "anonymous_seat_count": 0 if known_members else 1}],
-            requirement={"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "no_smoking",
-                         "start_time_kind": "asap_when_full", "duration_hours": 4, **opening_floor})
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host.sender_id), trace_id="companion-probe-captain", requirement={"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "no_smoking",
+                         "start_time_kind": "asap_when_full", "duration_hours": 4, **opening_floor}, known_players=[{"display_name": host.name, "customer_id": host.sender_id, "seat_count": 1 if known_members else 2,
+                            "anonymous_seat_count": 0 if known_members else 1}], registered_by_customer_id=host.sender_id)
         for person in ((friend, *others) if known_members else others):
             game, _ = store.join_game(game_id=game.game_id, customer_id=person.sender_id, display_name=person.name,
                                     trace_id=f"companion-probe-seat:{person.sender_id}")

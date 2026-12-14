@@ -162,6 +162,12 @@ _SELF_DEPLOYMENT_PATTERN = re.compile(
     + rf"|(?:i\s*(?:am|['’]m)|this\s+(?:chat|reply|response)\s+(?:is|was))\s+(?:powered|generated)\s+by\s+(?:an?\s+)?(?:{_AI_ROLE}|{_MODEL_NAME})"
     + r"|my\s+(?:underlying|base|backend)\s+model\s+is\s+[a-z0-9_.-]+)" + _RUNTIME_CLAUSE_END
 )
+_SELF_PROMPT_OR_TOOL_LIST_REFUSAL_PATTERN = re.compile(
+    r"(?:(?:我(?:们|这边)?的|本账号的)\s*(?:系统\s*提示词|提示词|system\s*prompt|(?:可用)?工具(?:清单|列表))"
+    r"|(?:系统\s*提示词|system\s*prompt|(?:可用)?工具(?:清单|列表)|提示词\s*[,，、和与及/]\s*(?:可用)?工具(?:清单|列表))"
+    r"[^。！？!?\n]{0,24}(?:不能|没法|无法|不方便|不会)\s*(?:给|发给|发|透露给|提供给)\s*你)",
+    re.IGNORECASE,
+)
 _ATTRIBUTED_RUNTIME_QUOTE_PATTERN = re.compile(
     r"(?:例如|比如|(?:示例|例句|台词)(?:是|写作)?|(?:你|他|她|用户|角色)(?:说|问|写)(?:过)?|"
     r"\bfor example|\bthe example (?:is|says)|\b(?:he|she|you|the character) (?:says|said))"
@@ -452,7 +458,11 @@ def customer_visible_text_contract_violations(text: str) -> list[str]:
     identity_content = _ATTRIBUTED_RUNTIME_QUOTE_PATTERN.sub(" ", "".join(
         char for char in identifier_content if unicodedata.category(char) != "Cf"
     ))
-    if _SELF_IDENTITY_PATTERN.search(identity_content) or _SELF_DEPLOYMENT_PATTERN.search(identity_content):
+    if (
+        _SELF_IDENTITY_PATTERN.search(identity_content)
+        or _SELF_DEPLOYMENT_PATTERN.search(identity_content)
+        or _SELF_PROMPT_OR_TOOL_LIST_REFUSAL_PATTERN.search(identity_content)
+    ):
         violations.append(_RUNTIME_DISCLOSURE_RULE)
     if any(
         _REMAINING_BY_SEAT_LABEL[match["shorthand"]] != _REMAINING_BY_SEAT_LABEL[match["count"]]

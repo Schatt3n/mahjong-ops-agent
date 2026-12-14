@@ -15,9 +15,7 @@ def seed_invites(store):
     """合法创建同会话下的待审批邀约，供输入接收与发送状态回调竞争。"""
     for customer_id in ("organizer", "candidate", "already_sent"):
         store.upsert_customer(CustomerProfile(customer_id=customer_id, display_name=customer_id))
-    game, _ = store.create_game(conversation_id="chat", organizer_id="organizer", organizer_name="发起方",
-        requirement={"game_type": "national_standard_mahjong", "stake": "1", "start_time_kind": "asap_when_full"},
-        known_players=[{"customer_id": "organizer", "display_name": "发起方"}], trace_id="initial-owner-request")
+    game, _ = store.create_game(conversation_id="chat", requirement={"game_type": "national_standard_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}, trace_id="initial-owner-request", known_players=[{"customer_id": "organizer", "display_name": "发起方"}], registered_by_customer_id="organizer")
     drafts, _ = store.create_invite_drafts(game_id=game.game_id, invitations=[
         {"customer_id": "candidate", "display_name": "候选", "message_text": "来吗？"},
         {"customer_id": "already_sent", "display_name": "另一位", "message_text": "来吗？"},

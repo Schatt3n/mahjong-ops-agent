@@ -263,10 +263,8 @@ def test_room_label_is_projected_only_to_a_current_private_participant(tmp_path)
     store = SQLiteAgentStore(tmp_path / "assigned.sqlite3")
     with using_clock(lambda: assigned_at):
         store.configure_rooms(["staff-east-internal-id"])
-        game, _ = store.create_game(conversation_id="host-chat", organizer_id="host", organizer_name="牌友",
-            requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "scheduled",
-                         "planned_start_at": start.isoformat(), "duration_hours": 4},
-            known_players=[], trace_id="seed-ready")
+        game, _ = store.create_game(conversation_id="host-chat", requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "scheduled",
+                         "planned_start_at": start.isoformat(), "duration_hours": 4}, trace_id="seed-ready", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         for person in ("customer", "a", "b"):
             store.join_game(game_id=game.game_id, customer_id=person, display_name=person, trace_id="join-ready")
         store.assign_game_room(game.game_id, room_id="staff-east-internal-id", public_room_label="东一桌",
@@ -410,9 +408,7 @@ def test_live_seats_override_erroneous_review_approval_before_customer_delivery(
     message = MessageEnvelope("archived-seat-claim", "guest", inbound, at, "private", AGENT_ID)
 
     with using_clock(lambda: at):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"),
-            organizer_id="host", organizer_name="牌友", requirement={**requirement, "duration_hours": 4},
-            known_players=[{"customer_id": "host", "display_name": "牌友", "seat_count": 1}], trace_id="seed")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), requirement={**requirement, "duration_hours": 4}, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "牌友", "seat_count": 1}], registered_by_customer_id="host")
         result = channel.send(message)
 
     history = traces.get_trace(result["trace_id"])
@@ -458,9 +454,8 @@ def test_fixed_opening_reply_does_not_relabel_the_customers_own_table(tmp_path, 
                            reply_self_review_client=reviewer)
     channel = SandboxChannel(runtime, room_id="fixed-opening-test", identities={"host": "顾客"}, archive_path=tmp_path / "chat.sqlite3")
     with using_clock(lambda: at):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), organizer_id="host",
-            organizer_name="顾客", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled",
-                                             "planned_start_at": opening.isoformat()}, known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled",
+                                             "planned_start_at": opening.isoformat()}, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "顾客"}], registered_by_customer_id="host")
         result = channel.send(MessageEnvelope("fixed-opening-message", "host", source, at, "private", AGENT_ID))
 
     assert [row["text"] for row in channel.events_for("host")] == [source, corrected]
@@ -503,9 +498,8 @@ def test_expired_planned_opening_cannot_be_delivered_as_actual_start(tmp_path, r
     message = MessageEnvelope("archived-v4-opening", "guest", inbound, at, "private", AGENT_ID)
 
     with using_clock(lambda: at):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), organizer_id="host",
-            organizer_name="牌友", requirement={**terms, "start_time_kind": "scheduled", "planned_start_at": opening_at,
-                "max_duration_hours": 2.5}, known_players=[{"customer_id": "host", "seat_count": 1}], trace_id="seed")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), requirement={**terms, "start_time_kind": "scheduled", "planned_start_at": opening_at,
+                "max_duration_hours": 2.5}, trace_id="seed", known_players=[{"display_name": "牌友", "customer_id": "host", "seat_count": 1}], registered_by_customer_id="host")
         result = channel.send(message)
 
     history = traces.get_trace(result["trace_id"])
@@ -595,8 +589,7 @@ def test_current_recruiting_claim_requires_registered_table_before_reply_persist
     with using_clock(lambda: at):
         if not no_table:
             host = "guest" if known_table == "own" else "other"
-            game, _ = store.create_game(conversation_id=channel.private_conversation_id(host), organizer_id=host,
-                organizer_name=host, requirement=terms, known_players=[], trace_id="seed")
+            game, _ = store.create_game(conversation_id=channel.private_conversation_id(host), requirement=terms, trace_id="seed", known_players=[{"customer_id": host, "display_name": host}], registered_by_customer_id=host)
         result = channel.send(MessageEnvelope("current-recruiting", "guest", inbound, at, "private", AGENT_ID))
         current_tables = store.active_games()
     history = trace_recorder.get_trace(result["trace_id"])
@@ -667,8 +660,7 @@ def test_reserved_seat_does_not_guarantee_play_on_arrival_without_table_lookup(t
     terms = {"game_type": "sichuan_mahjong", "start_time_kind": "asap_when_full", "smoke_preference": "no_smoking",
              "stake_range": {"min": 0.5, "max": 1}}
     with using_clock(lambda: created):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("guest"), organizer_id="guest",
-            organizer_name="顾客", requirement=terms, known_players=[], trace_id="previous-create")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("guest"), requirement=terms, trace_id="previous-create", known_players=[{"customer_id": "guest", "display_name": "顾客"}], registered_by_customer_id="guest")
     with using_clock(lambda: at):
         result = channel.send(MessageEnvelope("late-notice", "guest", inbound, at, "private", AGENT_ID))
 
@@ -764,9 +756,7 @@ def test_live_0151_duration_fit_requires_same_table_agreement(tmp_path, agreed, 
                              archive_path=tmp_path / "chat.sqlite3")
     message = MessageEnvelope("archived-0151-duration", "guest", inbound, at, "private", AGENT_ID)
     with using_clock(lambda: at):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"),
-            organizer_id="host", organizer_name="牌友", requirement=terms | ({"duration_hours": 5} if agreed else {}),
-            known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), requirement=terms | ({"duration_hours": 5} if agreed else {}), trace_id="seed", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         result = channel.send(message)
 
     history = traces.get_trace(result["trace_id"])
@@ -867,10 +857,7 @@ def test_v6_pending_invite_cannot_be_delivered_as_own_seat(
                               sent_at=when, message_id="previous-reply", source_message_id="previous")
         prior_visible = [board, previous, previous_reply]
     with using_clock(lambda: datetime.fromisoformat("2026-11-25T19:00:00+08:00")):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"),
-            organizer_id="host", organizer_name="牌友",
-            requirement={"start_time_kind": "scheduled", "planned_start_at": opening, "stake": 0.5},
-            known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), requirement={"start_time_kind": "scheduled", "planned_start_at": opening, "stake": 0.5}, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         drafts, _ = store.create_invite_drafts(game_id=game.game_id, trace_id="seed",
             invitations=[{"customer_id": "guest", "display_name": "顾客", "message_text": "七点半那桌，你打吗？"}])
     with using_clock(lambda: stamp):
@@ -914,10 +901,8 @@ def test_own_seat_fact_uses_effective_write_and_preserves_other_reply_scopes(tmp
     private = UserMessage("private", "guest", "顾客", "那桌现在几个人了？")
     terms = {"start_time_kind": "scheduled", "planned_start_at": opening}
     with using_clock(lambda: at):
-        game, _ = store.create_game(conversation_id="host", organizer_id="host", organizer_name="牌友",
-            requirement=terms, known_players=[], trace_id="seed")
-        other, _ = store.create_game(conversation_id="other", organizer_id="other", organizer_name="别人",
-            requirement=terms, known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id="host", requirement=terms, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
+        other, _ = store.create_game(conversation_id="other", requirement=terms, trace_id="seed", known_players=[{"customer_id": "other", "display_name": "别人"}], registered_by_customer_id="other")
         visible = [{"game_id": game.game_id}]
         fact = own_seat_fact_for_private_reply(store, private, visible, [], [])
         wrong = "七点半那桌现在还是你一位，还差三个人。"
@@ -976,10 +961,9 @@ def test_v8_known_table_heading_needs_actual_customer_seat_before_reply(tmp_path
     store = SQLiteAgentStore(tmp_path / "v8-guest-seat.sqlite3")
     organizer = "guest" if already_participating else "host"
     with using_clock(lambda: stamp):
-        game, _ = store.create_game(conversation_id="host", organizer_id=organizer, organizer_name="顾客",
-            trace_id="seed", known_players=[], requirement={"game_type": "hangzhou_mahjong",
+        game, _ = store.create_game(conversation_id="host", trace_id="seed", requirement={"game_type": "hangzhou_mahjong",
                 "start_time_kind": "scheduled", "planned_start_at": opening, "stake_range": {"min": 1, "max": 3},
-                "smoke_preference": "no_smoking", "max_duration_hours": 2.5})
+                "smoke_preference": "no_smoking", "max_duration_hours": 2.5}, known_players=[{"customer_id": organizer, "display_name": "顾客"}], registered_by_customer_id=organizer)
     main = StaticAgentClient([
         _call("search_current_games", {"lookup_scope": "specific_table", "requirement": {
             "game_type": "hangzhou_mahjong", "smoke_preference": "no_smoking", "start_time": "19:30",
@@ -1186,7 +1170,7 @@ def test_future_flexible_opening_handoff_preserves_delegation_and_does_not_place
     now_receipt = "好，给你记上了，人齐开，还差三位。"
 
     def create_args(customer, name, requirement):
-        return {"organizer_id": customer, "organizer_name": name, "known_players": [], "requirement": requirement}
+        return {"requirement": requirement, "known_players": [{"customer_id": customer, "display_name": name}]}
 
     class ShopClient(StaticAgentClient):
         """普通人齐开沿用真实回执的局号完成当下招募查询。"""
@@ -1259,11 +1243,11 @@ def test_future_flexible_opening_handoff_preserves_delegation_and_does_not_place
         assert created["called"] and created["allowed"]
         scheduled, = store.games.values()
         assert scheduled.planned_start_at.isoformat() == fixed_at
-        assert scheduled.organizer_id == "guest"
+        assert scheduled.primary_participant().customer_id == "guest"
 
         unbounded = channel.send(MessageEnvelope("unbounded-inbound", "walkin", now_request, next_at, "private", AGENT_ID))
         assert unbounded["final_reply"] == now_receipt
-        flexible = next(game for game in store.games.values() if game.organizer_id == "walkin")
+        flexible = next(game for game in store.games.values() if game.primary_participant().customer_id == "walkin")
         assert flexible.planned_start_at is None and flexible.requirement["start_time_kind"] == "asap_when_full"
         assert flexible.requirement["latest_start_at"] == "2026-11-26T13:38:00+08:00"
     assert len(availability.calls) == 2 and len(authority.calls) == 2
@@ -1309,10 +1293,8 @@ def test_v8_waiting_for_full_table_notice_keeps_actual_seat_and_delivery_state(t
     stamp = datetime.fromisoformat("2026-11-26T17:07:00+08:00")
     store = SQLiteAgentStore(tmp_path / "notice-0353.sqlite3")
     with using_clock(lambda: stamp):
-        game, _ = store.create_game(conversation_id="owner", organizer_id="owner", organizer_name="桌主", trace_id="seed",
-            requirement={"game_type": "sichuan_mahjong", "stake": 0.5, "smoke_preference": "no_smoking",
-                         "start_time_kind": "scheduled", "planned_start_at": "2026-11-26T19:30:00+08:00"},
-            known_players=[])
+        game, _ = store.create_game(conversation_id="owner", trace_id="seed", requirement={"game_type": "sichuan_mahjong", "stake": 0.5, "smoke_preference": "no_smoking",
+                         "start_time_kind": "scheduled", "planned_start_at": "2026-11-26T19:30:00+08:00"}, known_players=[{"customer_id": "owner", "display_name": "桌主"}], registered_by_customer_id="owner")
     inbound = "好 那我报一个 七点半到 川麻0.5无烟这桌 人齐了喊我一声"
     corrected = "给你留好了，现在还差两位，满桌通知还没发。"
     main = StaticAgentClient([
@@ -1517,10 +1499,8 @@ def test_v7_0103_table_shorthand_is_not_a_requester_party_or_arrival(tmp_path, c
         channel.deliver_group_history(MessageEnvelope("group-anchor", "host", "371 七点半 0.5",
             at.replace(hour=18, minute=20, second=11), "group", channel.room_id))
         if case == "tentative_table":
-            store.create_game(conversation_id=channel.private_conversation_id("host"), organizer_id="host",
-                organizer_name="桌主", known_players=[], trace_id="another-seven-thirty",
-                requirement={"planned_start_at": "2026-11-25T19:30:00+08:00", "start_time_kind": "scheduled",
-                             "smoke_preference": "no_smoking", "stake": 0.5})
+            store.create_game(conversation_id=channel.private_conversation_id("host"), trace_id="another-seven-thirty", requirement={"planned_start_at": "2026-11-25T19:30:00+08:00", "start_time_kind": "scheduled",
+                             "smoke_preference": "no_smoking", "stake": 0.5}, known_players=[{"customer_id": "host", "display_name": "桌主"}], registered_by_customer_id="host")
         result = channel.send(MessageEnvelope("private-read", "guest", source, at, "private", AGENT_ID))
 
     seen = trace.get_trace(result["trace_id"])
@@ -1603,8 +1583,7 @@ def test_v6_0022_read_and_reply_keeps_the_original_tables_smoke_status_unknown(t
     channel = SandboxChannel(runtime, room_id="v6-smoke", identities={"host": "牌友", "guest": "顾客"},
                              archive_path=tmp_path / "chat.sqlite3")
     with using_clock(lambda: at):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), organizer_id="host",
-            organizer_name="牌友", requirement=terms | {"start_time_kind": "asap_when_full"}, known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), requirement=terms | {"start_time_kind": "asap_when_full"}, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         result = channel.send(MessageEnvelope("v6-0022-named-smoke", "guest", inbound, at, "private", AGENT_ID))
 
     refused, executed = [event.content for event in trace.events if event.step == "tool_result"
@@ -1659,10 +1638,8 @@ def test_named_smoke_question_keeps_independent_personal_filter_and_known_table_
             previous_step_tool_results=[], step_index=step).tool_results[0]
 
     with using_clock(lambda: at):
-        original, _ = store.create_game(conversation_id="host1", organizer_id="host1", organizer_name="牌友",
-            requirement=named, known_players=[], trace_id="original")
-        other, _ = store.create_game(conversation_id="host2", organizer_id="host2", organizer_name="另一牌友",
-            requirement=personal, known_players=[], trace_id="other")
+        original, _ = store.create_game(conversation_id="host1", requirement=named, trace_id="original", known_players=[{"customer_id": "host1", "display_name": "牌友"}], registered_by_customer_id="host1")
+        other, _ = store.create_game(conversation_id="host2", requirement=personal, trace_id="other", known_players=[{"customer_id": "host2", "display_name": "另一牌友"}], registered_by_customer_id="host2")
         store.activate_task_context(conversation_id=message.conversation_id, customer_id=message.sender_id,
             trace_id="named-smoke", activity_at=at, started_at=at, reason="test",
             force_new=False, archive_previous=False)

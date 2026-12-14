@@ -270,9 +270,7 @@ def test_smoke_review_approval_requires_scoped_question_delivery(receipt_scope):
     runtime = AgentRuntime(llm_client=writer, store=store, reply_self_review_enabled=True,
                            reply_self_review_client=reviewer)
     with using_clock(lambda: stamp):
-        game, _ = store.create_game(conversation_id="p:host", organizer_id="host", organizer_name="桌主",
-            requirement={"game_type": "sichuan_mahjong", "start_time_kind": "asap_when_full"},
-            known_players=[], trace_id="created")
+        game, _ = store.create_game(conversation_id="p:host", requirement={"game_type": "sichuan_mahjong", "start_time_kind": "asap_when_full"}, trace_id="created", known_players=[{"customer_id": "host", "display_name": "桌主"}], registered_by_customer_id="host")
         candidate = ChannelIdentity("test", "guest", "guest", "询局人", "p:guest", can_private_message=True)
         scope = {"request_id": "right-request", "room_id": "room", "requester_id": "guest",
                  "requester_conversation_id": "p:guest", "source_message_id": "actual-ask",
@@ -322,10 +320,8 @@ def test_scheduled_smoke_review_has_no_fake_customer_text(case):
     runtime = AgentRuntime(llm_client=writer, store=store, reply_self_review_enabled=True,
                            reply_self_review_client=reviewer)
     with using_clock(lambda: stamp):
-        game, _ = store.create_game(conversation_id="p:host", organizer_id="host", organizer_name="桌主",
-            requirement={"game_type": "sichuan_mahjong", "start_time_kind": "asap_when_full",
-                         "opening_not_before_at": "2026-11-26T19:00:00+08:00"},
-            known_players=[], trace_id="table")
+        game, _ = store.create_game(conversation_id="p:host", requirement={"game_type": "sichuan_mahjong", "start_time_kind": "asap_when_full",
+                         "opening_not_before_at": "2026-11-26T19:00:00+08:00"}, trace_id="table", known_players=[{"customer_id": "host", "display_name": "桌主"}], registered_by_customer_id="host")
         host = ChannelIdentity("test", "host", "host", "桌主", "p:host", can_private_message=True)
         task = ScheduledAgentTask("question", SMOKE_QUESTION, "game", game.game_id, "p:host", "host", "桌主",
                                   stamp, "question")

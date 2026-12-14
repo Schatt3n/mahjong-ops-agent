@@ -158,10 +158,7 @@ def test_raw_fragment_invalidates_direct_run_before_aggregate_snapshot(store):
             if payload["current_message"]["message_id"] == "old":
                 reached.set()
                 assert release.wait(5)
-                return action([{"name": "create_game", "arguments": {
-                    "organizer_id": "customer", "organizer_name": "客户", "requirement": {"game_type": "red_center_mahjong", "stake": "1"},
-                    "known_players": [],
-                }, "reason": "旧目标动作"}])
+                return action([{"name": "create_game", "arguments": {"requirement": {"game_type": "red_center_mahjong", "stake": "1"}, "known_players": [{"customer_id": "customer", "display_name": "客户"}]}, "reason": "旧目标动作"}])
             return action()
     runtime = AgentRuntime(llm_client=Client(), store=store)
     def old_work():

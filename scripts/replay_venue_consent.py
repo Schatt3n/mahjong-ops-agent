@@ -128,7 +128,7 @@ def _authored_source(record: dict, followup: str, *, kind: str) -> ReplaySource:
     if record.get("duration_hours") is not None:
         requirement.update(duration_kind="fixed", duration_hours=record["duration_hours"])
     initial_game = {
-        "organizer_id": organizer.sender_id, "remaining_seats": 1,
+        "remaining_seats": 1,
         "participants": [{"customer_id": person.sender_id, "status": "confirmed", "seat_count": 1}
                          for person in (organizer, one, two)],
         "requirement": requirement, "created_at": (start - timedelta(minutes=50)).isoformat(),
@@ -145,13 +145,20 @@ def _seed_store(store: SQLiteAgentStore, channel: SandboxChannel, source: Replay
     """从归档恢复检修和先前已确认的三个席位，初始客户仍只有公开身份。"""
     game = source.initial_game
     first = source.turns[0]
-    organizer = game["organizer_id"]
     participants = game["participants"]
+    member_ids = {member["customer_id"] for member in participants}
     if (game["remaining_seats"] != 1 or len(participants) != 3
-            or first.sender_id in {member["customer_id"] for member in participants}
+            or len(member_ids) != 3 or first.sender_id in member_ids
             or any(member["status"] != "confirmed" or member["seat_count"] != 1
                    or member["customer_id"] not in source.identities for member in participants)):
         raise ValueError("来源初始局必须有三位不同的已确认客户和一个空位")
+    # 固定夹具约定第一名是实际登记人。归档来自持久库，按原私聊核对身份，避免依赖参与者排序。
+    registrar = participants[0]["customer_id"]
+    if source.source_kind == "archived":
+        matches = [uid for uid in member_ids if channel.private_conversation_id(uid) == game["conversation_id"]]
+        if len(matches) != 1:
+            raise ValueError("原建局私聊与已确认客户无法唯一对应")
+        registrar = matches[0]
     initial_time = datetime.fromisoformat(game["created_at"])
     if initial_time >= first.sent_at:
         raise ValueError("来源牌局不是首轮前已经存在的库存")
@@ -164,12 +171,12 @@ def _seed_store(store: SQLiteAgentStore, channel: SandboxChannel, source: Replay
                 end_at=datetime.combine(first.sent_at.date(), time.fromisoformat(block["ends"]), tzinfo=first.sent_at.tzinfo),
             )
         seeded, _ = store.create_game(
-            conversation_id=channel.private_conversation_id(organizer), organizer_id=organizer,
-            organizer_name=source.identities[organizer], trace_id="consent-replay-initial-inventory",
+            conversation_id=channel.private_conversation_id(registrar), trace_id="consent-replay-initial-inventory",
             requirement={field: game["requirement"][field] for field in _INITIAL_REQUIREMENT_FIELDS
                          if field in game["requirement"]},
             known_players=[{"customer_id": member["customer_id"], "display_name": source.identities[member["customer_id"]],
                             "status": "confirmed", "seat_count": 1} for member in participants],
+            registered_by_customer_id=registrar,
         )
     if seeded.remaining_seats() != 1:
         raise ValueError("恢复初始局后应保留一个空位")

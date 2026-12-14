@@ -32,7 +32,7 @@ def deliver_invites(*, runtime, channel, game, candidate_ids, at, checkpoint) ->
     candidates = tuple(candidate_ids)
     if channel.runtime is not runtime or at.utcoffset() is None:
         raise ValueError("邀约须使用同一沙盒 Runtime 和带时区的时钟")
-    if not candidates or len(candidates) != len(set(candidates)) or game.organizer_id in candidates:
+    if not candidates or len(candidates) != len(set(candidates)) or game.primary_participant().customer_id in candidates:
         raise ValueError("邀约须明确提供互不重复的候选人")
     if not set(candidates) <= channel.owner_friends.keys():
         raise ValueError("候选人必须在当前沙盒的店家好友名单中")

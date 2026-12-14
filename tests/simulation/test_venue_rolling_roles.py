@@ -118,10 +118,8 @@ def test_v6_timer_quotes_delivered_board_even_after_group_history_crowding(tmp_p
     channel, store = scenario.channel, scenario.channel.runtime.store
     room = channel.room_id
     with using_clock(lambda: board_at - timedelta(seconds=30)):
-        store.create_game(conversation_id=channel.private_conversation_id(organizer.sender_id),
-            organizer_id=organizer.sender_id, organizer_name=organizer.name, known_players=[], trace_id="v6-board-table",
-            requirement={"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
-                         "start_time_kind": "asap_when_full"})
+        store.create_game(conversation_id=channel.private_conversation_id(organizer.sender_id), trace_id="v6-board-table", requirement={"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
+                         "start_time_kind": "asap_when_full"}, known_players=[{"customer_id": organizer.sender_id, "display_name": organizer.name}], registered_by_customer_id=organizer.sender_id)
     board, = channel.publish_board(trace_id="v6-delivery", sent_at=board_at)["archive_outputs"]
     assert "红中 2到3块 烟况待定 173" in board["text"]
     for index in range(8):
@@ -189,13 +187,8 @@ def test_board_delivery_wakes_roles_after_resume_without_republishing(tmp_path, 
     organizer = people[0]
     start = scenario.start_at
     with using_clock(lambda: start):
-        game, _ = scenario.channel.runtime.store.create_game(
-            conversation_id=scenario.channel.private_conversation_id(organizer.sender_id),
-            organizer_id=organizer.sender_id, organizer_name=organizer.name, trace_id="controlled-board-fixture",
-            requirement={"game_type": "hangzhou_mahjong", "start_time": "21:00", "duration_kind": "fixed",
-                         "duration_hours": 2, "planned_start_at": (start + timedelta(hours=1)).isoformat()},
-            known_players=[{"customer_id": organizer.sender_id, "display_name": organizer.name}],
-        )
+        game, _ = scenario.channel.runtime.store.create_game(conversation_id=scenario.channel.private_conversation_id(organizer.sender_id), trace_id="controlled-board-fixture", requirement={"game_type": "hangzhou_mahjong", "start_time": "21:00", "duration_kind": "fixed",
+                         "duration_hours": 2, "planned_start_at": (start + timedelta(hours=1)).isoformat()}, known_players=[{"customer_id": organizer.sender_id, "display_name": organizer.name}], registered_by_customer_id=organizer.sender_id)
     assert scenario.board.next_due() is not None
     real_finish = VenueRoleJournal.finish
 
@@ -451,7 +444,7 @@ def test_report_counts_store_seats_and_flags_overfilled_tool_snapshots(tmp_path,
     scenario, _ = _scenario(tmp_path, people=people, actor=_MixedLocalActor())
     at = scenario.start_at
     participant = GameParticipant("contact", "访客", status="confirmed", seat_count=2)
-    current = Game("game_1", "chat", "contact", "访客", {}, status=GameStatus.INVITING, participants=[participant])
+    current = Game("game_1", "chat", requirement={}, status=GameStatus.INVITING, participants=[participant])
     held = RoomReservation("room_1", "label", "chat", None, at, at + timedelta(hours=1))
     waiting = WaitingDemand("demand_1", "chat", "contact", "访客", {}, at)
     # 状态快照替身不需要通过业务接口制造非法库存。工具证据与最终存储可能来自不同回合。

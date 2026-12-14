@@ -34,10 +34,7 @@ def create_board_game(store, **overrides):
                    'start_time': '19:00', 'smoke_preference': 'no_smoking', 'preferred_gender': '女',
                    'recruitment_mode': 'board_only', 'user_visible_summary': '不可跨会话使用的私密自由文本',
                    **overrides}
-    game, _ = store.create_game(conversation_id='host-private-conversation', organizer_id='board-owner-private-id',
-        organizer_name='桌主私人姓名', requirement=requirement,
-        known_players=[{'customer_id': 'board-owner-private-id', 'display_name': '桌主私人姓名', 'seat_count': 3}],
-        trace_id='register-board-game')
+    game, _ = store.create_game(conversation_id='host-private-conversation', requirement=requirement, trace_id='register-board-game', known_players=[{'customer_id': 'board-owner-private-id', 'display_name': '桌主私人姓名', 'seat_count': 3}], registered_by_customer_id='board-owner-private-id')
     return game
 
 

@@ -24,12 +24,8 @@ def venue(request, tmp_path):
 
 def create_ready_game(store, *, start_at=START, guests=ATTENDEES, duration_terms=None):
     with using_clock(lambda: start_at - timedelta(hours=1)):
-        game, _ = store.create_game(
-            conversation_id=f"chat:{guests[0]}", organizer_id=guests[0], organizer_name=guests[0],
-            requirement={"start_time_kind": "scheduled", "planned_start_at": start_at.isoformat(),
-                         **({"duration_hours": 4} if duration_terms is None else duration_terms)},
-            known_players=[], trace_id="make-game",
-        )
+        game, _ = store.create_game(conversation_id=f"chat:{guests[0]}", requirement={"start_time_kind": "scheduled", "planned_start_at": start_at.isoformat(),
+                         **({"duration_hours": 4} if duration_terms is None else duration_terms)}, trace_id="make-game", known_players=[{"customer_id": guests[0], "display_name": guests[0]}], registered_by_customer_id=guests[0])
         for attendee in guests[1:]:
             game, _ = store.join_game(game_id=game.game_id, customer_id=attendee, display_name=attendee, trace_id="confirm")
     return game
@@ -210,11 +206,9 @@ def test_owner_room_assignment_checks_agreed_window_and_real_inventory(venue):
     ready = create_ready_game(store)
     unknown_terms = create_ready_game(store, guests=("u", "v", "w", "x"), duration_terms={})
     with using_clock(lambda: at):
-        forming, _ = store.create_game(
-            conversation_id="one", organizer_id="one", organizer_name="单人", requirement={
+        forming, _ = store.create_game(conversation_id="one", requirement={
                 "planned_start_at": START.isoformat(), "start_time_kind": "scheduled", "duration_hours": 4,
-            }, known_players=[], trace_id="forming",
-        )
+            }, trace_id="forming", known_players=[{"customer_id": "one", "display_name": "单人"}], registered_by_customer_id="one")
         blocked, _ = store.reserve_room(
             conversation_id="other-booking", game_id=None, start_at=START, end_at=START + timedelta(hours=1),
             room_id="east", trace_id="conflict",

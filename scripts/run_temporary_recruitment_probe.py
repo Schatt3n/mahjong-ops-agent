@@ -120,13 +120,22 @@ def setup_fixture(store: Any, source: dict[str,Any], stage: str, clock: Business
         store.upsert_customer(CustomerProfile(customer_id=cid(actor),display_name=actor,public_name=actor,
             preferred_games=['hangzhou_mahjong'],preferred_stakes=['0.5'],smoke_preference='no_smoke'))
     requirement={**source['game'],'start_time_kind':'scheduled','planned_start_at':stamp(clock.day,'19:00'),'start_time':'19:00'}
-    game,_=store.create_game(conversation_id=conversation('A'),organizer_id=cid('A'),organizer_name='A',
-        requirement=requirement,known_players=[{'customer_id':cid(a),'display_name':a,'seat_count':1} for a in 'ABCD'],trace_id='fixture_original_ready')
+    # 与实际来话一致，先绑定 A 的委托任务。D 后来自行退席会变更登记人，不能据此推断原会话身份。
+    store.activate_task_context(
+        conversation_id=conversation('A'), customer_id=cid('A'), trace_id='fixture_history',
+        activity_at=clock.current, started_at=clock.current, reason='夹具：四人约桌',
+        force_new=False, archive_previous=False,
+    )
+    store.append_user_turn(UserMessage(conversation_id=conversation('A'),sender_id=cid('A'),sender_name='A',
+        text='今晚七点财敲0.5无烟，我们A、B、C、D四个人都确认参加。',message_id='fixture_original_agreement',sent_at=clock.current),'fixture_history')
+    game,_=store.create_game(
+        conversation_id=conversation('A'), requirement=requirement, trace_id='fixture_original_ready',
+        known_players=[{'customer_id':cid(a),'display_name':a,'seat_count':1} for a in 'ABCD'],
+        registered_by_customer_id=cid('A'),
+    )
     # 原约定由报名联系人A集中确认四人：不虚构D本人答复或独立接管座位。
     store.record_candidate_reply(game_id=game.game_id,customer_id=cid('A'),display_name='A',status='confirmed',trace_id='fixture_original_confirmed')
     ids={'original':game.game_id}
-    store.append_user_turn(UserMessage(conversation_id=conversation('A'),sender_id=cid('A'),sender_name='A',
-        text='今晚七点财敲0.5无烟，我们A、B、C、D四个人都确认参加。',message_id='fixture_original_agreement',sent_at=clock.current),'fixture_history')
     store.append_assistant_turn(conversation('A'),'七点财敲0.5无烟，四位的约定已记下。','fixture_history')
     if stage!='original_ready':
         clock.set('18:49')
@@ -135,9 +144,12 @@ def setup_fixture(store: Any, source: dict[str,Any], stage: str, clock: Business
             text='D今天临时有事来不了，A、B、C继续等补位。',message_id='fixture_d_cancelled',sent_at=clock.current),'fixture_history')
     if stage in {'parallel_forming','early_committed'}:
         store.update_game_requirement(game_id=game.game_id,requirement_patch={'start_time':'19:30','planned_start_at':stamp(clock.day,'19:30')},reason='夹具：ABC已接受七点半备选',trace_id='fixture_early')
-        late,_=store.create_game(conversation_id=conversation('A'),organizer_id=cid('A'),organizer_name='A',alternative_to_game_id=game.game_id,
+        late,_=store.create_game(
+            conversation_id=conversation('A'), alternative_to_game_id=game.game_id,
             requirement={**source['game'],'start_time_kind':'scheduled','start_time':'20:00','planned_start_at':stamp(clock.day,'20:00')},
-            known_players=[{'customer_id':cid(a),'display_name':a,'seat_count':1} for a in 'EAB'],trace_id='fixture_late')
+            trace_id='fixture_late', registered_by_customer_id=cid('A'),
+            known_players=[{'customer_id':cid(a),'display_name':a,'seat_count':1} for a in 'AEB'],
+        )
         ids.update(early=game.game_id,late=late.game_id)
         store.append_user_turn(UserMessage(conversation_id=conversation('A'),sender_id=cid('A'),sender_name='A',
             text='七点半ABC，八点ABE，两边都是待成局三缺一。我和B两边都能等，哪边先落实再确认；C只等到七点半，E八点能到。',

@@ -356,23 +356,14 @@ def test_summary_quality_continues_candidate_pipeline_without_duplicate_invites(
 def test_summary_quality_retains_tool_result_entity_for_follow_up_mutation() -> None:
     store = InMemoryAgentStore()
     conversation_id = "summary_quality_tool_dependency"
-    game = Game(
-        game_id="game_456",
-        conversation_id=conversation_id,
-        organizer_id="user_a",
-        organizer_name="用户A",
-        requirement={
+    game = Game(game_id="game_456", conversation_id=conversation_id, requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoking",
             "start_time": "18:30",
             "known_player_count": 1,
             "needed_seats": 3,
-        },
-        participants=[GameParticipant(customer_id="user_a", display_name="用户A")],
-        planned_start_at=now() + timedelta(hours=3),
-        expires_at=now() + timedelta(hours=7),
-    )
+        }, participants=[GameParticipant(customer_id="user_a", display_name="用户A")], planned_start_at=now() + timedelta(hours=3), expires_at=now() + timedelta(hours=7))
     store.games[game.game_id] = game
     turns = [
         ("user", "今晚帮我建一个18:30的局"),
@@ -445,21 +436,14 @@ def _evaluate(
 
 
 def _seed_game(store: InMemoryAgentStore, *, conversation_id: str) -> Game:
-    game, _ = store.create_game(
-        conversation_id=conversation_id,
-        organizer_id="user_a",
-        organizer_name="用户A",
-        requirement={
+    game, _ = store.create_game(conversation_id=conversation_id, requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoking",
             "start_time_kind": "asap_when_full",
             "known_player_count": 1,
             "needed_seats": 3,
-        },
-        known_players=[{"customer_id": "user_a", "display_name": "用户A"}],
-        trace_id=f"trace_seed_{conversation_id}",
-    )
+        }, trace_id=f"trace_seed_{conversation_id}", known_players=[{"customer_id": "user_a", "display_name": "用户A"}], registered_by_customer_id="user_a")
     return game
 
 

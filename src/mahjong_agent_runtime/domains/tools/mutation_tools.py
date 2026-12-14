@@ -16,6 +16,7 @@ from ..full_table_notice import full_table_join_reply_evidence
 from ..game_domain import START_KIND_SCHEDULED, normalize_requirement
 from ..invitation_policy import ClaimedSeatReplyConflict
 from ..model_context import game_for_model_context
+from ..recruitment_options import OverlappingCompanionSeat, declared_companion_conflict
 from ..room_assignment import RoomCapacityExceededError
 from .continuation import create_game_continuation
 from .shared import (
@@ -74,6 +75,10 @@ def _room_capacity_exceeded_result(call: ToolCall, exc: RoomCapacityExceededErro
 
 def create_game(store: AgentStore, call: ToolCall, trace_id: str, conversation_id: str, sender_id: str, sender_name: str) -> ToolResult:
     """经Store原子建局，返回最小看板安排证据；安排不代表已经群发或私聊。"""
+    if conflict := declared_companion_conflict(
+        store, arguments=call.arguments, conversation_id=conversation_id, actor_customer_id=sender_id,
+    ):
+        return ToolResult(name=call.name, called=False, allowed=False, error=str(conflict), result=conflict.feedback())
     known_players = known_players_with_requesting_party(
         known_players=list(call.arguments.get("known_players") or []),
         requesting_party=call.arguments.get("requesting_party"),
@@ -88,13 +93,14 @@ def create_game(store: AgentStore, call: ToolCall, trace_id: str, conversation_i
     try:
         game, transition = store.create_game(
             conversation_id=conversation_id,
-            organizer_id=str(call.arguments["organizer_id"]),
-            organizer_name=str(call.arguments["organizer_name"]),
             requirement=requirement,
             known_players=known_players,
             trace_id=trace_id,
+            registered_by_customer_id=sender_id or None,
             alternative_to_game_id=call.arguments.get("alternative_to_game_id"),
         )
+    except OverlappingCompanionSeat as exc:
+        return ToolResult(name=call.name, called=False, allowed=False, error=str(exc), result=exc.feedback())
     except RoomCapacityExceededError as exc:
         return _room_capacity_exceeded_result(call, exc)
     scheduled_task = store.scheduled_task_for_game(game.game_id)
@@ -262,12 +268,13 @@ def record_registered_member_withdrawal(store: AgentStore, call: ToolCall, trace
     )
 
 def update_game_status(store: AgentStore, call: ToolCall, trace_id: str, conversation_id: str, sender_id: str, sender_name: str) -> ToolResult:
-    """更新牌局状态，同时维护相关状态不变量。"""
+    """更新牌局状态，同时维护相关状态不变量；桌上仍有其他在席牌友时禁止整桌取消。"""
     game, transition = store.update_game_status(
         game_id=str(call.arguments["game_id"]),
         status=str(call.arguments["status"]),
         reason=str(call.arguments["reason"]),
         trace_id=trace_id,
+        actor_customer_id=sender_id or None,
     )
     return ToolResult(
         name=call.name,

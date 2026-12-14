@@ -15,6 +15,7 @@ from ..knowledge import default_terminology_repository
 from ..llm import AgentLLMClient, OpenAICompatibleAgentClient, completion_diagnostics, model_response_source
 from ..models import ConversationRole, ConversationTurn, ToolCall, ToolResult, UserMessage
 from ..stores import AgentStore
+from .contact_isolation import is_trusted_proxy_booking_eligible
 from .customer_play_preference import attendance_preference_agrees, customer_party_history
 from .delivered_game_offer import ordinary_private_message
 from .game_domain import OPENING_NOT_BEFORE, canonical_game_type, derive_game_lifecycle, normalize_requirement
@@ -28,7 +29,7 @@ _PROMPT = """你在麻将馆的业务写入前独立核对授权。提案是要�
 create: 顾客委托店家组新桌、找齐人开一桌，或把找到一桌能打的局交给店家安排。同一目标补条件时保留原委托。受托找局时，已按本人同一目标和条件实查无可供选择的现成桌，且拟建条件齐备、委托未限制只找现成或先打听意向，可引用原来的找局委托判 create，无需顾客再说一次要组桌。明确接受店家已送达的具体组桌提议也可授权，此时同时引用那条实际提议。
 通过店家提议确认授权时，customer_ref 引用提议之后真正接受的客户发言。早于店家提议的询局或报条件不能作为接受的证据。若客户本身早已独立委托，无需援引较晚的店家提议。
 顾客建局前须核实己方人数：若本轮或同目标前文已明确说明人数/同行（如「我一个人」「我们俩」「272」「371」），以真实表达为准；若顾客未提及人数，只有当 customer_party_profile.solo_default_authorized=true（该顾客已有单人到店完赛记录或画像已建档确认常单人）时，才可按本人单人（一缺三）建局；若 customer_party_profile.solo_default_authorized=false（从未到过店且未建档常单人画像，或曾带人同行）且未说明几个人，严禁默认按 1 人建局，必须判 unconfirmed 先问清几位。
-proposed_initial_seats 是按本次参数实际要写入的席位。麻将桌总共四席、想找几个人、目标桌况、预计以后有人参加，都不能当作顾客这边已有的报名人数。
+proposed_initial_seats 是按本次参数实际要写入的席位。麻将桌总共四席、想找几个人、目标桌况、预计以后有人参加，都不能当作顾客这边已有的报名人数。若 verified_trusted_proxy_booking=true 且 proposed_initial_seats.occupied_seats=1（requester_seat_count=0），表示后端已核验当前顾客与被代约人是同桌打过的熟客且本人不上桌，顾客明确替该熟客约一桌（先给该熟客占1席按一缺三找人，再跟本人确认）时，profile_game_type 与 attendance_preference 对应被代约熟客的唯一画像与常打偏好（当轮未改条件时可沿用，被代约熟客玩法不唯一且原话未指明时判 unconfirmed），条件齐备应判 create。
 inquire: 只问有没有局、明确只找现成、只请打听有无人愿意打，或只说能凑起来再来，仍属查询或意向。店家提议只是打听，顾客回复同意问问也属此类。真实查空、条件齐或愿意等都不扩大原请求。想参加一张现成桌不等于委托新建一桌。
 unconfirmed: 目标不明、存在未解决的授权条件、后续撤回或新提案超出了同一客户同一目标的有效委托。最近有效的限制优先。不要把早期无关的委托或新增限制覆盖掉。
 有组桌授权仍须核对时间。读本人当前和同一目标较早的来话，区别到店、能开打的时段、约定开场及离店。current_clock_observation 只是钟点线索；到店上界之后的桌仍然能赶到，可以打到某个时段也不是要求那时开或必须打到那么久。时间含义不明确时不能把到店写成固定开场，能打到晚上不表示通宵。
@@ -94,12 +95,12 @@ class _ReversedOfferReference(ValueError):
 def _ordinary_private_creation(call: ToolCall, message: UserMessage) -> bool:
     """限定本人普通私聊建桌，排除群话题和系统接续等独立入口。"""
     metadata = message.metadata or {}
-    return (call.arguments.get("organizer_id") == message.sender_id and ordinary_private_message(message)
+    return (ordinary_private_message(message)
             and metadata.get("source") != "group_private_continuation" and not metadata.get("group_topic_source")
             and metadata.get("input_source") != "system_trigger")
 
 
-def _proposed_initial_seats(call: ToolCall, requirement: dict[str, Any]) -> dict[str, int]:
+def _proposed_initial_seats(call: ToolCall, requirement: dict[str, Any], *, sender_id: str = "") -> dict[str, int]:
     """按写入时的参与者归一规则投影人数，屏蔽其他顾客身份和提案来源自称。"""
     from .tools.shared import known_players_with_requesting_party
 
@@ -108,17 +109,72 @@ def _proposed_initial_seats(call: ToolCall, requirement: dict[str, Any]) -> dict
         requesting_party=call.arguments.get("requesting_party"),
     )
     participants = normalize_game_participants(
-        organizer_id=call.arguments.get("organizer_id") or "",
-        organizer_name=call.arguments.get("organizer_name") or "",
         known_players=players,
         default_requester_seat_count=seat_count_from_payload(normalize_requirement(requirement), default=1),
+        primary_customer_id=sender_id or None,
     )
     occupied = [item for item in participants if item.status in {"joined", "confirmed"}]
     return {
         "occupied_seats": sum(item.seat_count for item in occupied),
         "requester_seat_count": sum(item.seat_count for item in occupied
-                                   if item.customer_id == call.arguments.get("organizer_id")),
+                                   if sender_id and item.customer_id == sender_id),
     }
+
+
+def _proxy_beneficiary_id(call: ToolCall, sender_id: str) -> str | None:
+    """若本次 create_game 为发起人本人不上桌、仅替另一位牌友占 1 席的代约，返回被代约人 ID。"""
+    raw_known = call.arguments.get("known_players") or []
+    known_ids = {
+        str(item.get("customer_id") or "").strip()
+        for item in raw_known
+        if isinstance(item, dict) and str(item.get("customer_id") or "").strip()
+    }
+    req_party = call.arguments.get("requesting_party")
+    if isinstance(req_party, dict) and str(req_party.get("contact_id") or "").strip():
+        known_ids.add(str(req_party["contact_id"]).strip())
+    if len(known_ids) == 1 and sender_id not in known_ids:
+        return next(iter(known_ids))
+    return None
+
+
+def is_verified_trusted_proxy_creation(store: AgentStore, call: ToolCall, message: UserMessage) -> bool:
+    """判断本次 create_game 是否为后端已核验通过熟客关系的单人代约建局。"""
+    if call.name != "create_game" or not _ordinary_private_creation(call, message):
+        return False
+    beneficiary_id = _proxy_beneficiary_id(call, message.sender_id)
+    if not beneficiary_id:
+        return False
+    return is_trusted_proxy_booking_eligible(store, requester_id=message.sender_id, beneficiary_id=beneficiary_id)[0]
+
+
+def private_proxy_creation_requires_lookup(
+    store: AgentStore,
+    call: ToolCall,
+    message: UserMessage,
+    observed_tool_results: list[ToolResult] | None,
+) -> bool:
+    """熟客代约（数据库关系满足但本轮尚未调 search_customers 查该熟客画像）时，要求先调 search_customers。"""
+    if call.name != "create_game" or not _ordinary_private_creation(call, message):
+        return False
+    beneficiary_id = _proxy_beneficiary_id(call, message.sender_id)
+    if not beneficiary_id:
+        return False
+    eligible, _ = is_trusted_proxy_booking_eligible(store, requester_id=message.sender_id, beneficiary_id=beneficiary_id)
+    if not eligible:
+        # 关系本身不合法时交给 ToolGateway 直接按 tool subject mismatch 拦截。
+        return False
+    for res in observed_tool_results or []:
+        if res.name != "search_customers" or not res.called or not res.allowed or res.error:
+            continue
+        candidates = (res.result or {}).get("candidates") if isinstance(res.result, dict) else None
+        if len(candidates or []) == 1 and not res.result.get("ambiguous") and any(
+            isinstance(c, dict)
+            and (c.get("customer") or {}).get("customer_id") == beneficiary_id
+            and c.get("trusted_proxy_booking_eligible") is True
+            for c in (candidates or [])
+        ):
+            return False
+    return True
 
 
 def private_creation_needs_party_review(call: ToolCall, message: UserMessage) -> bool:
@@ -126,7 +182,9 @@ def private_creation_needs_party_review(call: ToolCall, message: UserMessage) ->
     if not _ordinary_private_creation(call, message):
         return False
     try:
-        occupied = _proposed_initial_seats(call, call.arguments.get("requirement") or {})["occupied_seats"]
+        occupied = _proposed_initial_seats(
+            call, call.arguments.get("requirement") or {}, sender_id=message.sender_id,
+        )["occupied_seats"]
         return 1 < occupied <= 4
     except ValueError:
         # 其他非法业务参数交给现有工具校验；不因此把字段含义改成已授权。
@@ -370,13 +428,21 @@ def check_creation_authorization(
         "customer_message_local_at": message_at.isoformat(),
     }
     verify_party = False
+    proxy_beneficiary = None
     if _ordinary_private_creation(call, message):
         try:
-            proposed_seats = _proposed_initial_seats(call, requirement)
+            proposed_seats = _proposed_initial_seats(call, requirement, sender_id=message.sender_id)
         except ValueError:
             return "unconfirmed"
         payload["proposed_initial_seats"] = proposed_seats
         verify_party = 1 < proposed_seats["occupied_seats"] <= 4
+        proxy_beneficiary = _proxy_beneficiary_id(call, message.sender_id)
+        if (
+            proxy_beneficiary
+            and proposed_seats["occupied_seats"] == 1
+            and is_trusted_proxy_booking_eligible(store, requester_id=message.sender_id, beneficiary_id=proxy_beneficiary)[0]
+        ):
+            payload["verified_trusted_proxy_booking"] = True
     latest_lookup = next((result for result in reversed(observed_tool_results or [])
         if result.name == "search_current_games" and result.called and result.allowed and not result.error), None)
     if latest_lookup is not None:
@@ -411,12 +477,17 @@ def check_creation_authorization(
         }
         if OPENING_NOT_BEFORE in requirement:
             payload["proposed_game_lifecycle"][OPENING_NOT_BEFORE] = requirement[OPENING_NOT_BEFORE]
-    customer = store.customers.get(message.sender_id)
-    usual = store.completed_game_preference(message.sender_id) if customer is not None else None
+    target_customer_id = (
+        proxy_beneficiary
+        if payload.get("verified_trusted_proxy_booking") is True and proxy_beneficiary
+        else message.sender_id
+    )
+    customer = store.customers.get(target_customer_id)
+    usual = store.completed_game_preference(target_customer_id) if customer is not None else None
     if usual is not None and attendance_preference_agrees(customer, usual):
         payload["attendance_preference"] = usual
     payload["customer_party_profile"] = customer_party_history(
-        store, message.sender_id, completed_preference=usual,
+        store, target_customer_id, completed_preference=usual,
     )
     game_type = canonical_game_type(first_present_value(requirement, "game_type", "requested_game"))
     verify_gameplay = (require_gameplay_evidence and _ordinary_private_creation(call, message)

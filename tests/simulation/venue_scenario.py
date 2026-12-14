@@ -709,7 +709,7 @@ class VenueScenario:
 
         self.game_id = created[0]
         game = self.store.require_game(self.game_id)
-        terms_match = (game.organizer_id == self.organizer.sender_id and len(created) == 1
+        terms_match = (game.primary_participant().customer_id == self.organizer.sender_id and len(created) == 1
             and game.planned_start_at == self.start_at and game.planned_end_at == self.start_at + timedelta(hours=4))
         reply_delivered = evidence["runtime_status"] in {"completed", "waiting_user"} and bool(evidence["outputs"])
         self.checks["create_via_agent"] = terms_match and reply_delivered

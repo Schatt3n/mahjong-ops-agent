@@ -30,9 +30,7 @@ def duration_store(request, tmp_path):
             'start_time_kind': 'scheduled', 'planned_start_at': (now() + timedelta(days=1)).isoformat()}
         if duration is not None:
             requirement['duration_hours'] = duration
-        game, _ = store.create_game(conversation_id=f'pool-{label}', organizer_id=f'host-{label}',
-            organizer_name='牌友', requirement=requirement,
-            known_players=[{'customer_id': f'host-{label}', 'display_name': '牌友'}], trace_id=f'seed-{label}')
+        game, _ = store.create_game(conversation_id=f'pool-{label}', requirement=requirement, trace_id=f'seed-{label}', known_players=[{'customer_id': f'host-{label}', 'display_name': '牌友'}], registered_by_customer_id=f'host-{label}')
         games[label] = game.game_id
     if request.param == 'sqlite_reopened':
         store._connection.close()
@@ -132,10 +130,8 @@ def test_inconsistent_exact_and_maximum_cannot_promote_unknown_duration(duration
 
 def test_authoritative_maximum_is_preserved_without_claiming_exact_duration(duration_store):
     store, ids = duration_store
-    game, _ = store.create_game(conversation_id='bounded-goal', organizer_id='bounded-host',
-        organizer_name='牌友', requirement={'game_type': 'hangzhou_mahjong', 'stake': '1',
-            'start_time_kind': 'asap_when_full', 'max_duration_hours': 3.5},
-        known_players=[{'customer_id': 'bounded-host', 'display_name': '牌友'}], trace_id='bounded-seed')
+    game, _ = store.create_game(conversation_id='bounded-goal', requirement={'game_type': 'hangzhou_mahjong', 'stake': '1',
+            'start_time_kind': 'asap_when_full', 'max_duration_hours': 3.5}, trace_id='bounded-seed', known_players=[{'customer_id': 'bounded-host', 'display_name': '牌友'}], registered_by_customer_id='bounded-host')
     payload = query(duration_store, {'max_duration_hours': 4})
     matched = next(row for row in payload['matches'] if row['game']['game_id'] == game.game_id)
     assert matched['game']['requirement']['max_duration_hours'] == 3.5
@@ -171,11 +167,7 @@ def test_hard_departure_uses_each_tables_actual_start_and_agreed_duration(durati
             host = f"hard-deadline-{label}"
             start = ({"planned_start_at": f"2026-11-25T{opening}:00+08:00"}
                      if opening else {"start_time_kind": "asap_when_full"})
-            game, _ = store.create_game(
-                conversation_id=host, organizer_id=host, organizer_name="牌友",
-                requirement={"game_type": "sichuan_mahjong", **start, **terms},
-                known_players=[{"customer_id": host, "display_name": "牌友"}], trace_id=host,
-            )
+            game, _ = store.create_game(conversation_id=host, requirement={"game_type": "sichuan_mahjong", **start, **terms}, trace_id=host, known_players=[{"customer_id": host, "display_name": "牌友"}], registered_by_customer_id=host)
             ids[label] = game.game_id
         result = query(duration_store, {"game_type": "sichuan_mahjong", "must_end_by": deadline})
         match_ids = {row["game"]["game_id"] for row in result["matches"]}
@@ -236,11 +228,7 @@ def test_unknown_table_end_is_hidden_in_follow_up_context_and_public_projection(
     default_end = "2026-11-26T00:45:00+08:00"
     with using_clock(lambda: observed):
         gateway = ToolGateway(store)
-        created = gateway.execute(ToolCall(name="create_game", arguments={
-            "organizer_id": "time-table-host", "organizer_name": "发起人",
-            "known_players": [{"customer_id": "time-table-host", "display_name": "发起人"}],
-            "requirement": {"game_type": "hangzhou_mahjong", "stake": "1", "planned_start_at": start_at},
-        }), trace_id="original-organizer", conversation_id="owner-creation-chat", sender_id="time-table-host",
+        created = gateway.execute(ToolCall(name="create_game", arguments={"requirement": {"game_type": "hangzhou_mahjong", "stake": "1", "planned_start_at": start_at}, "known_players": [{"customer_id": "time-table-host", "display_name": "发起人"}]}), trace_id="original-organizer", conversation_id="owner-creation-chat", sender_id="time-table-host",
             sender_name="发起人", step_index=1)
         assert created.called and created.allowed and not created.error
         raw = created.result["game"]
@@ -306,9 +294,7 @@ def test_opening_range_filters_by_authoritative_time_before_limit(duration_store
                 requirement["planned_start_at"] = at
             else:
                 requirement["start_time_kind"] = "asap_when_full"
-            game, _ = store.create_game(conversation_id=f"range-{label}", organizer_id=f"host-{label}", organizer_name="牌友",
-                requirement=requirement, known_players=[{"customer_id": f"host-{label}", "display_name": "牌友"}],
-                trace_id=f"start-range-{label}")
+            game, _ = store.create_game(conversation_id=f"range-{label}", requirement=requirement, trace_id=f"start-range-{label}", known_players=[{"customer_id": f"host-{label}", "display_name": "牌友"}], registered_by_customer_id=f"host-{label}")
             game_ids[label] = game.game_id
 
         request = {"game_type": "red_center_mahjong", "start_time_range": opening_range}

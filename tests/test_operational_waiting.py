@@ -191,10 +191,8 @@ def test_new_input_after_follow_up_reply_prevents_stale_feedback_draft(store, mo
 
 
 def test_matching_condition_does_not_fabricate_seats(store):
-    game,_=store.create_game(conversation_id='other',organizer_id='other',organizer_name='发起人',
-                             requirement={'game_type':'hangzhou_mahjong','stake':'1','smoke_preference':'any',
-                                          'start_time_kind':'asap_when_full','known_player_count':1,'needed_seats':3},
-                             known_players=[],trace_id='create')
+    game,_=store.create_game(conversation_id='other', requirement={'game_type':'hangzhou_mahjong','stake':'1','smoke_preference':'any',
+                                          'start_time_kind':'asap_when_full','known_player_count':1,'needed_seats':3}, trace_id='create', known_players=[{"customer_id": 'other', "display_name": '发起人'}], registered_by_customer_id='other')
     demand=WaitingDemand(demand_id='d1',conversation_id='c1',sender_id='u1',sender_name='客户',
                          demand={'stake':'1','smoke_preference':'any','time_preference':'不限','match_remaining_seats':1},
                          expires_at=now()+timedelta(hours=1))

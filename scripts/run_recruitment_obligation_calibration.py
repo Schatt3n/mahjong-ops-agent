@@ -87,8 +87,7 @@ def prepare_fixture(case, folder):
         'known_player_count': 1, 'needed_seats': 3}
     execute('search_current_games', {'requirement': requirement})
     if case['fixture'] != 'empty':
-        execute('create_game', {'organizer_id': message.sender_id, 'organizer_name': message.sender_name,
-            'requirement': requirement, 'known_players': [{'customer_id': message.sender_id,
+        execute('create_game', {'requirement': requirement, "known_players": [{'customer_id': message.sender_id,
                 'display_name': message.sender_name, 'seat_count': 1}]})
     if case['fixture'] == 'board_follow_up':
         stamp = now()

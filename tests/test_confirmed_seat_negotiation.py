@@ -30,13 +30,9 @@ def store(request, tmp_path):
 def _seed_game(store, *, confirmed):
     expected = FIXTURE["expected"]
     start_at = VENUE_TIME.replace(hour=19, minute=0, second=0)
-    game, _ = store.create_game(
-        conversation_id="private:host", organizer_id="host", organizer_name="店友甲",
-        requirement={"game_type": expected["game_type"], "stake": "1", "smoke_preference": "no_smoking",
+    game, _ = store.create_game(conversation_id="private:host", requirement={"game_type": expected["game_type"], "stake": "1", "smoke_preference": "no_smoking",
                      "start_time": expected["start_time"], "planned_start_at": start_at.isoformat(),
-                     "start_time_kind": "scheduled", "duration_hours": expected["duration_hours"], "duration_kind": "fixed"},
-        known_players=[{"customer_id": "host", "display_name": "店友甲"}], trace_id="setup",
-    )
+                     "start_time_kind": "scheduled", "duration_hours": expected["duration_hours"], "duration_kind": "fixed"}, trace_id="setup", known_players=[{"customer_id": "host", "display_name": "店友甲"}], registered_by_customer_id="host")
     invites, _ = store.create_invite_drafts(game_id=game.game_id,
         invitations=[{"customer_id": "guest", "display_name": "牌友", "message": FIXTURE["delivered_shop_message"]}],
         trace_id="setup_invitation")

@@ -29,14 +29,9 @@ def _policy(store, room_id="board-a", **kwargs):
 
 
 def _create(store, *, conversation_id="wechaty:contact:ordinary", owner="owner", duration_hours=None):
-    return store.create_game(
-        conversation_id=conversation_id, organizer_id=owner, organizer_name="常客",
-        requirement={"game_type": "national_standard_mahjong", "stake": "1", "cap_score": 256,
+    return store.create_game(conversation_id=conversation_id, requirement={"game_type": "national_standard_mahjong", "stake": "1", "cap_score": 256,
                      "smoke_preference": "any", "start_time_kind": "asap_when_full",
-                     **({"duration_hours": duration_hours} if duration_hours is not None else {})},
-        known_players=[{"customer_id": owner, "display_name": "常客", "seat_count": 1}],
-        trace_id="trace-create",
-    )
+                     **({"duration_hours": duration_hours} if duration_hours is not None else {})}, trace_id="trace-create", known_players=[{"customer_id": owner, "display_name": "常客", "seat_count": 1}], registered_by_customer_id=owner)
 
 
 def _tasks(store):
@@ -57,12 +52,15 @@ def test_list_group_room_policies_is_complete_ordered_and_detached(store):
 
 def _create_event(game, transition, *, deduplicated=False):
     return HookEvent(name="after_tool_execute", trace_id="trace-replay", payload={
-        "call": {"name": "create_game", "arguments": {"organizer_id": game.organizer_id}},
+        "call": {"name": "create_game", "arguments": {
+            "requirement": game.requirement,
+            "known_players": [{"customer_id": p.customer_id, "display_name": p.display_name} for p in game.active_participants()],
+        }},
         "result": {"name": "create_game", "called": True, "allowed": True,
                    "deduplicated": deduplicated, "error": None,
                    "result": {"game": {"game_id": game.game_id}},
                    "state_transitions": [transition.to_dict()]},
-        "conversation_id": game.conversation_id, "sender_id": game.organizer_id,
+        "conversation_id": game.conversation_id, "sender_id": game.primary_participant().customer_id,
     })
 
 
@@ -270,12 +268,8 @@ def test_failed_new_link_repair_rolls_back_link_and_preserves_existing_publicati
 
 def test_tool_result_exposes_only_safe_arrangement_status(store):
     _policy(store, "private-group-id")
-    result = ToolGateway(store).execute(ToolCall(name="create_game", arguments={
-        "organizer_id": "owner", "organizer_name": "常客",
-        "requirement": {"game_type": "national_standard_mahjong", "stake": "1",
-                        "start_time_kind": "asap_when_full"},
-        "known_players": [],
-    }, reason="受托建局"), trace_id="trace-tool", conversation_id="private-chat", sender_id="owner", sender_name="常客", step_index=1)
+    result = ToolGateway(store).execute(ToolCall(name="create_game", arguments={"requirement": {"game_type": "national_standard_mahjong", "stake": "1",
+                        "start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": "owner", "display_name": "常客"}]}, reason="受托建局"), trace_id="trace-tool", conversation_id="private-chat", sender_id="owner", sender_name="常客", step_index=1)
     assert result.called and result.allowed and not result.error
     status = result.result["board_arrangement"]
     assert status["status"] == "scheduled" and status["pending_task_count"] == 1
@@ -343,13 +337,9 @@ def test_runtime_main_and_production_review_receive_safe_board_arrangement(store
             main_contexts.append(context)
             step = len(main_contexts)
             if step == 1:
-                calls = [ToolCall(name="create_game", arguments={
-                    "organizer_id": "owner", "organizer_name": "常客",
-                    "requirement": {"game_type": "national_standard_mahjong", "stake": "1", "cap_score": 256,
+                calls = [ToolCall(name="create_game", arguments={"requirement": {"game_type": "national_standard_mahjong", "stake": "1", "cap_score": 256,
                                     "smoke_preference": "any", "start_time_kind": "asap_when_full",
-                                    "duration_hours": 3.5},
-                    "known_players": [{"customer_id": "owner", "display_name": "常客", "seat_count": 1}],
-                }, reason="按明确委托真实建局", call_id="create-1", depends_on=[])]
+                                    "duration_hours": 3.5}, "known_players": [{"customer_id": "owner", "display_name": "常客", "seat_count": 1}]}, reason="按明确委托真实建局", call_id="create-1", depends_on=[])]
             elif step == 2:
                 calls = [ToolCall(name="search_customers", arguments={
                     "game_id": context["active_games"][0]["game_id"], "exclude_customer_ids": ["owner"],

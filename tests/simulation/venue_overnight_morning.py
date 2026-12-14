@@ -113,13 +113,8 @@ class VenueOvernightMorning:
             start = (self.case.request_at - timedelta(days=age)).replace(hour=9, minute=30)
             finish = start + timedelta(hours=2)
             with using_clock(lambda: start - timedelta(hours=1)):
-                game, _ = self.store.create_game(
-                    conversation_id=f"overnight-history:{customer.sender_id}",
-                    organizer_id=customer.sender_id, organizer_name=customer.name, known_players=[],
-                    requirement={**_HISTORY_TERMS, "start_time_kind": "scheduled",
-                                 "planned_start_at": start.isoformat(), "duration_hours": 2},
-                    trace_id=f"overnight-history:create:{age}",
-                )
+                game, _ = self.store.create_game(conversation_id=f"overnight-history:{customer.sender_id}", requirement={**_HISTORY_TERMS, "start_time_kind": "scheduled",
+                                 "planned_start_at": start.isoformat(), "duration_hours": 2}, trace_id=f"overnight-history:create:{age}", known_players=[{"customer_id": customer.sender_id, "display_name": customer.name}], registered_by_customer_id=customer.sender_id)
                 for peer in self.peers:
                     self.store.join_game(game_id=game.game_id, customer_id=peer.sender_id,
                                          display_name=peer.name, trace_id=f"overnight-history:join:{age}")

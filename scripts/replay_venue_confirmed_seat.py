@@ -35,7 +35,7 @@ def _source(fixture: dict, withdrawal: bool) -> ReplaySource:
     members = ("replay-host", "replay-member-a", "replay-member-b")
     identities = dict(zip((*members, CUSTOMER), ("牌友甲", "牌友乙", "牌友丙", "牌友丁")))
     expected = fixture["expected"]
-    initial_game = {"organizer_id": members[0], "remaining_seats": 1,
+    initial_game = {"remaining_seats": 1,
                     "participants": [{"customer_id": item, "status": "confirmed", "seat_count": 1} for item in members],
                     "requirement": {"game_type": expected["game_type"], "stake": "1", "smoke_preference": "no_smoking",
                                     "start_time_kind": "scheduled", "start_time": expected["start_time"],

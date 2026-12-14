@@ -99,7 +99,7 @@ def _execute(store, channel, source, conversation_id, events_path, *, judge=None
         if explicit:
             checks["one_confirmed_customer_table_with_explicit_gameplay"] = bool(
                 game and len(tools) == 1 and tools[0].get("result", {}).get("game", {}).get("game_id") == game.game_id
-                and game.conversation_id == conversation_id and game.organizer_id == _GUEST
+                and game.conversation_id == conversation_id and game.primary_participant().customer_id == _GUEST
                 and game.requirement.get("game_type") == "red_center_mahjong"
                 and set(stake_options(game.requirement)) == {(0.5, 0.5, None)}
                 and game.planned_start_at is None

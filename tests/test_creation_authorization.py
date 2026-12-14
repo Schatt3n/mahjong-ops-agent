@@ -142,13 +142,9 @@ def _create():
     start = now() + timedelta(hours=2)
     return {
         "name": "create_game",
-        "arguments": {
-            "organizer_id": "guest", "organizer_name": "牌友甲",
-            "requirement": {"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+        "arguments": {"requirement": {"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
                             "start_time": start.strftime("%H:%M"), "planned_start_at": start.isoformat(),
-                            "duration_hours": 4, "start_time_kind": "scheduled", "duration_kind": "fixed"},
-            "known_players": [{"customer_id": "guest", "display_name": "牌友甲"}],
-        },
+                            "duration_hours": 4, "start_time_kind": "scheduled", "duration_kind": "fixed"}, "known_players": [{"customer_id": "guest", "display_name": "牌友甲"}]},
         "reason": "主模型提出建局",
     }
 
@@ -168,8 +164,7 @@ def test_v6_ordinary_private_delegation_waits_for_gameplay_before_creating(tmp_p
     terms = {"stake": 0.5, "smoke_preference": "no_smoking", "start_time_kind": "scheduled",
              "start_time": "19:30", "planned_start_at": start, "max_duration_hours": 2.5}
     create = {"name": "create_game", "reason": "按核实开场与最晚离店建待组局", "call_id": "create_v6",
-              "arguments": {"requirement": terms, "organizer_id": "guest", "organizer_name": "顾客",
-                            "requesting_party": {"contact_id": "guest", "contact_name": "顾客", "seat_count": 1}}}
+              "arguments": {"requirement": terms, "requesting_party": {"contact_id": "guest", "contact_name": "顾客", "seat_count": 1}}}
     wrong_duration_terms = {key: value for key, value in terms.items() if key != "max_duration_hours"}
     wrong_duration = {**create, "call_id": "create_first", "arguments": {
         **create["arguments"], "requirement": {**wrong_duration_terms, "duration_hours": 2.5}}}
@@ -286,7 +281,7 @@ def test_v9_direct_delegation_requires_gameplay_provenance(tmp_path, case, expec
         decision["gameplay_choice"] = {"customer_ref": 3, "quote": choices[case]}
     client = Client([decision])
     service = ToolExecutionService(store, ToolGateway(store, trace_recorder=trace), trace, creation_authorization_client=client)
-    proposal = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", **archive["proposal"]})
+    proposal = ToolCall("create_game", {**archive["proposal"], "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
     if case == "generic_proposed_gameplay":
         proposal.arguments["requirement"]["game_type"] = "麻将"
     if case in {"unconfirmed_gameplay_alias", "confirmed_gameplay_alias"}:
@@ -347,7 +342,7 @@ def test_v9_direct_delegation_requires_gameplay_provenance(tmp_path, case, expec
 ])
 def test_gameplay_write_boundary_preserves_custom_types_and_separate_sources(gameplay, source, scope, blocked):
     """只拦确实获准的本人普通私聊条件缺失，具体开放玩法和其他业务入口按原合同处理。"""
-    call = ToolCall("create_game", {"organizer_id": "guest", "requirement": {"stake": 0.5, **gameplay}})
+    call = ToolCall("create_game", {"requirement": {"stake": 0.5, **gameplay}, "known_players": [{"customer_id": "guest", "display_name": "guest"}]})
     message = UserMessage("dm", "guest", "顾客", "帮我凑一桌", metadata=source)
     assert delegated_private_creation_needs_gameplay(call, message, scope) is blocked
 
@@ -441,7 +436,7 @@ def test_explicit_org_consent_still_creates_the_proposed_table(store):
     writes = [item for item in result.tool_results if item.name == "create_game"]
     assert len(writes) == 1 and writes[0].allowed and writes[0].called and writes[0].error is None
     game, = store.games.values()
-    assert game.organizer_id == "guest" and game.remaining_seats() == 3
+    assert game.primary_participant().customer_id == "guest" and game.remaining_seats() == 3
     assert game.planned_end_at - game.planned_start_at == timedelta(hours=4)
 
 
@@ -559,8 +554,8 @@ def test_returning_personal_organization_uses_default_or_stated_party(store, mon
     })
     call = _create()
     call["arguments"]["requirement"]["stake"] = "0.5"
-    call["arguments"]["known_players"] = []
     if seats > 1:
+        call["arguments"]["known_players"] = []
         call["arguments"]["requesting_party"] = {"contact_id": "guest", "contact_name": "牌友甲", "seat_count": seats}
     proposal = _action(tool=call, status="needs_tool")
     candidate_query = {"name": "search_customers", "reason": "按已建的桌查牌友", "arguments": {"game_id": "dynamic"}}

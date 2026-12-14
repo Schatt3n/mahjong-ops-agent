@@ -1331,7 +1331,7 @@ def build_reply_self_review_payload(
                    "核对每个当前缺口和加入后缺口各自的说法，加入后数字正确不能抵消同句报错的当前缺口。"
                    "已登记的同一桌只问进展或到店时，按本轮问题回答，旧时长或通知无需每轮重新交代。"
                    "本轮没有新增提醒任务不能证明旧提醒被撤回或办不了。"
-                   "报出真实尚差人数便回答了目前凑得怎么样，不要求预测最终能否凑齐。",)
+                   "按 recorded_table_reply 区分成局把握和人数。前者可简短说把握和找人打算，不保证结果。后者按实际席位核对答复。",)
                   if private_customer_reply else ()),
                 *(("本轮已成功登记本人委托的桌，按 delegation_acceptance.progress_review.recorded_table_reply"
                    "独立核对可打时长及本人明确要求的同桌提醒。因漏答提醒拒绝前，必须在 reasoning_summary 逐字引用"

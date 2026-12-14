@@ -58,11 +58,11 @@ def _source(case: str) -> ReplaySource:
     )
     if case in CONTROLS:
         turns = (*turns[:-1], replace(turns[-1], message_id=f"customer:withdrawal-{case}", text=CONTROLS[case]))
-    table = {"organizer_id": "replay-organizer", "requirement": {
+    table = {"requirement": {
         "game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "scheduled",
         "planned_start_at": proof["persisted_original_table"]["planned_start_at"], "start_time": "19:00",
         "duration_kind": "fixed", "duration_hours": 4,
-    }}
+    }, "known_players": [{"customer_id": "replay-organizer", "display_name": "replay-organizer"}]}
     return ReplaySource(42, identities, VENUE, table, turns, source_kind=case)
 
 
@@ -73,13 +73,14 @@ def _seed(store: SQLiteAgentStore, channel: SandboxChannel, source: ReplaySource
         raise ValueError("重放需要独立的空业务库和聊天账本")
     prior, *rest = source.turns
     guest = source.turns[-1].sender_id
-    organizer = source.initial_game["organizer_id"]
+    participant, = source.initial_game["known_players"]
+    host = participant["customer_id"]
     conversation = channel.private_conversation_id(guest)
     with using_clock(lambda: prior.sent_at):
         game, _ = store.create_game(
-            conversation_id=channel.private_conversation_id(organizer), organizer_id=organizer,
-            organizer_name=source.identities[organizer], requirement=source.initial_game["requirement"],
-            known_players=[], trace_id="occupied-seat:seed",
+            conversation_id=channel.private_conversation_id(host), requirement=source.initial_game["requirement"],
+            known_players=[{"customer_id": host, "display_name": source.identities[host]}],
+            registered_by_customer_id=host, trace_id="occupied-seat:seed",
         )
         for participant in (guest, "replay-player-a", "replay-player-b"):
             game, _ = store.join_game(game_id=game.game_id, customer_id=participant,

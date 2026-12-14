@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime
-from typing import Any, Iterable, Protocol
+from typing import TYPE_CHECKING, Any, Iterable, Protocol
 
 from ..models import (
     ConversationRole,
@@ -23,8 +23,51 @@ from ..models import (
     TaskMemory,
 )
 
+if TYPE_CHECKING:
+    from .base import AgentStore
+
 BOARD_CANDIDATE_DECISION_TASK_TYPE = "group_board_candidate_decision"
 BOARD_CANDIDATE_UPDATE_TASK_TYPE = "group_board_candidate_update"
+
+
+def game_creation_customer_id(store: AgentStore, game: Game) -> str | None:
+    """仅按建局时绑定的同会话任务核验原委托人，缺少凭证时不开放私聊历史。"""
+    if not game.creation_task_context_id:
+        return None
+    context = store.get_task_context(game.creation_task_context_id)
+    if context is None or context.conversation_id != game.conversation_id:
+        return None
+    return context.customer_id or None
+
+
+def game_request_customer_id(store: AgentStore, game: Game) -> str | None:
+    """核验活跃委托身份；直接建局没有任务时，只认仍可验证的唯一登记人。"""
+    if game.creation_task_context_id:
+        return game_creation_customer_id(store, game)
+    # 代约席位被本人接管后，当前登记人已经变更，不能据此恢复原私聊。
+    if any(p.source == "trusted_proxy" and p.customer_id == p.registered_by_customer_id for p in game.participants):
+        return None
+    registrars = {p.registered_by_customer_id for p in game.participants}
+    return registrars.pop() if len(registrars) == 1 else None
+
+
+def _recruitment_task_origin(
+    store: AgentStore, game: Game, existing: ScheduledAgentTask | None,
+) -> tuple[str, str, str | None]:
+    """固定原委托会话身份，席位接管、退席和重新排期都不转移委托任务。"""
+    if existing is not None:
+        return existing.subject_id, existing.subject_name, existing.payload.get("task_context_id")
+
+    registrar = game_request_customer_id(store, game)
+    if not registrar:
+        raise ValueError("scheduled recruitment requires a registered conversation subject")
+    member = next((item for item in game.participants if item.customer_id == registrar), None)
+    if member is not None:
+        name = member.display_name
+    else:
+        profile = store.customers.get(registrar)
+        name = profile.visible_name() if profile else ""
+    return registrar, name, game.creation_task_context_id
 
 
 def _current_input_gate_handoff(batch: PendingInputBatch, conversation_version: int) -> bool:
@@ -117,11 +160,11 @@ def _board_candidate_expiry(task: ScheduledAgentTask) -> datetime:
 
 
 def _check_board_candidate_game(game: Game, *, host_id: str, at: datetime) -> None:
-    """在写事务内重新确认桌主、公开自招局状态及真实空位。"""
-    if (game.organizer_id != host_id or game.requirement.get("recruitment_mode") != "board_only"
+    """在写事务内重新确认在席牌友、公开自招局状态及真实空位。"""
+    if (not game.has_active_participant(host_id) or game.requirement.get("recruitment_mode") != "board_only"
             or game.status not in {GameStatus.FORMING, GameStatus.INVITING} or game.remaining_seats() < 1
             or (game.expires_at is not None and game.expires_at <= at)):
-        raise ValueError("board candidate decision requires a live board game and its organizer")
+        raise ValueError("board candidate decision requires a live board game and an active participant")
 
 
 def _new_board_candidate_decision(task: ScheduledAgentTask, game: Game, *, at: datetime) -> ScheduledAgentTask:

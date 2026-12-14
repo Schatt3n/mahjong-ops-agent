@@ -77,10 +77,7 @@ def confirm_two_initial_seats(chain, *, party_quote, delegation_quote):
 def create_call(requirement, *, seats=1):
     return ToolCall(
         name="create_game",
-        arguments={
-            "requirement": requirement, "organizer_id": "customer", "organizer_name": "客户",
-            "requesting_party": {"contact_id": "customer", "contact_name": "客户", "seat_count": seats},
-        },
+        arguments={"requirement": requirement, "requesting_party": {"contact_id": "customer", "contact_name": "客户", "seat_count": seats}},
     )
 
 
@@ -403,6 +400,44 @@ def test_explicit_own_party_size_is_checked_separately_from_game_population(chai
     assert chain[0].games == {}
 
 
+def test_overlapping_companion_seat_precedes_explicit_party_size_mismatch(chain):
+    """本人已退、同行仍在原桌时，首次建局提案应先返回需澄清的原席时间。"""
+    store, service, message = chain
+    start = (message.sent_at + timedelta(days=1)).replace(hour=19, minute=0, second=0, microsecond=0)
+    terms = {"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled", "duration_hours": 4}
+    players = [
+        {"customer_id": "customer", "display_name": "客户", "seat_count": 1},
+        {"customer_id": "friend", "display_name": "阿乙", "seat_count": 1},
+    ]
+    original, _ = store.create_game(
+        conversation_id=message.conversation_id, registered_by_customer_id=message.sender_id,
+        requirement={**terms, "planned_start_at": start.isoformat()}, known_players=players, trace_id="original",
+    )
+    store.record_candidate_reply(
+        game_id=original.game_id, customer_id=message.sender_id, display_name=message.sender_name,
+        status="declined", trace_id="left-original",
+    )
+    before = deepcopy(store.require_game(original.game_id).to_dict())
+    assert {p["customer_id"]: p["status"] for p in before["participants"]} == {"customer": "declined", "friend": "joined"}
+    transitions = list(store.transitions)
+    tasks = deepcopy(store.scheduled_tasks)
+
+    incoming = replace(message, text="明晚八点帮我和阿乙两个人开一桌杭麻。", message_id="scope-rebook",
+                       sent_at=message.sent_at + timedelta(seconds=1))
+    store.append_user_turn(incoming, "scope-trace")
+    call = create_call({**terms, "planned_start_at": (start + timedelta(hours=1)).isoformat()}, seats=2)
+    call.arguments["known_players"] = players
+    result = execute((store, service, incoming), call, facts={"requesting_party.seat_count": 2})
+
+    assert not result.allowed and not result.called and "active game already exists" in result.error
+    error = result.result["validation_error"]
+    assert error["code"] == "overlapping_companion_seat"
+    assert error["original_start_at"] == start.isoformat()
+    assert not result.state_transitions and store.transitions == transitions
+    assert set(store.games) == {original.game_id} and store.require_game(original.game_id).to_dict() == before
+    assert store.scheduled_tasks == tasks and not store.invite_drafts and not store.outbound_message_drafts
+
+
 def test_candidate_search_keeps_persisted_game_population_over_the_old_customer_snapshot(chain):
     store = chain[0]
     created = execute(chain, create_call({"game_type": "hangzhou_mahjong", "stake": "1", "known_player_count": 1, "needed_seats": 3}),
@@ -458,8 +493,9 @@ def test_scope_separation_does_not_weaken_gateway_or_store_guards(chain, invalid
         call.arguments["known_players"] = [{"customer_id": "friend", "display_name": "同行朋友", "seat_count": 2}]
         error = "exceed table capacity"
     else:
-        call.arguments["organizer_id"] = "other-customer"
-        error = "authenticated sender_id"
+        call.arguments.pop("requesting_party", None)
+        call.arguments["known_players"] = [{"customer_id": "other-customer", "display_name": "他人"}]
+        error = "tool subject mismatch"
     result = execute(chain, call)
     assert not result.allowed and not result.called
     assert error in result.error

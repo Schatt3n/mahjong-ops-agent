@@ -28,10 +28,7 @@ def test_unseen_draft_cannot_supply_private_table_facts(tmp_path, delivered):
                              archive_path=tmp_path / "chat.sqlite3")
     private = channel.private_conversation_id("guest")
     with using_clock(lambda: AT - timedelta(minutes=10)):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("owner"),
-            organizer_id="owner", organizer_name="原桌顾客",
-            requirement={"game_type": "sichuan_mahjong", "stake": 1, "start_time_kind": "asap_when_full"},
-            known_players=[], trace_id="other-customer-game")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("owner"), requirement={"game_type": "sichuan_mahjong", "stake": 1, "start_time_kind": "asap_when_full"}, trace_id="other-customer-game", known_players=[{"customer_id": "owner", "display_name": "原桌顾客"}], registered_by_customer_id="owner")
         drafts, _ = store.create_invite_drafts(game_id=game.game_id, trace_id="other-customer-invite", invitations=[{
             "customer_id": "guest", "display_name": "当前顾客", "message_text": "一块川麻来吗？",
             "metadata": {"content_review_approved": True},
@@ -65,9 +62,8 @@ def test_actual_approved_wrong_claim_is_still_blocked_before_delivery(tmp_path):
     channel = SandboxChannel(runtime, room_id="group", identities={"owner": "其他顾客", "guest": "来问进度的顾客"},
                              archive_path=tmp_path / "channel.sqlite3")
     with using_clock(lambda: AT):
-        other, _ = store.create_game(conversation_id=channel.private_conversation_id("owner"), organizer_id="owner",
-            organizer_name="其他顾客", requirement={"game_type": "sichuan_mahjong", "stake": 1,
-            "start_time_kind": "asap_when_full"}, known_players=[], trace_id="fixture-other-game")
+        other, _ = store.create_game(conversation_id=channel.private_conversation_id("owner"), requirement={"game_type": "sichuan_mahjong", "stake": 1,
+            "start_time_kind": "asap_when_full"}, trace_id="fixture-other-game", known_players=[{"customer_id": "owner", "display_name": "其他顾客"}], registered_by_customer_id="owner")
         store.create_invite_drafts(game_id=other.game_id, trace_id="fixture-awaiting-invite", invitations=[{
             "customer_id": "guest", "display_name": "来问进度的顾客", "message_text": "川麻一块来吗？",
         }])

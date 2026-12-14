@@ -207,11 +207,7 @@ def test_real_owner_chat_agent_flow_uses_profile_defaults_to_query_pool() -> Non
             notes="内部备注：这段不进入模型上下文。",
         )
     )
-    store.create_game(
-        conversation_id="owner_real_pool",
-        organizer_id="summer",
-        organizer_name="夏日",
-        requirement={
+    store.create_game(conversation_id="owner_real_pool", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -220,13 +216,10 @@ def test_real_owner_chat_agent_flow_uses_profile_defaults_to_query_pool() -> Non
             "planned_start_at": future_planned_start_at("19:00"),
             "needed_seats": 1,
             "user_visible_summary": "七点三缺一",
-        },
-        known_players=[
+        }, trace_id="trace_owner_real_pool_setup", known_players=[{"customer_id": "summer", "display_name": "夏日"}, *([
             {"customer_id": "smile", "display_name": "笑脸"},
             {"customer_id": "kexing", "display_name": "可星"},
-        ],
-        trace_id="trace_owner_real_pool_setup",
-    )
+        ])], registered_by_customer_id="summer")
     client = StaticAgentClient(
         [
             action_json(
@@ -1156,7 +1149,7 @@ def test_duplicate_outer_reason_is_rejected_then_recovered_before_game_write(bac
                           text="我一个人，明晚九点半帮我组杭麻一块无烟的。", message_id="duplicate-reason-input")
     requirement = {"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "no_smoking",
                    "start_time_kind": "scheduled", "start_time": "21:30", "planned_start_at": future_planned_start_at("21:30")}
-    arguments = {"organizer_id": "customer", "organizer_name": "客户", "requirement": requirement}
+    arguments = {"requirement": requirement, "known_players": [{"customer_id": "customer", "display_name": "客户"}]}
     reason = "按客户委托建立待组局"
     create = {"name": "create_game", "arguments": arguments, "reason": reason, "call_id": "corrected-create"}
     rejected = {**create, "arguments": {**arguments, "reason": reason}, "call_id": "duplicated-create"}
@@ -1201,11 +1194,10 @@ def test_other_tool_arguments_retain_registered_gateway_behavior(variant):
                           text="这局确定打四小时。", message_id="reason-schema-input")
     reason = "记录客户本轮的条件"
     requirement = {"game_type": "hangzhou_mahjong", "stake": 1}
-    arguments = {"organizer_id": "customer", "organizer_name": "客户", "requirement": requirement, "reason": reason}
+    arguments = {"requirement": requirement, "reason": reason, "known_players": [{"customer_id": "customer", "display_name": "客户"}]}
     call = {"name": "create_game", "arguments": arguments, "reason": reason, "call_id": "tested-call"}
     if variant == "registered_reason":
-        game, _ = store.create_game(conversation_id=message.conversation_id, organizer_id="customer", organizer_name="客户",
-                                    requirement=requirement, known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id=message.conversation_id, requirement=requirement, trace_id="seed", known_players=[{"customer_id": "customer", "display_name": "客户"}], registered_by_customer_id="customer")
         call.update(name="update_game_requirement", arguments={"game_id": game.game_id, "requirement_patch": {"duration_hours": 4},
                                                                "reason": reason})
     elif variant == "different_reason":

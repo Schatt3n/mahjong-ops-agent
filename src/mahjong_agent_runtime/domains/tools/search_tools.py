@@ -225,8 +225,10 @@ def _search_customers_by_name(
             if ambiguous
             else (
                 "已核验当前发起人与该牌友同桌打过牌且无避嫌（trusted_proxy_booking_eligible=true）。"
-                "若发起人是替对方代约且打牌条件明确，可先 create_game 建待组局（不提前将对方写入 known_players 锁死席位），"
-                "再调 create_invite_drafts 给对方发带明来意的确认邀约；若对方画像存在多种偏好（如多种常打玩法）且本轮未说清，先向当前发起人问清。"
+                "若发起人是替对方代约且打牌条件明确，可先调 create_game 建待组局（若发起人自己不打，将 known_players 填为该被代约牌友本人占 1 席并省略 requesting_party，按一缺三找另外 3 人，不要填发起人），"
+                "建局后再调 create_invite_drafts 给该牌友本人发一条简短自然的确认消息（自然提一句是谁托你问的及时间玩法档位时长，不用冒号清单或『留位/登记』，也可用 search_customers(game_id=...) 同步找其他牌友）；"
+                "给发起人承接代约时，简短说接下来要做的事，略过对方已明确且未变化的条件；"
+                "若对方画像存在多种偏好（如多种常打玩法）且本轮未说清，此时暂不建局，只回一句极简短话向发起人问清缺项（如「ok，杭麻还是红中呢？」）。"
                 if single_trusted_proxy
                 else ""
             )
@@ -815,12 +817,16 @@ def search_customers(
     declined_customer_ids = declined_current_invite_customer_ids(
         store, bound_game, store.invite_drafts_for_game(bound_game.game_id),
     ) if bound_game is not None else set()
+    # Store 将 exclude_customer_ids 作为同桌关系依据。纯代约人和已退席者只需排除本人，
+    # 用与续招拒绝名单相同的纯排除入口，避免把他们的避嫌关系算到当前桌上。
+    unseated_requester = bound_game is not None and not bound_game.has_active_participant(sender_id)
+    excluded_peers = [cid for cid in exclude_customer_ids if not unseated_requester or cid != sender_id]
     candidates = store.search_customers(
         requirement,
-        exclude_customer_ids=exclude_customer_ids,
-        ineligible_customer_ids=declined_customer_ids,
+        exclude_customer_ids=excluded_peers,
+        ineligible_customer_ids=declined_customer_ids | ({sender_id} if unseated_requester else set()),
         limit=int(call.arguments.get("limit") or 8),
-        sender_id=sender_id,
+        sender_id=None if unseated_requester else sender_id,
         conversation_id=conversation_id,
     )
     continuation = customer_search_continuation(

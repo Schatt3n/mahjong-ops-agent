@@ -34,6 +34,7 @@ from ..task_store import (
     _board_stake_confirmation_same_purpose,
     _matching_board_candidate_task,
     _new_board_candidate_decision,
+    _recruitment_task_origin,
     _validate_new_board_candidate_fit_question,
 )
 
@@ -412,13 +413,13 @@ class InMemorySchedulingStoreMixin:
             self.transitions.append(transition)
             return existing, transition
 
-        task_context = self.current_task_context(game.conversation_id, game.organizer_id)
+        subject_id, subject_name, context_id = _recruitment_task_origin(self, game, existing)
         payload = {
             "event_type": "game_recruitment_window_opened",
             "game_id": game.game_id,
             "planned_start_at": game.planned_start_at.isoformat() if game.planned_start_at else None,
             "recruitment_opens_at": game.recruitment_opens_at.isoformat(),
-            "task_context_id": task_context.task_context_id if task_context else None,
+            "task_context_id": context_id,
         }
         if existing is None:
             task = ScheduledAgentTask(
@@ -427,8 +428,8 @@ class InMemorySchedulingStoreMixin:
                 aggregate_type="game",
                 aggregate_id=game.game_id,
                 conversation_id=game.conversation_id,
-                subject_id=game.organizer_id,
-                subject_name=game.organizer_name,
+                subject_id=subject_id,
+                subject_name=subject_name,
                 due_at=game.recruitment_opens_at,
                 idempotency_key=f"{GAME_RECRUITMENT_TASK_TYPE}:{game.game_id}:{game.recruitment_opens_at.isoformat()}",
                 payload=payload,

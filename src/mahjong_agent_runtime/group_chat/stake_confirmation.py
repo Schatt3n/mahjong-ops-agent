@@ -79,8 +79,12 @@ def _contactable_board_host(store, game_id, *, require_unknown_stake=True):
             or game.status not in {GameStatus.FORMING, GameStatus.INVITING} or game.remaining_seats() < 1
             or (game.expires_at and game.expires_at <= now())):
         return None
-    organizer = store.customers.get(game.organizer_id)
-    if organizer and organizer.no_contact:
+    primary = game.primary_participant()
+    if primary is None:
+        return None
+    primary_id = primary.customer_id
+    primary_profile = store.customers.get(primary_id)
+    if primary_profile and primary_profile.no_contact:
         return None
     for link in store.game_conversation_links(game_id=game_id):
         if link.link_type != "origin":
@@ -88,7 +92,7 @@ def _contactable_board_host(store, game_id, *, require_unknown_stake=True):
         policy = store.get_group_room_policy(link.room_id)
         if not policy or not policy.managed or not policy.board_enabled or not policy.outbound_enabled:
             continue
-        identity = store.get_channel_identity_for_customer(game.organizer_id, channel=policy.channel)
+        identity = store.get_channel_identity_for_customer(primary_id, channel=policy.channel)
         if identity and identity.can_private_message:
             return game, policy, identity
     return None
@@ -119,7 +123,7 @@ def _active_fit_candidate(store, game, policy, *, bound_candidate_id=None):
     """从同局的真实询局责任选择一个可私聊的候选，只将性别用于发局人话术。"""
     for task in store.scheduled_tasks.values():
         if (task.task_type != BOARD_STAKE_UPDATE_TASK_TYPE or task.aggregate_id != game.game_id
-                or task.payload.get("room_id") != policy.room_id or task.subject_id == game.organizer_id
+                or task.payload.get("room_id") != policy.room_id or game.has_active_participant(task.subject_id)
                 or (bound_candidate_id is not None and task.subject_id != bound_candidate_id)
                 or datetime.fromisoformat(task.payload["expires_at"]) <= now()):
             continue
@@ -458,7 +462,7 @@ def _board_update_target(store, task, *, require_known_stake):
     if (game.requirement.get("recruitment_mode") != "board_only"
             or (require_known_stake and not stake_options(game.requirement))
             or game.status not in {GameStatus.FORMING, GameStatus.INVITING} or game.remaining_seats() < 1
-            or (game.expires_at and game.expires_at <= stamp) or game.organizer_id == task.subject_id):
+            or (game.expires_at and game.expires_at <= stamp) or game.has_active_participant(task.subject_id)):
         return None
     room_id = task.payload["room_id"]
     if not any(link.link_type == "origin" and link.room_id == room_id
@@ -499,7 +503,7 @@ def _candidate_update_target(store, task):
     if evidence is None or evidence.metadata.get("context_invalidated"):
         return None
     contact = _board_update_target(store, task, require_known_stake=False)
-    if contact is None or contact[0].organizer_id != decision.subject_id:
+    if contact is None or not contact[0].has_active_participant(decision.subject_id):
         return None
     profile = store.customers.get(task.subject_id)
     if decision.payload.get("inquiry_source_message_id"):
@@ -623,7 +627,7 @@ def handle_board_candidate_update(runtime, messenger, task, trace_id):
 
 def permits_board_stake_answer(store, game, *, conversation_id, sender_id, patch):
     """发局人在收到的私聊中只能补本桌档位；该收据不授权跨会话改人、时间或取消。"""
-    if (game.requirement.get("recruitment_mode") != "board_only" or game.organizer_id != sender_id
+    if (game.requirement.get("recruitment_mode") != "board_only" or not game.has_active_participant(sender_id)
             or not patch or set(patch) - {"stake", "base_stake", "stake_range", "cap_score", "stake_label"}):
         return False
     reference = store.resolve_message_reference(conversation_id=conversation_id,

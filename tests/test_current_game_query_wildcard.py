@@ -17,11 +17,8 @@ def query_store(request, tmp_path):
         preferred_games=["national_standard_mahjong"], preferred_stakes=["2"]))
     for game_type, stake, seats in [("hangzhou_mahjong", "1", 1), ("national_standard_mahjong", "2", 1),
                                     ("custom_any_game", "1", 3)]:
-        store.create_game(conversation_id="fixture-"+game_type, organizer_id="owner-"+game_type,
-            organizer_name="测试发起人", requirement={"game_type": game_type, "stake": stake,
-                "start_time_kind": "asap_when_full", "smoke_preference": "any"},
-            known_players=[{"customer_id": "owner-"+game_type, "display_name": "测试发起人", "seat_count": seats}],
-            trace_id="setup-"+game_type)
+        store.create_game(conversation_id="fixture-"+game_type, requirement={"game_type": game_type, "stake": stake,
+                "start_time_kind": "asap_when_full", "smoke_preference": "any"}, trace_id="setup-"+game_type, known_players=[{"customer_id": "owner-"+game_type, "display_name": "测试发起人", "seat_count": seats}], registered_by_customer_id="owner-"+game_type)
     if request.param == "sqlite_reopened":
         store._connection.close()
         store = SQLiteAgentStore(path)
@@ -90,8 +87,7 @@ def test_gateway_returns_actual_unfiltered_scope_keeps_original_proposal_and_que
 def test_query_wildcard_never_changes_game_write_normalization_or_persisted_payload(query_store):
     requirement = {"game_type": "any", "stake": "1", "start_time_kind": "asap_when_full"}
     assert normalize_requirement(requirement)["game_type"] == "any"
-    game, _ = query_store.create_game(conversation_id="write-any", organizer_id="writer", organizer_name="写入客户",
-        requirement=requirement, known_players=[{"customer_id": "writer", "display_name": "写入客户"}], trace_id="write-any")
+    game, _ = query_store.create_game(conversation_id="write-any", requirement=requirement, trace_id="write-any", known_players=[{"customer_id": "writer", "display_name": "写入客户"}], registered_by_customer_id="writer")
     assert query_store.require_game(game.game_id).requirement["game_type"] == "any"
 
 

@@ -42,12 +42,7 @@ def nearby_inventory(request, tmp_path):
             overrides = dict(adjustments)
             host_seats = overrides.pop("host_seats", 1)
             host = f"host-{label}"
-            game, _ = store.create_game(
-                conversation_id=f"nearby-{label}", organizer_id=host, organizer_name="牌友",
-                requirement=terms | overrides,
-                known_players=[{"customer_id": host, "display_name": "牌友", "seat_count": host_seats}],
-                trace_id=f"setup-nearby-{label}",
-            )
+            game, _ = store.create_game(conversation_id=f"nearby-{label}", requirement=terms | overrides, trace_id=f"setup-nearby-{label}", known_players=[{"customer_id": host, "display_name": "牌友", "seat_count": host_seats}], registered_by_customer_id=host)
             ids[label] = game.game_id
         if request.param == "sqlite_reopened":
             store._connection.close()
@@ -133,12 +128,8 @@ def test_closest_option_can_be_beyond_first_five_scored_candidates(nearby_invent
     store, _ = nearby_inventory
     for index in range(6):
         host = f"crowded-{index}"
-        game, _ = store.create_game(
-            conversation_id=host, organizer_id=host, organizer_name="牌友",
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
-                         "duration_hours": 3, "planned_start_at": _at("18:59" if index == 5 else "18:51").isoformat()},
-            known_players=[{"customer_id": host, "display_name": "牌友", "seat_count": 1}], trace_id=host,
-        )
+        game, _ = store.create_game(conversation_id=host, requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+                         "duration_hours": 3, "planned_start_at": _at("18:59" if index == 5 else "18:51").isoformat()}, trace_id=host, known_players=[{"customer_id": host, "display_name": "牌友", "seat_count": 1}], registered_by_customer_id=host)
     options = _nearby(_query(store, limit=1))
     assert options[game.game_id] == ("before", 1)
 

@@ -16,16 +16,18 @@ from ...stores.idempotency_common import tool_result_is_retryable_no_effect
 from .registry import ToolDefinition, default_tool_definitions
 from .search_tools import ContactDirectoryLookup
 from .validation import validate_schema
+from .shared import known_players_with_requesting_party
 from .participation_access import participation_access_source
-from ..game_domain import OPENING_NOT_BEFORE, planned_game_start_at
+from ..contact_isolation import is_trusted_proxy_booking_eligible
+from ..game_domain import OPENING_NOT_BEFORE, normalize_requirement, planned_game_start_at
 from ..game_participants import (
     BOOKED_WITHDRAWAL_CONTRACT, CREATION_PARTY_UNCONFIRMED, BookedWithdrawalRejected,
     LateParticipationRequiresConfirmation, ParticipationDeadlineRequiresConfirmation, ParticipationTermsChangedError,
-    validate_current_participation_terms,
+    normalize_game_participants, seat_count_from_payload, validate_current_participation_terms,
     validate_game_accepts_confirmation, validate_late_participation,
 )
 from ..invitation_policy import tool_confirms_seat
-from ..recruitment_options import validate_reported_withdrawal
+from ..recruitment_options import validate_alternative_source, validate_reported_withdrawal
 
 
 _IDEMPOTENCY_LOCKS: dict[str, threading.RLock] = {}
@@ -526,12 +528,36 @@ class ToolGateway:
         if call.name == "create_game" and call.arguments.get("alternative_to_game_id"):
             try:
                 source = self.store.require_game(str(call.arguments["alternative_to_game_id"]))
+                validate_alternative_source(self.store, source, conversation_id=conversation_id, actor_customer_id=sender_id)
             except ValueError as exc:
                 return str(exc)
-            if source.organizer_id != sender_id or source.conversation_id != conversation_id:
-                return "alternative source requires its authenticated organizer and originating conversation"
+        if call.name == "create_game":
+            # 与建局事务共用人数和身份归一规则，拒绝非法代占后才允许进入写工具。
+            try:
+                seats = normalize_game_participants(
+                    known_players=known_players_with_requesting_party(
+                        known_players=call.arguments.get("known_players") or [],
+                        requesting_party=call.arguments.get("requesting_party"),
+                    ),
+                    default_requester_seat_count=seat_count_from_payload(normalize_requirement(call.arguments["requirement"])),
+                    primary_customer_id=sender_id,
+                )
+            except ValueError as exc:
+                return str(exc)
+            if not seats:
+                return (
+                    "tool subject mismatch: create_game requires at least one seated participant in known_players "
+                    "(0-seat empty table is forbidden; for verified trusted proxy booking, put the beneficiary in known_players)"
+                )
+            # 本人在席时使用同行人数授权；只有本人不上桌的纯代约才需要核验熟客关系。
+            if not any(seat.customer_id == sender_id for seat in seats):
+                beneficiary_id = seats[0].customer_id
+                eligible, reason = is_trusted_proxy_booking_eligible(
+                    self.store, requester_id=sender_id, beneficiary_id=beneficiary_id,
+                )
+                if not eligible:
+                    return f"tool subject mismatch: cannot claim seat for another customer ({reason})"
         subject_argument = {
-            "create_game": "organizer_id",
             "join_game": "customer_id",
             "record_candidate_reply": "customer_id",
         }.get(call.name)
@@ -572,14 +598,14 @@ class ToolGateway:
                     game = self.store.require_game(game_id)
                 except ValueError as exc:
                     return str(exc)
-                if (call.name == "update_game_requirement" and sender_id != game.organizer_id
+                if (call.name == "update_game_requirement" and not game.has_active_participant(sender_id)
                         and {"preferred_gender", "required_gender"} & call.arguments["requirement_patch"].keys()):
-                    return "seat gender preferences require the authenticated organizer"
+                    return "seat gender preferences require an active participant"
                 if game.requirement.get("recruitment_mode") == "board_only" and (
                     call.name == "create_invite_drafts"
-                    or call.name in {"join_game", "record_candidate_reply"} and sender_id != game.organizer_id
+                    or call.name in {"join_game", "record_candidate_reply"} and not game.has_active_participant(sender_id)
                 ):
-                    return "group self recruitment is board-only; the organizer must confirm before inviting or assigning a new seat"
+                    return "group self recruitment is board-only; an active table participant must confirm before inviting or assigning a new seat"
                 if call.name in {"join_game", "record_candidate_reply"}:
                     if participation_access_source(self.store, game, conversation_id=conversation_id, sender_id=sender_id):
                         if tool_confirms_seat(call):
@@ -608,8 +634,19 @@ class ToolGateway:
                         "tool resource mismatch: game management requires its originating conversation; "
                         "participation access does not grant management permission"
                     )
-                if call.name == "update_game_status" and game.organizer_id != sender_id:
-                    return "whole-game lifecycle management requires the authenticated organizer"
+                if call.name == "update_game_status":
+                    if str(call.arguments.get("status") or "") == "cancelled":
+                        other_active = [
+                            item for item in game.active_participants()
+                            if item.customer_id != sender_id
+                        ]
+                        if other_active:
+                            return (
+                                "whole-game cancellation forbidden while other confirmed participants remain; "
+                                "use record_candidate_reply with status='declined' to release only your own seat"
+                            )
+                    if game.active_participants() and not game.has_active_participant(sender_id):
+                        return "whole-game lifecycle management requires an active participant"
         return None
 
     def _record(self, trace_id: str, step: str, content: dict[str, Any], *, level: str = "INFO") -> None:

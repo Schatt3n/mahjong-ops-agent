@@ -13,6 +13,7 @@ from .models import ConversationCheckpoint, ConversationRole, ConversationTurn, 
 from .domains import game_for_model_context, invite_draft_for_model_context, outbound_message_draft_for_model_context
 from .domains.context_builders.tool_results import turn_payload_for_context
 from .domains.model_context import public_game_lookup_projection
+from .stores.task_store import game_request_customer_id
 from .token_estimation import estimate_tokens as shared_estimate_tokens
 
 
@@ -311,7 +312,8 @@ class ContextSummaryManager:
         active_games = self.store.active_games(conversation_id)
         active_game_ids = {item.game_id for item in active_games}
         owned_game_ids = {item.game_id for item in active_games
-                          if item.conversation_id == conversation_id and item.organizer_id == sender_id}
+                          if sender_id and item.conversation_id == conversation_id
+                          and game_request_customer_id(self.store, item) == sender_id}
         customers = self.store.customers
         payload = {
             "conversation_id": conversation_id,

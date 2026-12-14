@@ -218,7 +218,7 @@ def _shared_group_recent_play_intent(
         source_room = str(game.requirement.get("source_room_id") or "").strip()
         if not source_room:
             continue
-        if game.organizer_id == candidate_id and game.created_at >= cutoff:
+        if game.has_active_participant(candidate_id) and game.created_at >= cutoff:
             candidate_active_rooms.add(source_room)
 
     list_obs = getattr(store, "list_channel_observations", None)

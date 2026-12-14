@@ -57,11 +57,9 @@ def _seed(store, *, peer=False, reachable=True, duration_hours=4, start=START, f
             can_private_message=account != "peer" or reachable))
     opening = ({"start_time_kind": "asap_when_full", "opening_not_before_at": start.isoformat()} if flexible
                else {"start_time_kind": "scheduled", "planned_start_at": start.isoformat()})
-    game, _ = store.create_game(conversation_id=_private("host"), organizer_id="host", organizer_name="桌主",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "2", **opening,
-                     **({"duration_hours": duration_hours} if duration_hours is not None else {})},
-        known_players=[{"customer_id": account, "display_name": account, "seat_count": 1}
-                       for account in accounts if account != "guest"], trace_id="setup-table")
+    game, _ = store.create_game(conversation_id=_private("host"), requirement={"game_type": "hangzhou_mahjong", "stake": "2", **opening,
+                     **({"duration_hours": duration_hours} if duration_hours is not None else {})}, trace_id="setup-table", known_players=[{"customer_id": "host", "display_name": "桌主"}, *([{"customer_id": account, "display_name": account, "seat_count": 1}
+                       for account in accounts if account != "guest"])], registered_by_customer_id="host")
     store.ensure_game_board_arrangement(game.game_id, trace_id="setup-board")
     return game
 
@@ -532,9 +530,7 @@ def test_v8_0022_dated_lookup_disambiguates_late_arrival_without_changing_seats(
         original = _seed(store, duration_hours=None, start=datetime.fromisoformat(start))
         store.update_game_requirement(game_id=original.game_id, requirement_patch={**terms, "max_duration_hours": 2.5},
             reason="写入原桌条件", trace_id="table-terms")
-        tomorrow, _ = store.create_game(conversation_id=_private("tomorrow"), organizer_id="tomorrow", organizer_name="另一桌",
-            requirement={**terms, "stake_range": {"min": 2, "max": 3}, "planned_start_at": next_start},
-            known_players=[], trace_id="tomorrow-table")
+        tomorrow, _ = store.create_game(conversation_id=_private("tomorrow"), requirement={**terms, "stake_range": {"min": 2, "max": 3}, "planned_start_at": next_start}, trace_id="tomorrow-table", known_players=[{"customer_id": "tomorrow", "display_name": "另一桌"}], registered_by_customer_id="tomorrow")
         store.append_user_turn(message, trace_id)
         request = {"game_id": original.game_id, "arrival_at": arrival}
         _, undated = lookup(terms, 1)
@@ -546,8 +542,7 @@ def test_v8_0022_dated_lookup_disambiguates_late_arrival_without_changing_seats(
         assert other_day == {tomorrow.game_id}
         duplicate_ids = set()
         if same_instant_duplicate:
-            duplicate, _ = store.create_game(conversation_id=_private("duplicate"), organizer_id="duplicate", organizer_name="同一晚另一桌",
-                requirement={**terms, "planned_start_at": start}, known_players=[], trace_id="same-opening-table")
+            duplicate, _ = store.create_game(conversation_id=_private("duplicate"), requirement={**terms, "planned_start_at": start}, trace_id="same-opening-table", known_players=[{"customer_id": "duplicate", "display_name": "同一晚另一桌"}], registered_by_customer_id="duplicate")
             duplicate_ids.add(duplicate.game_id)
         before = {key: game.to_dict() for key, game in store.games.items()}
         precise, exact = lookup({**terms, "planned_start_at": start}, 4)

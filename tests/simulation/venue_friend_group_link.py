@@ -118,7 +118,7 @@ class VenueFriendGroupLinkScenario(VenueFriendScenario):
                     newer and after["claimed_seats"] == baseline["claimed_seats"] + 1
                     and after["seat_code"] in refreshed_item["rendered_text"].split()
                 )
-            checks["private_text_stayed_in_its_own_inbox"] = self._privacy(game.organizer_id, visitor.sender_id)
+            checks["private_text_stayed_in_its_own_inbox"] = self._privacy(game.primary_participant().customer_id, visitor.sender_id)
             break
         checks["board_visit_created_no_duplicate_game"] = set(self.store.games) == {game.game_id}
 
@@ -177,7 +177,7 @@ class VenueFriendGroupLinkScenario(VenueFriendScenario):
         period = "晚上" if (game.planned_start_at or self.start_at).hour >= 19 else "傍晚"
         eligible = []
         for person in self._visitors:
-            if person.sender_id == game.organizer_id or person.sender_id not in friends:
+            if person.sender_id == game.primary_participant().customer_id or person.sender_id not in friends:
                 continue
             term = terminology.first_match(person.preferred_game, categories={"game_type"})
             if term is None or term.term.canonical.get("requested_game") != target:
@@ -187,7 +187,7 @@ class VenueFriendGroupLinkScenario(VenueFriendScenario):
             if public.get("smoke_preference") == "smoking" and person.smoking == "non_smoking":
                 continue
             # 避开角色明确不愿同桌的已知同伴；关系细节仍不传给正式 Agent。
-            if any(edge.kind == "avoid_same_table" and edge.target_sender_id == game.organizer_id
+            if any(edge.kind == "avoid_same_table" and edge.target_sender_id == game.primary_participant().customer_id
                    for edge in person.relationships):
                 continue
             eligible.append(person)

@@ -14,9 +14,7 @@ def option_store(request, tmp_path):
     """用不同玩法与底注的真实牌局验证未知个人需求下的公开库存查询能力。"""
     store = InMemoryAgentStore() if request.param == 'memory' else SQLiteAgentStore(tmp_path/'strategy.sqlite3')
     for index, (game_type, stake) in enumerate([('red_center_mahjong', '1'), ('hangzhou_mahjong', '2')]):
-        store.create_game(conversation_id=f'other-{index}', organizer_id=f'owner-{index}', organizer_name='发起人',
-            requirement={'game_type':game_type, 'stake':stake, 'start_time_kind':'asap_when_full'},
-            known_players=[{'customer_id':f'owner-{index}', 'display_name':'发起人', 'seat_count':3}], trace_id='setup')
+        store.create_game(conversation_id=f'other-{index}', requirement={'game_type':game_type, 'stake':stake, 'start_time_kind':'asap_when_full'}, trace_id='setup', known_players=[{'customer_id':f'owner-{index}', 'display_name':'发起人', 'seat_count':3}], registered_by_customer_id=f'owner-{index}')
     yield store
     if request.param == 'sqlite':
         store._connection.close()

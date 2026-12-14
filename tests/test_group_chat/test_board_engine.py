@@ -344,7 +344,7 @@ def test_self_recruitment_known_three_registers_board_without_guessing_stake_or_
 
     assert game is not None and len(store.games) == 1
     assert game.conversation_id == "group:room-1:customer:customer:external-a"
-    assert game.organizer_id == "customer:external-a"
+    assert game.primary_participant().customer_id == "customer:external-a"
     assert game.remaining_seats() == 1 and len(game.participants) == 1
     assert game.participants[0].seat_count == 3 and game.participants[0].anonymous_seat_count == 2
     assert game.requirement["game_variant"] == "caiqiao"
@@ -357,7 +357,7 @@ def test_self_recruitment_known_three_registers_board_without_guessing_stake_or_
     assert {task.task_type for task in store.scheduled_tasks.values()} == {"publish_group_board"}
     assert not store.invite_drafts and not store.outbound_message_drafts and not store.waiting_demands
     assert not messenger.group_messages and not messenger.private_messages
-    assert store.get_group_topic_message(message.channel, message.room_id, game.organizer_id, message.message_id) == receipt["message"]
+    assert store.get_group_topic_message(message.channel, message.room_id, game.primary_participant().customer_id, message.message_id) == receipt["message"]
 
     snapshot = engine.publish(message.room_id, trace_id="next-board")
     assert snapshot is not None and snapshot.items[0].game_id == game.game_id
@@ -399,7 +399,7 @@ def test_new_self_recruitment_source_cannot_duplicate_or_change_existing_game(se
     })
     assert engine.register_self_recruitment(second, updated_receipt, trace_id="second", tool_gateway=gateway) is None
     assert len(store.games) == 1 and store.require_game(game.game_id).requirement["game_variant"] == "caiqiao"
-    assert store.get_group_topic_message(second.channel, second.room_id, game.organizer_id, second.message_id) is not None
+    assert store.get_group_topic_message(second.channel, second.room_id, game.primary_participant().customer_id, second.message_id) is not None
 
 
 def test_self_recruitment_preference_updates_only_the_bound_original_game(self_recruitment_store):
@@ -413,7 +413,7 @@ def test_self_recruitment_preference_updates_only_the_bound_original_game(self_r
     })
     game = engine.register_self_recruitment(original, receipt, trace_id="register", tool_gateway=gateway)
     topic_id = receipt["topic"]["topic_id"]
-    store.bind_group_topic_customer(topic_id=topic_id, customer_id=game.organizer_id,
+    store.bind_group_topic_customer(topic_id=topic_id, customer_id=game.primary_participant().customer_id,
         conversation_id=game.conversation_id, game_ids=[game.game_id], source_message_id=original.message_id,
         at=original.sent_at)
 
@@ -437,7 +437,7 @@ def test_self_recruitment_preference_updates_only_the_bound_original_game(self_r
     current, current_receipt = supplement("new-supplement", "女", 3)
     updated = engine.register_self_recruitment(current, current_receipt, trace_id="current", tool_gateway=gateway)
     assert updated is not None and updated.game_id == game.game_id and updated.requirement["preferred_gender"] == "女"
-    store.bind_group_topic_customer(topic_id=topic_id, customer_id=updated.organizer_id,
+    store.bind_group_topic_customer(topic_id=topic_id, customer_id=updated.primary_participant().customer_id,
         conversation_id=updated.conversation_id, game_ids=[updated.game_id], source_message_id=current.message_id,
         at=current.sent_at)
     stale, stale_receipt = supplement("stale-supplement", "男", 2)
@@ -546,11 +546,7 @@ def test_mixed_board_only_shows_numbered_rows_with_registration_requirements(sel
     engine, _, message = _self_recruitment_setup(store)
     receipt = _self_recruitment_receipt(store, message)
     self_posted = engine.register_self_recruitment(message, receipt, trace_id="self-post", tool_gateway=ToolGateway(store))
-    ordinary, _ = store.create_game(
-        conversation_id="group:room-1:customer:another-owner", organizer_id="another-owner",
-        organizer_name="另一位发起人", requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-        known_players=[], trace_id="ordinary-fixture",
-    )
+    ordinary, _ = store.create_game(conversation_id="group:room-1:customer:another-owner", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="ordinary-fixture", known_players=[{"customer_id": "another-owner", "display_name": "另一位发起人"}], registered_by_customer_id="another-owner")
     snapshot = engine.publish(message.room_id, trace_id="mixed-board")
     assert snapshot is not None and len(snapshot.items) == 2
     own_row = next(item for item in snapshot.items if item.game_id == self_posted.game_id)
@@ -714,3 +710,22 @@ def test_conflicting_required_and_preferred_gender_keeps_only_observation(self_r
     })
     assert engine.register_self_recruitment(message, receipt, trace_id="gender-conflict", tool_gateway=ToolGateway(store)) is None
     assert not store.games and not store.scheduled_tasks
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("无烟", "无烟"), ("no_smoke", "无烟"), ("有烟", "有烟"), ("不限", "烟都可"),
+    ("", "烟况待定"), (None, "烟况待定"), ("未说明", "烟况待定"),
+])
+def test_board_renders_recorded_smoke_alias_without_guessing_unknown(value, expected):
+    """牌友画像的中文烟况应与建局回执一致，缺失烟况不能变成明确不限。"""
+    store = InMemoryAgentStore()
+    game, _ = store.create_game(
+        conversation_id="proxy", requirement={"game_type": "杭州麻将", "smoke_preference": value, "stake": "1"},
+        known_players=[{"customer_id": "b", "display_name": "阿乙"}],
+        trace_id="recorded-smoke", registered_by_customer_id="a",
+    )
+    rendered = BoardEngine._render_game(1, game, registration={
+        "planned_start_passed": False, "registration_expired": False, "self_recruitment": False,
+    })
+    assert f" {expected} 173" in rendered
+    assert game.requirement["smoke_preference"] == value

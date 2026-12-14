@@ -129,10 +129,7 @@ def test_review_projects_a_real_create_rejection_without_raw_validation_metadata
     message, _ = review_payload()
     store = InMemoryAgentStore()
     gateway = ToolGateway(store)
-    call = ToolCall('create_game', {
-        'organizer_id': message.sender_id, 'organizer_name': message.sender_name,
-        'requirement': {'game_type': 'national_standard_mahjong', 'stake': '1'},
-    })
+    call = ToolCall('create_game', {'requirement': {'game_type': 'national_standard_mahjong', 'stake': '1'}, "known_players": [{"customer_id": message.sender_id, "display_name": message.sender_name}]})
     rejected = gateway.execute(call, trace_id='review-execution-block',
         conversation_id=message.conversation_id, sender_id=message.sender_id, sender_name=message.sender_name,
         step_index=1, source_message_id=message.message_id,
@@ -234,14 +231,13 @@ def test_review_sees_real_execution_progress_separately_from_missing_future_noti
             return outcome
         execute('search_current_games', {'requirement': requirement})
         if stage == 'created_and_searched':
-            created = execute('create_game', {'organizer_id': message.sender_id, 'organizer_name': message.sender_name,
-                'requirement': requirement, 'known_players': []})
+            created = execute('create_game', {'requirement': requirement, "known_players": [{"customer_id": message.sender_id, "display_name": message.sender_name}]})
             game_id = created.result['game']['game_id']
             searched = execute('search_customers', {'game_id': game_id, 'requirement': requirement,
                 'exclude_customer_ids': [message.sender_id]})
             assert searched.result['candidates'] == []
             assert searched.result['continuation']['can_stop'] is True
-            assert store.require_game(game_id).organizer_id == message.sender_id
+            assert store.require_game(game_id).primary_participant().customer_id == message.sender_id
         context = AgentContextBuilder(store, gateway).build(message, trace_id='progress',
             previous_tool_results=tools[-1:], turn_tool_evidence=tools).payload
         action = AgentAction(goal='承接本次组局', objective_status='waiting_user' if text.endswith('？') else 'completed',

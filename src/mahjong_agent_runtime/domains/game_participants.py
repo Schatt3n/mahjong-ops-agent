@@ -207,83 +207,75 @@ def confirmed_candidate_seat_members(
 
 def normalize_game_participants(
     *,
-    organizer_id: str,
-    organizer_name: str,
     known_players: list[dict[str, Any]],
     default_requester_seat_count: int = 1,
+    primary_customer_id: str | None = None,
 ) -> list[GameParticipant]:
-    """规范化牌局参与者，消除等价输入之间的表示差异。
+    """按显式名单计算实际席位，缺少本人时仅允许受托登记一名确定的牌友。
 
-"""
+    查询和一致性投影允许返回空名单，实际建桌另由网关及存储事务拒绝空桌。
+    主参与人未明确席数时，按己方总人数扣除其余已知席位。
+    """
     participants: list[GameParticipant] = []
-    seen: set[str] = set()
-
-    requester_id = str(organizer_id or "").strip()
-    if requester_id:
-        requester_payload = next(
-            (
-                item
-                for item in known_players
-                if isinstance(item, dict) and str(item.get("customer_id") or "").strip() == requester_id
-            ),
-            {},
-        )
-        other_known_seats = 0
-        for item in known_players:
-            if not isinstance(item, dict):
-                continue
-            customer_id = str(item.get("customer_id") or "").strip()
-            if not customer_id or customer_id == requester_id:
-                continue
-            other_known_seats += seat_count_from_payload(item, default=1)
-        requester_default_seat_count = default_requester_seat_count
-        if not payload_has_explicit_seat_count(requester_payload):
-            requester_default_seat_count = max(1, int(default_requester_seat_count or 1) - other_known_seats)
-        requester_seat_count = seat_count_from_payload(requester_payload, default=requester_default_seat_count)
-        requester_known_member_ids = known_member_ids_from_payload(requester_payload, default_id=requester_id)
-        participants.append(
-            GameParticipant(
-                customer_id=requester_id,
-                display_name=str(organizer_name or requester_id),
-                status=canonical_game_participant_status(requester_payload.get("status")),
-                source="requester",
-                seat_count=requester_seat_count,
-                party_id=party_id_for_contact(requester_id),
-                known_member_ids=requester_known_member_ids,
-                anonymous_seat_count=anonymous_seat_count_from_payload(
-                    requester_payload,
-                    seat_count=requester_seat_count,
-                    known_member_ids=requester_known_member_ids,
-                ),
-            )
-        )
-        seen.add(requester_id)
-
-    for item in known_players:
+    # 合并同 customer_id 的重复条目，确保显式 seat_count/status/known_member_ids 不被前序占位条目覆盖。
+    merged_items: list[dict[str, Any]] = []
+    index_by_cid: dict[str, int] = {}
+    for item in (known_players or []):
         if not isinstance(item, dict):
             continue
-        customer_id = str(item.get("customer_id") or "").strip()
-        if not customer_id or customer_id in seen:
+        cid = str(item.get("customer_id") or "").strip()
+        if not cid:
             continue
-        seat_count = seat_count_from_payload(item, default=1)
+        if cid not in index_by_cid:
+            index_by_cid[cid] = len(merged_items)
+            merged_items.append(dict(item))
+        else:
+            existing = merged_items[index_by_cid[cid]]
+            for key, val in item.items():
+                if val not in (None, "", []):
+                    existing[key] = val
+    if not merged_items:
+        return participants
+
+    registrar = str(primary_customer_id or "").strip()
+    is_proxy = bool(registrar and registrar not in index_by_cid)
+    target_primary = registrar if registrar in index_by_cid else next(iter(index_by_cid))
+    other_known_seats = sum(
+        seat_count_from_payload(item, default=1)
+        for item in merged_items
+        if str(item.get("customer_id") or "").strip() != target_primary
+    )
+
+    for item in merged_items:
+        customer_id = str(item.get("customer_id") or "").strip()
+        default_seats = 1
+        if customer_id == target_primary and not payload_has_explicit_seat_count(item):
+            default_seats = max(1, int(default_requester_seat_count or 1) - other_known_seats)
+        seat_count = seat_count_from_payload(item, default=default_seats)
         known_member_ids = known_member_ids_from_payload(item, default_id=customer_id)
+        anonymous_count = anonymous_seat_count_from_payload(
+            item, seat_count=seat_count, known_member_ids=known_member_ids,
+        )
+        # 凭证只覆盖已核实的这一位，人数别名、匿名同行和嵌套成员不能扩大授权。
+        if is_proxy and (len(merged_items) != 1 or seat_count != 1
+                         or known_member_ids != [customer_id] or anonymous_count):
+            raise ValueError("tool subject mismatch: trusted proxy booking authorizes exactly one beneficiary seat")
+        default_source = "requester" if customer_id == target_primary else "participant"
+        source = str(item.get("source") or default_source)
+        if source == "trusted_proxy":
+            source = default_source
         participants.append(
             GameParticipant(
                 customer_id=customer_id,
                 display_name=str(item.get("display_name") or customer_id),
-                status=canonical_game_participant_status(item.get("status")),
-                source=str(item.get("source") or "participant"),
+                status="joined" if is_proxy else canonical_game_participant_status(item.get("status")),
+                source="trusted_proxy" if is_proxy else source,
                 seat_count=seat_count,
                 party_id=party_id_for_contact(customer_id),
                 known_member_ids=known_member_ids,
-                anonymous_seat_count=anonymous_seat_count_from_payload(
-                    item,
-                    seat_count=seat_count,
-                    known_member_ids=known_member_ids,
-                ),
+                anonymous_seat_count=anonymous_count,
             )
         )
-        seen.add(customer_id)
     return participants
 
 def canonical_game_participant_status(value: Any) -> str:

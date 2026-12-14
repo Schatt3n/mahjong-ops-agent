@@ -83,23 +83,16 @@ def _seed_venue_context(store) -> str:
             smoke_preference="no_smoke",
         )
     )
-    game, _ = store.create_game(
-        conversation_id="conv_xingyue",
-        organizer_id="cust_xingyue",
-        organizer_name="星月",
-        requirement={
+    game, _ = store.create_game(conversation_id="conv_xingyue", requirement={
             "game_type": "杭州麻将",
             "stake": "1",
             "smoke_preference": "no_smoke",
             "time_slot": "今晚18:30",
             "planned_start_at": TONIGHT_1830.isoformat(),
-        },
-        known_players=[
+        }, trace_id="seed_game_xingyue", known_players=[
             {"customer_id": "cust_xingyue", "display_name": "星月", "status": "confirmed"},
             {"customer_id": "cust_zhao", "display_name": "小赵", "status": "confirmed"},
-        ],
-        trace_id="seed_game_xingyue",
-    )
+        ], registered_by_customer_id="cust_xingyue")
     return game.game_id
 
 

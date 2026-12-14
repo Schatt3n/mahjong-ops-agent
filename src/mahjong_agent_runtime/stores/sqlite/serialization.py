@@ -219,6 +219,7 @@ def game_storage_payload(game: Game) -> dict[str, Any]:
     """仅返回 ``runtime_games.payload`` 的非参与者字段。"""
 
     payload = game.to_dict()
+    payload["creation_task_context_id"] = game.creation_task_context_id
     for key in ("participants", "parties", "seat_claims", "seat_summary", "remaining_seats"):
         payload.pop(key, None)
     return payload
@@ -251,8 +252,7 @@ def game_from_payload(payload: dict[str, Any]) -> Game:
     return Game(
         game_id=str(payload.get("game_id") or ""),
         conversation_id=str(payload.get("conversation_id") or ""),
-        organizer_id=str(payload.get("organizer_id") or ""),
-        organizer_name=str(payload.get("organizer_name") or ""),
+        creation_task_context_id=payload["creation_task_context_id"],
         option_root_game_id=payload["option_root_game_id"],
         requirement=dict(payload.get("requirement") or {}),
         status=GameStatus(str(payload.get("status") or GameStatus.FORMING.value)),

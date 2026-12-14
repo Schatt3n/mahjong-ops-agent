@@ -32,12 +32,7 @@ def _table(tmp_path, *, anonymous=False, duration_hours=4, opening_floor=None, o
         requirement["opening_not_before_at"] = opening_floor.isoformat()
     with using_clock(lambda: opened_at - timedelta(minutes=3)):
         store.configure_rooms(["room"])
-        game, _ = store.create_game(
-            conversation_id="owner-dm-a", organizer_id="a", organizer_name="A",
-            known_players=[{"customer_id": "a", "seat_count": 2, "anonymous_seat_count": 1}] if anonymous else [],
-            requirement=requirement,
-            trace_id="create-asap",
-        )
+        game, _ = store.create_game(conversation_id="owner-dm-a", requirement=requirement, trace_id="create-asap", known_players=[{"customer_id": "a", "display_name": "A"}, *([{"customer_id": "a", "seat_count": 2, "anonymous_seat_count": 1}] if anonymous else [])], registered_by_customer_id="a")
         for actor in _MEMBERS[1:3] if anonymous else _MEMBERS[1:]:
             store.join_game(game_id=game.game_id, customer_id=actor, display_name=actor, trace_id=f"join:{actor}")
     group = VenueTableGroup(store, tmp_path / "table.sqlite3", game.game_id,

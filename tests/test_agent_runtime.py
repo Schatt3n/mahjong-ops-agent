@@ -184,12 +184,7 @@ def test_runtime_context_exposes_goal_planning_contract() -> None:
 def test_runtime_planning_distinguishes_global_lookup_related_games_and_room_inventory() -> None:
     """相关局投影可为空而全局有局，检索、房态与写入缺项必须在模型合同中区分。"""
     store = InMemoryAgentStore()
-    store.create_game(
-        conversation_id="other_customer_pool", organizer_id="other_customer", organizer_name="另一客户",
-        requirement={"game_type": "red_center_mahjong", "stake": "1", "start_time_kind": "asap_when_full"},
-        known_players=[{"customer_id": "other_customer", "display_name": "另一客户"}],
-        trace_id="lookup_scope_fixture",
-    )
+    store.create_game(conversation_id="other_customer_pool", requirement={"game_type": "red_center_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}, trace_id="lookup_scope_fixture", known_players=[{"customer_id": "other_customer", "display_name": "另一客户"}], registered_by_customer_id="other_customer")
     built = AgentContextBuilder(store, ToolGateway(store)).build(
         UserMessage(conversation_id="new_matching_goal", sender_id="new_customer", sender_name="客户", text="帮我组一桌"),
         trace_id="lookup_scope_contract",
@@ -939,11 +934,7 @@ def test_runtime_context_audit_marks_unresolved_quoted_message_reference() -> No
 
 def test_runtime_context_includes_active_game_visible_summaries() -> None:
     store = InMemoryAgentStore()
-    store.create_game(
-        conversation_id="visible_summary_case",
-        organizer_id="xingyue",
-        organizer_name="星月",
-        requirement={
+    store.create_game(conversation_id="visible_summary_case", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "smoking",
@@ -952,13 +943,10 @@ def test_runtime_context_includes_active_game_visible_summaries() -> None:
             "planned_start_at": (now() + timedelta(hours=2)).isoformat(),
             "needed_seats": 2,
             "user_visible_summary": "两个人，18.30 星月的局，371 她",
-        },
-        known_players=[
+        }, trace_id="trace_visible_summary_seed", known_players=[
             {"customer_id": "xingyue", "display_name": "星月", "status": "confirmed"},
             {"customer_id": "friend_of_xingyue", "display_name": "她", "status": "confirmed"},
-        ],
-        trace_id="trace_visible_summary_seed",
-    )
+        ], registered_by_customer_id="xingyue")
     builder = AgentContextBuilder(store=store, tool_gateway=ToolGateway(store=store))
 
     built = builder.build(
@@ -989,23 +977,16 @@ def test_runtime_context_includes_active_game_visible_summaries() -> None:
 
 def test_runtime_context_projects_sender_membership_as_authoritative_state() -> None:
     store = InMemoryAgentStore()
-    game, _ = store.create_game(
-        conversation_id="membership_projection",
-        organizer_id="customer_1",
-        organizer_name="客户",
-        requirement={
+    game, _ = store.create_game(conversation_id="membership_projection", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "start_time_kind": "scheduled",
             "start_time": "19:00",
             "planned_start_at": (now() + timedelta(hours=2)).isoformat(),
             "needed_seats": 3,
-        },
-        known_players=[
+        }, trace_id="trace_membership_projection_seed", known_players=[
             {"customer_id": "customer_1", "display_name": "客户", "status": "confirmed"},
-        ],
-        trace_id="trace_membership_projection_seed",
-    )
+        ], registered_by_customer_id="customer_1")
     builder = AgentContextBuilder(store=store, tool_gateway=ToolGateway(store=store))
 
     built = builder.build(
@@ -1075,14 +1056,7 @@ def test_runtime_resolves_platform_message_reference_linked_to_invite_draft(tmp_
             notes="内部画像：响应率高",
         )
     )
-    game, _ = store.create_game(
-        conversation_id="owner_conversation",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="trace_platform_reference_seed",
-    )
+    game, _ = store.create_game(conversation_id="owner_conversation", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3}, trace_id="trace_platform_reference_seed", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     drafts, _ = store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[
@@ -1412,14 +1386,7 @@ def test_runtime_context_includes_sender_relationships_for_active_game() -> None
             notes="暂无共同打牌记录。",
         )
     )
-    store.create_game(
-        conversation_id="runtime_relationship_context",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥", "source": "organizer"}],
-        trace_id="trace_relationship_context_seed",
-    )
+    store.create_game(conversation_id="runtime_relationship_context", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5"}, trace_id="trace_relationship_context_seed", known_players=[{"customer_id": "zhang", "display_name": "张哥", "source": "organizer"}], registered_by_customer_id="zhang")
 
     built = AgentContextBuilder(store, ToolGateway(store)).build(
         UserMessage(
@@ -1472,14 +1439,7 @@ def test_runtime_context_and_search_results_use_public_names_without_private_rem
             response_score=1.0,
         )
     )
-    store.create_game(
-        conversation_id="runtime_public_name_boundary",
-        organizer_id="zhang",
-        organizer_name="张哥-老板备注-爱迟到",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "user_visible_summary": "七点三缺一"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥-老板备注-爱迟到"}],
-        trace_id="trace_public_name_seed",
-    )
+    store.create_game(conversation_id="runtime_public_name_boundary", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "user_visible_summary": "七点三缺一"}, trace_id="trace_public_name_seed", known_players=[{"customer_id": "zhang", "display_name": "张哥-老板备注-爱迟到"}], registered_by_customer_id="zhang")
 
     built = AgentContextBuilder(store, ToolGateway(store)).build(
         UserMessage(
@@ -1530,14 +1490,7 @@ def test_runtime_draft_tool_results_and_context_use_public_names_without_private
             notes="内部备注：好哥们儿",
         )
     )
-    game, _ = store.create_game(
-        conversation_id="runtime_draft_public_boundary",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="trace_draft_public_boundary_seed",
-    )
+    game, _ = store.create_game(conversation_id="runtime_draft_public_boundary", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3}, trace_id="trace_draft_public_boundary_seed", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     gateway = ToolGateway(store)
 
     invite_result = gateway.execute(
@@ -1652,14 +1605,7 @@ def test_runtime_sqlite_context_and_search_results_use_public_names_without_priv
             response_score=1.0,
         )
     )
-    store.create_game(
-        conversation_id="runtime_sqlite_public_name_boundary",
-        organizer_id="zhang",
-        organizer_name="张哥-老板备注-爱迟到",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "user_visible_summary": "七点三缺一"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥-老板备注-爱迟到"}],
-        trace_id="trace_sqlite_public_name_seed",
-    )
+    store.create_game(conversation_id="runtime_sqlite_public_name_boundary", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "user_visible_summary": "七点三缺一"}, trace_id="trace_sqlite_public_name_seed", known_players=[{"customer_id": "zhang", "display_name": "张哥-老板备注-爱迟到"}], registered_by_customer_id="zhang")
 
     built = AgentContextBuilder(store, ToolGateway(store)).build(
         UserMessage(
@@ -1713,7 +1659,7 @@ def test_runtime_search_customers_avoids_known_pair_conflicts() -> None:
             "game_type": "hangzhou_mahjong",
             "stake": "1",
             "smoke_preference": "any",
-            "organizer_id": "zhang",
+            "existing_player_ids": ["zhang"],
         },
         exclude_customer_ids=["zhang"],
         limit=10,
@@ -1738,7 +1684,7 @@ def test_runtime_sqlite_search_customers_avoids_known_pair_conflicts(tmp_path) -
             "game_type": "hangzhou_mahjong",
             "stake": "1",
             "smoke_preference": "any",
-            "organizer_id": "zhang",
+            "existing_player_ids": ["zhang"],
         },
         exclude_customer_ids=["zhang"],
         limit=10,
@@ -1749,14 +1695,7 @@ def test_runtime_sqlite_search_customers_avoids_known_pair_conflicts(tmp_path) -
 
 def test_runtime_task_memory_filters_current_games_without_long_term_relationship() -> None:
     store = seeded_store()
-    game, _ = store.create_game(
-        conversation_id="other_conversation",
-        organizer_id="ran",
-        organizer_name="冉姐",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "needed_seats": 3},
-        known_players=[{"customer_id": "ran", "display_name": "冉姐"}],
-        trace_id="trace_task_memory_game_seed",
-    )
+    game, _ = store.create_game(conversation_id="other_conversation", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "needed_seats": 3}, trace_id="trace_task_memory_game_seed", known_players=[{"customer_id": "ran", "display_name": "冉姐"}], registered_by_customer_id="ran")
 
     before = store.search_current_games(
         {"game_type": "hangzhou_mahjong", "stake": "1"},
@@ -1819,7 +1758,7 @@ def test_runtime_task_memory_filters_candidate_search_and_enters_context() -> No
             "game_type": "hangzhou_mahjong",
             "stake": "1",
             "smoke_preference": "any",
-            "organizer_id": "zhang",
+            "existing_player_ids": ["zhang"],
         },
         exclude_customer_ids=["zhang"],
         sender_id="zhang",
@@ -1912,7 +1851,7 @@ def test_runtime_sqlite_task_memory_persists_and_filters_candidate_search(tmp_pa
             "game_type": "hangzhou_mahjong",
             "stake": "1",
             "smoke_preference": "any",
-            "organizer_id": "zhang",
+            "existing_player_ids": ["zhang"],
         },
         exclude_customer_ids=["zhang"],
         sender_id="zhang",
@@ -2161,26 +2100,21 @@ def test_runtime_shorthand_current_players_sets_requester_seat_count() -> None:
                 tool_calls=[
                     {
                         "name": "create_game",
-                        "arguments": {
-                            "requirement": {
+                        "arguments": {"requirement": {
                                 "game_type": "sichuan_mahjong",
                                 "stake": "232",
                                 "smoke_preference": "no_smoke",
                                 "known_player_count": 2,
                                 "needed_seats": 2,
                                 "user_visible_summary": "川麻 2-32 无烟 272",
-                            },
-                            "organizer_id": "zhang",
-                            "organizer_name": "张哥",
-                            "known_players": [
+                            }, "known_players": [
                                 {
                                     "customer_id": "zhang",
                                     "display_name": "张哥",
                                     "source": "organizer",
                                     "seat_count": 2,
                                 }
-                            ],
-                        },
+                            ]},
                         "reason": "创建2缺2川麻局。",
                     },
                     {
@@ -2190,7 +2124,6 @@ def test_runtime_shorthand_current_players_sets_requester_seat_count() -> None:
                                 "game_type": "sichuan_mahjong",
                                 "stake": "232",
                                 "smoke_preference": "no_smoke",
-                                "organizer_id": "zhang",
                                 "existing_player_ids": ["zhang"],
                             },
                             "exclude_customer_ids": ["zhang", "ran", "he"],
@@ -2246,20 +2179,13 @@ def test_runtime_shorthand_current_players_sets_requester_seat_count() -> None:
 def test_runtime_create_game_derives_requester_party_from_requirement_count() -> None:
     store = seeded_store()
 
-    game, _ = store.create_game(
-        conversation_id="runtime_party_contract",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={
+    game, _ = store.create_game(conversation_id="runtime_party_contract", requirement={
             "game_type": "sichuan_mahjong",
             "stake": "232",
             "smoke_preference": "no_smoke",
             "known_player_count": 2,
             "needed_seats": 2,
-        },
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="trace_party_contract",
-    )
+        }, trace_id="trace_party_contract", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
 
     assert game.requirement["stake"] == "2"
     assert game.requirement["cap_score"] == 32.0
@@ -2286,24 +2212,19 @@ def test_runtime_tool_gateway_accepts_requesting_party_contract() -> None:
     result = gateway.execute(
         ToolCall(
             name="create_game",
-            arguments={
-                "organizer_id": "zhang",
-                "organizer_name": "张哥",
-                "requirement": {
+            arguments={"requirement": {
                     "game_type": "sichuan_mahjong",
                     "stake": "232",
                     "smoke_preference": "no_smoke",
                     "known_player_count": 2,
                     "needed_seats": 2,
-                },
-                "requesting_party": {
+                }, "requesting_party": {
                     "contact_id": "zhang",
                     "contact_name": "张哥",
                     "seat_count": 2,
                     "known_member_ids": ["zhang"],
                     "anonymous_seat_count": 1,
-                },
-            },
+                }},
             reason="验证party契约。",
         ),
         trace_id="trace_party_gateway",
@@ -2436,11 +2357,7 @@ def test_runtime_review_rejection_replans_main_reply_without_adopting_suggestion
 
 def test_runtime_review_rejects_reply_that_contradicts_successful_search_result() -> None:
     store = seeded_store()
-    store.create_game(
-        conversation_id="semantic_review_other_conversation",
-        organizer_id="ran",
-        organizer_name="冉姐",
-        requirement={
+    store.create_game(conversation_id="semantic_review_other_conversation", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -2448,12 +2365,9 @@ def test_runtime_review_rejects_reply_that_contradicts_successful_search_result(
             "known_player_count": 3,
             "needed_seats": 1,
             "user_visible_summary": "七点三缺一",
-        },
-        known_players=[
+        }, trace_id="trace_semantic_review_seed", known_players=[
             {"customer_id": "ran", "display_name": "冉姐", "status": "joined", "seat_count": 3}
-        ],
-        trace_id="trace_semantic_review_seed",
-    )
+        ], registered_by_customer_id="ran")
     trace = InMemoryTraceRecorder()
     main_client = StaticAgentClient(
         [
@@ -2609,14 +2523,7 @@ def test_runtime_main_reply_is_reviewed_and_persisted_without_second_generation(
 
 def test_runtime_customer_visible_text_generation_rewrites_invite_text_before_review_and_draft() -> None:
     store = seeded_store()
-    game, _ = store.create_game(
-        conversation_id="runtime_copywriting_invite",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "any", "start_time_kind": "asap_when_full"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥", "status": "joined"}],
-        trace_id="trace_copywriting_invite_seed",
-    )
+    game, _ = store.create_game(conversation_id="runtime_copywriting_invite", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "any", "start_time_kind": "asap_when_full"}, trace_id="trace_copywriting_invite_seed", known_players=[{"customer_id": "zhang", "display_name": "张哥", "status": "joined"}], registered_by_customer_id="zhang")
     trace = InMemoryTraceRecorder()
     main_client = StaticAgentClient(
         [
@@ -2766,12 +2673,8 @@ def test_runtime_tool_text_generation_rejects_non_semantic_rewrite() -> None:
     """邀请仍走独立生成；越过原始事实的改写被拒绝，原稿另经审查后才落草稿。"""
     store = seeded_store()
     trace = InMemoryTraceRecorder()
-    game, _ = store.create_game(conversation_id="runtime_copywriting_reject_non_semantic",
-        organizer_id="zhang", organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "any",
-                     "start_time_kind": "asap_when_full"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥", "status": "joined"}],
-        trace_id="copywriting_reject_seed")
+    game, _ = store.create_game(conversation_id="runtime_copywriting_reject_non_semantic", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "any",
+                     "start_time_kind": "asap_when_full"}, trace_id="copywriting_reject_seed", known_players=[{"customer_id": "zhang", "display_name": "张哥", "status": "joined"}], registered_by_customer_id="zhang")
     original_text = "人齐开，1块，烟都可以，打吗？"
     item_id = "tool_calls[1].arguments.invitations[1].message_text"
     main_client = StaticAgentClient([
@@ -3074,14 +2977,7 @@ def test_runtime_reply_self_review_can_escalate_to_human() -> None:
 
 def test_runtime_reviews_candidate_visible_invite_text_before_creating_draft() -> None:
     store = seeded_store()
-    game, _ = store.create_game(
-        conversation_id="runtime_candidate_text_review",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "any"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥", "status": "joined"}],
-        trace_id="trace_seed_game",
-    )
+    game, _ = store.create_game(conversation_id="runtime_candidate_text_review", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "any"}, trace_id="trace_seed_game", known_players=[{"customer_id": "zhang", "display_name": "张哥", "status": "joined"}], registered_by_customer_id="zhang")
     trace = InMemoryTraceRecorder()
     unsafe_text = "冉姐，张哥这桌已经建好，草稿等老板审批，何哥也被邀请了，1块有烟，打吗？"
     safe_text = "冉姐，1块有烟，打吗？"
@@ -3235,14 +3131,7 @@ def test_runtime_draft_review_proof_only_comes_from_completed_review(draft_tool:
         "origin_label": "fixture",
     }
     if draft_tool == "create_invite_drafts":
-        game, _ = store.create_game(
-            conversation_id=conversation_id,
-            organizer_id="zhang",
-            organizer_name="张哥",
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-            known_players=[{"customer_id": "zhang", "display_name": "张哥", "status": "joined"}],
-            trace_id="trace_seed_review_proof_game",
-        )
+        game, _ = store.create_game(conversation_id=conversation_id, requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="trace_seed_review_proof_game", known_players=[{"customer_id": "zhang", "display_name": "张哥", "status": "joined"}], registered_by_customer_id="zhang")
         item_key = "invitations"
         item = {"customer_id": "ran", "display_name": "冉姐"}
         arguments = {"game_id": game.game_id}
@@ -3304,12 +3193,7 @@ def test_runtime_draft_review_proof_only_comes_from_completed_review(draft_tool:
 
 def test_store_preserves_review_metadata_from_trusted_internal_draft_writers() -> None:
     store = seeded_store()
-    game, _ = store.create_game(
-        conversation_id="trusted_draft_writes", organizer_id="zhang", organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥", "status": "joined"}],
-        trace_id="trace_seed_trusted_review",
-    )
+    game, _ = store.create_game(conversation_id="trusted_draft_writes", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="trace_seed_trusted_review", known_players=[{"customer_id": "zhang", "display_name": "张哥", "status": "joined"}], registered_by_customer_id="zhang")
     proof = {"content_review_approved": True, "content_review_trace_id": "trace_trusted_review"}
     invites, _ = store.create_invite_drafts(
         game_id=game.game_id,
@@ -3590,14 +3474,7 @@ def test_runtime_repairs_unambiguous_terminal_status_without_another_model_call(
 
 def test_runtime_schema_rejects_empty_invite_draft_list_without_state_change() -> None:
     store = seeded_store()
-    game, _ = store.create_game(
-        conversation_id="runtime_empty_invites",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="setup_empty_invites",
-    )
+    game, _ = store.create_game(conversation_id="runtime_empty_invites", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="setup_empty_invites", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     client = StaticAgentClient(
         [
             action_json(
@@ -3688,14 +3565,7 @@ def test_runtime_schema_rejects_empty_outbound_message_draft_list() -> None:
 def test_runtime_create_game_counts_requesting_customer_as_player() -> None:
     store = seeded_store()
 
-    game, _ = store.create_game(
-        conversation_id="runtime_requester_counts",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-        known_players=[],
-        trace_id="trace_requester_counts",
-    )
+    game, _ = store.create_game(conversation_id="runtime_requester_counts", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="trace_requester_counts", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
 
     assert [(item.customer_id, item.display_name, item.status, item.source) for item in game.participants] == [
         ("zhang", "张哥", "joined", "requester")
@@ -3707,14 +3577,7 @@ def test_runtime_create_game_counts_requesting_customer_as_player() -> None:
 def test_runtime_sqlite_rejects_embedded_participant_payload(tmp_path) -> None:
     store = seeded_store(SQLiteAgentStore(tmp_path / "runtime_requester_counts.sqlite3"))
 
-    game, _ = store.create_game(
-        conversation_id="runtime_sqlite_requester_counts",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥", "source": "organizer"}],
-        trace_id="trace_sqlite_requester_counts",
-    )
+    game, _ = store.create_game(conversation_id="runtime_sqlite_requester_counts", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="trace_sqlite_requester_counts", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
 
     assert [(item.customer_id, item.status, item.source) for item in game.participants] == [
         ("zhang", "joined", "requester")
@@ -3736,14 +3599,7 @@ def test_runtime_sqlite_rejects_embedded_participant_payload(tmp_path) -> None:
 def test_runtime_game_participants_can_represent_multiple_seats() -> None:
     store = seeded_store()
 
-    game, _ = store.create_game(
-        conversation_id="runtime_party_size",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoke"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥", "seat_count": 1}],
-        trace_id="setup_party_size",
-    )
+    game, _ = store.create_game(conversation_id="runtime_party_size", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoke"}, trace_id="setup_party_size", known_players=[{"customer_id": "zhang", "display_name": "张哥", "seat_count": 1}], registered_by_customer_id="zhang")
     game, _ = store.record_candidate_reply(
         game_id=game.game_id,
         customer_id="lin01",
@@ -3779,14 +3635,7 @@ def test_runtime_game_participants_can_represent_multiple_seats() -> None:
 def test_runtime_search_current_games_projects_remaining_seats_after_sender_join() -> None:
     store = seeded_store()
 
-    game, _ = store.create_game(
-        conversation_id="runtime_join_projection",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoke"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="setup_join_projection",
-    )
+    game, _ = store.create_game(conversation_id="runtime_join_projection", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoke"}, trace_id="setup_join_projection", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     store.record_candidate_reply(
         game_id=game.game_id,
         customer_id="lin01",
@@ -3812,21 +3661,14 @@ def test_runtime_search_current_games_excludes_expired_scheduled_game() -> None:
     stamp = now().replace(microsecond=0)
     planned_start_at = stamp - timedelta(hours=6)
 
-    game, _ = store.create_game(
-        conversation_id="runtime_expired_scheduled_game",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={
+    game, _ = store.create_game(conversation_id="runtime_expired_scheduled_game", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
             "start_time_kind": "scheduled",
             "planned_start_at": planned_start_at.isoformat(),
             "duration_hours": 4,
-        },
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="trace_expired_scheduled_create",
-    )
+        }, trace_id="trace_expired_scheduled_create", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
 
     assert game.planned_start_at == planned_start_at
     assert game.planned_end_at == planned_start_at + timedelta(hours=4)
@@ -3846,19 +3688,12 @@ def test_runtime_search_current_games_excludes_expired_scheduled_game() -> None:
 def test_runtime_asap_when_full_game_expires_after_four_hours() -> None:
     store = seeded_store()
 
-    game, _ = store.create_game(
-        conversation_id="runtime_expired_asap_game",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={
+    game, _ = store.create_game(conversation_id="runtime_expired_asap_game", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "1",
             "smoke_preference": "any",
             "start_time_kind": "asap_when_full",
-        },
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="trace_expired_asap_create",
-    )
+        }, trace_id="trace_expired_asap_create", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     game.created_at = now().replace(microsecond=0) - timedelta(hours=5)
     apply_game_lifecycle(game)
 
@@ -3879,26 +3714,19 @@ def test_runtime_ready_game_finishes_after_planned_end_and_releases_players() ->
     stamp = now().replace(microsecond=0)
     planned_start_at = stamp - timedelta(hours=5)
 
-    game, _ = store.create_game(
-        conversation_id="runtime_finished_ready_game",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={
+    game, _ = store.create_game(conversation_id="runtime_finished_ready_game", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "1",
             "smoke_preference": "any",
             "start_time_kind": "scheduled",
             "planned_start_at": planned_start_at.isoformat(),
             "duration_hours": 4,
-        },
-        known_players=[
+        }, trace_id="trace_finished_ready_create", known_players=[
             {"customer_id": "zhang", "display_name": "张哥"},
             {"customer_id": "lin01", "display_name": "林01"},
             {"customer_id": "liu", "display_name": "刘哥"},
             {"customer_id": "wang", "display_name": "王哥"},
-        ],
-        trace_id="trace_finished_ready_create",
-    )
+        ], registered_by_customer_id="zhang")
     game.status = GameStatus.READY
 
     assert store.active_game_for_customer("zhang") is None
@@ -3911,21 +3739,14 @@ def test_runtime_sqlite_search_current_games_excludes_expired_game_and_persists_
     store = seeded_store(SQLiteAgentStore(db_path))
     planned_start_at = now().replace(microsecond=0) - timedelta(hours=6)
 
-    game, _ = store.create_game(
-        conversation_id="runtime_sqlite_expired_game",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={
+    game, _ = store.create_game(conversation_id="runtime_sqlite_expired_game", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
             "start_time_kind": "scheduled",
             "planned_start_at": planned_start_at.isoformat(),
             "duration_hours": 4,
-        },
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="trace_sqlite_expired_create",
-    )
+        }, trace_id="trace_sqlite_expired_create", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
 
     matches = store.search_current_games(
         {"game_type": "hangzhou_mahjong", "stake": "0.5", "smoke_preference": "no_smoke"},
@@ -3944,24 +3765,17 @@ def test_runtime_sqlite_search_current_games_excludes_expired_game_and_persists_
 
 def test_search_current_games_does_not_treat_target_game_population_as_sender_party_size() -> None:
     store = seeded_store()
-    store.create_game(
-        conversation_id="runtime_search_target_population",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={
+    store.create_game(conversation_id="runtime_search_target_population", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "known_player_count": 3,
             "needed_seats": 1,
             "smoke_preference": "no_smoke",
-        },
-        known_players=[
+        }, trace_id="setup_search_target_population", known_players=[
             {"customer_id": "zhang", "display_name": "张哥"},
             {"customer_id": "lin01", "display_name": "林01"},
             {"customer_id": "liujunfu", "display_name": "刘峻甫"},
-        ],
-        trace_id="setup_search_target_population",
-    )
+        ], registered_by_customer_id="zhang")
 
     matches = store.search_current_games(
         {
@@ -3985,17 +3799,10 @@ def test_search_current_games_does_not_treat_target_game_population_as_sender_pa
 
 def test_search_current_games_uses_explicit_requesting_party_size_for_join_projection() -> None:
     store = seeded_store()
-    store.create_game(
-        conversation_id="runtime_search_requesting_party_size",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "needed_seats": 2},
-        known_players=[
+    store.create_game(conversation_id="runtime_search_requesting_party_size", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "needed_seats": 2}, trace_id="setup_search_requesting_party_size", known_players=[
             {"customer_id": "zhang", "display_name": "张哥"},
             {"customer_id": "lin01", "display_name": "林01"},
-        ],
-        trace_id="setup_search_requesting_party_size",
-    )
+        ], registered_by_customer_id="zhang")
 
     matches = store.search_current_games(
         {
@@ -4018,17 +3825,10 @@ def test_search_current_games_uses_explicit_requesting_party_size_for_join_proje
 
 def test_search_current_games_falls_back_to_top_level_party_size_when_requesting_party_has_no_size() -> None:
     store = seeded_store()
-    store.create_game(
-        conversation_id="runtime_search_top_level_party_size",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "needed_seats": 2},
-        known_players=[
+    store.create_game(conversation_id="runtime_search_top_level_party_size", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "needed_seats": 2}, trace_id="setup_search_top_level_party_size", known_players=[
             {"customer_id": "zhang", "display_name": "张哥"},
             {"customer_id": "lin01", "display_name": "林01"},
-        ],
-        trace_id="setup_search_top_level_party_size",
-    )
+        ], registered_by_customer_id="zhang")
 
     matches = store.search_current_games(
         {
@@ -4050,14 +3850,7 @@ def test_runtime_sqlite_preserves_party_size_across_reload(tmp_path) -> None:
     db_path = tmp_path / "runtime_party_size.sqlite3"
     store = seeded_store(SQLiteAgentStore(db_path))
 
-    game, _ = store.create_game(
-        conversation_id="runtime_sqlite_party_size",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoke"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥", "seat_count": 2}],
-        trace_id="setup_sqlite_party_size",
-    )
+    game, _ = store.create_game(conversation_id="runtime_sqlite_party_size", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoke"}, trace_id="setup_sqlite_party_size", known_players=[{"customer_id": "zhang", "display_name": "张哥", "seat_count": 2}], registered_by_customer_id="zhang")
 
     assert next(item for item in game.participants if item.customer_id == "zhang").seat_count == 2
     assert game.parties[0].seat_count == 2
@@ -4073,27 +3866,27 @@ def test_runtime_sqlite_preserves_party_size_across_reload(tmp_path) -> None:
     assert persisted.remaining_seats() == 2
 
 
-def test_runtime_create_game_requires_explicit_organizer_identity() -> None:
+def test_runtime_create_game_rejects_unconfirmed_third_party_seat_claim() -> None:
     store = seeded_store()
     client = StaticAgentClient(
         [
             action_json(
                 objective_status="needs_tool",
-                reasoning_summary="模型尝试建局，但没有显式提供组织者身份。",
+                reasoning_summary="模型尝试代他人直接占座建局（known_players 不含本人而含第三方）。",
                 tool_calls=[
                     {
                         "name": "create_game",
                         "arguments": {
                             "requirement": {"game_type": "hangzhou_mahjong", "stake": "1"},
-                            "known_players": [{"customer_id": "zhang", "display_name": "张哥"}],
+                            "known_players": [{"customer_id": "li", "display_name": "李哥"}],
                         },
-                        "reason": "验证后端不会用 sender_id 脑补 organizer。",
+                        "reason": "验证后端拒绝在未本人确认时替第三方锁死席位。",
                     }
                 ],
             ),
             action_json(
                 objective_status="waiting_user",
-                reasoning_summary="previous_tool_results 返回 organizer_id 缺失，模型需要修正工具参数或转人工。",
+                reasoning_summary="previous_tool_results 返回 tool subject mismatch，模型需要修正工具参数或转人工。",
                 reply_to_user="我先确认一下。",
             ),
         ]
@@ -4105,7 +3898,7 @@ def test_runtime_create_game_requires_explicit_organizer_identity() -> None:
             conversation_id="runtime_create_game_identity",
             sender_id="zhang",
             sender_name="张哥",
-            text="帮我组一个",
+            text="帮李哥组一个",
             message_id="msg_runtime_create_game_identity",
         ),
         trace_id="trace_create_game_identity",
@@ -4113,10 +3906,10 @@ def test_runtime_create_game_requires_explicit_organizer_identity() -> None:
 
     assert result.tool_results[0].called is False
     assert result.tool_results[0].allowed is False
-    assert result.tool_results[0].error == "missing required argument: organizer_id"
+    assert "tool subject mismatch" in str(result.tool_results[0].error)
     assert store.games == {}
     second_prompt = json.loads(client.calls[1]["messages"][-1]["content"])
-    assert second_prompt["previous_tool_results"][0]["error"] == "missing required argument: organizer_id"
+    assert "tool subject mismatch" in str(second_prompt["previous_tool_results"][0]["error"])
     assert result.final_reply == "我先确认一下。"
 
 
@@ -4157,8 +3950,7 @@ def test_runtime_create_game_must_preserve_previous_search_requirement() -> None
                 tool_calls=[
                     {
                         "name": "create_game",
-                        "arguments": {
-                            "requirement": {
+                        "arguments": {"requirement": {
                                 "game_type": "hangzhou_mahjong",
                                 "stake": "0.5",
                                 "smoke_preference": "no_smoke",
@@ -4166,11 +3958,7 @@ def test_runtime_create_game_must_preserve_previous_search_requirement() -> None
                                 "known_player_count": 1,
                                 "needed_seats": 3,
                                 "user_visible_summary": "四点0.5财敲371无烟",
-                            },
-                            "organizer_id": "zhang",
-                            "organizer_name": "张哥",
-                            "known_players": [{"customer_id": "zhang", "display_name": "张哥"}],
-                        },
+                            }, "known_players": [{"customer_id": "zhang", "display_name": "张哥"}]},
                         "reason": "创建待组局记录。",
                     }
                 ],
@@ -4181,8 +3969,7 @@ def test_runtime_create_game_must_preserve_previous_search_requirement() -> None
                 tool_calls=[
                     {
                         "name": "create_game",
-                        "arguments": {
-                            "requirement": {
+                        "arguments": {"requirement": {
                                 "game_type": "hangzhou_mahjong",
                                 "stake": "0.5",
                                 "smoke_preference": "no_smoke",
@@ -4191,11 +3978,7 @@ def test_runtime_create_game_must_preserve_previous_search_requirement() -> None
                                 "known_player_count": 3,
                                 "needed_seats": 1,
                                 "user_visible_summary": "四点0.5财敲371无烟",
-                            },
-                            "organizer_id": "zhang",
-                            "organizer_name": "张哥",
-                            "known_players": [{"customer_id": "zhang", "display_name": "张哥"}],
-                        },
+                            }, "known_players": [{"customer_id": "zhang", "display_name": "张哥"}]},
                         "reason": "修正工具参数，保留四点和371。",
                     }
                 ],
@@ -4252,23 +4035,18 @@ def test_runtime_tool_schema_rejects_empty_critical_strings_without_backend_defa
         [
             action_json(
                 objective_status="needs_tool",
-                reasoning_summary="模型提供了空 organizer_id，后端不能替换成 sender_id。",
+                reasoning_summary="模型提供了空 customer_id，后端不能替换成 sender_id。",
                 tool_calls=[
                     {
                         "name": "create_game",
-                        "arguments": {
-                            "requirement": {"game_type": "hangzhou_mahjong", "stake": "1"},
-                            "organizer_id": "",
-                            "organizer_name": "张哥",
-                            "known_players": [{"customer_id": "zhang", "display_name": "张哥"}],
-                        },
+                        "arguments": {"requirement": {"game_type": "hangzhou_mahjong", "stake": "1"}, "known_players": [{"customer_id": "", "display_name": "张哥"}, *([{"customer_id": "zhang", "display_name": "张哥"}])]},
                         "reason": "验证空关键字段会被 schema 拒绝。",
                     }
                 ],
             ),
             action_json(
                 objective_status="waiting_user",
-                reasoning_summary="previous_tool_results 返回 organizer_id 为空，模型需要重新给出合法参数。",
+                reasoning_summary="previous_tool_results 返回 customer_id 为空，模型需要重新给出合法参数。",
                 reply_to_user="我先确认一下。",
             ),
         ]
@@ -4287,7 +4065,7 @@ def test_runtime_tool_schema_rejects_empty_critical_strings_without_backend_defa
     )
 
     assert result.tool_results[0].called is False
-    assert result.tool_results[0].error == "organizer_id must have length >= 1"
+    assert result.tool_results[0].error == "customer_id must have length >= 1"
     assert store.games == {}
     assert result.final_reply == "我先确认一下。"
 
@@ -4306,12 +4084,7 @@ def test_runtime_action_contract_rejects_invalid_top_level_types_before_tools() 
                     "tool_calls": [
                         {
                             "name": "create_game",
-                            "arguments": {
-                                "requirement": {"game_type": "hangzhou_mahjong", "stake": "1"},
-                                "organizer_id": "zhang",
-                                "organizer_name": "张哥",
-                                "known_players": [{"customer_id": "zhang", "display_name": "张哥"}],
-                            },
+                            "arguments": {"requirement": {"game_type": "hangzhou_mahjong", "stake": "1"}, "known_players": [{"customer_id": "zhang", "display_name": "张哥"}]},
                             "reason": "如果合同失败，这个工具不应执行。",
                         }
                     ],
@@ -4583,14 +4356,7 @@ def test_runtime_action_contract_rejects_untraceable_tool_call_fields() -> None:
 
 def test_runtime_invalid_candidate_status_is_rejected_by_tool_schema() -> None:
     store = seeded_store()
-    game, _ = store.create_game(
-        conversation_id="runtime_candidate_schema",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="setup_candidate_schema",
-    )
+    game, _ = store.create_game(conversation_id="runtime_candidate_schema", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="setup_candidate_schema", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     drafts, _ = store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[{"customer_id": "ran", "display_name": "冉姐", "message_text": "冉姐，1块，打吗？"}],
@@ -4647,14 +4413,7 @@ def test_runtime_invalid_candidate_status_is_rejected_by_tool_schema() -> None:
 def test_runtime_candidate_join_is_traced_and_persisted_as_state_transition(tmp_path) -> None:
     db_path = tmp_path / "agent_runtime_candidate_join.sqlite3"
     store = seeded_store(SQLiteAgentStore(db_path))
-    game, _ = store.create_game(
-        conversation_id="runtime_candidate_join",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="setup_candidate_join",
-    )
+    game, _ = store.create_game(conversation_id="runtime_candidate_join", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="setup_candidate_join", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[{"customer_id": "ran", "display_name": "冉姐", "message_text": "冉姐，1块，打吗？"}],
@@ -4733,14 +4492,7 @@ def test_runtime_candidate_join_is_traced_and_persisted_as_state_transition(tmp_
 def test_runtime_quoted_invite_reply_grounds_candidate_confirmation(tmp_path) -> None:
     db_path = tmp_path / "agent_runtime_quoted_invite_confirmation.sqlite3"
     store = seeded_store(SQLiteAgentStore(db_path))
-    game, _ = store.create_game(
-        conversation_id="runtime_quoted_invite",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="setup_quoted_invite",
-    )
+    game, _ = store.create_game(conversation_id="runtime_quoted_invite", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3}, trace_id="setup_quoted_invite", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     drafts, _ = store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[
@@ -4807,14 +4559,7 @@ def test_runtime_quoted_invite_reply_grounds_candidate_confirmation(tmp_path) ->
 def test_runtime_quoted_invite_reply_grounds_candidate_decline(tmp_path) -> None:
     db_path = tmp_path / "agent_runtime_quoted_invite_decline.sqlite3"
     store = seeded_store(SQLiteAgentStore(db_path))
-    game, _ = store.create_game(
-        conversation_id="runtime_quoted_invite_decline",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="setup_quoted_invite_decline",
-    )
+    game, _ = store.create_game(conversation_id="runtime_quoted_invite_decline", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3}, trace_id="setup_quoted_invite_decline", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     drafts, _ = store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[
@@ -4876,20 +4621,13 @@ def test_runtime_quoted_invite_time_change_records_negotiation_checkpoint(tmp_pa
     db_path = tmp_path / "agent_runtime_quoted_invite_negotiation.sqlite3"
     store = seeded_store(SQLiteAgentStore(db_path))
     planned_start = now() + timedelta(hours=1)
-    game, _ = store.create_game(
-        conversation_id="runtime_quoted_invite_negotiation",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={
+    game, _ = store.create_game(conversation_id="runtime_quoted_invite_negotiation", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "start_time_kind": "scheduled",
             "start_at": planned_start.isoformat(),
             "needed_seats": 3,
-        },
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="setup_quoted_invite_negotiation",
-    )
+        }, trace_id="setup_quoted_invite_negotiation", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     drafts, _ = store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[
@@ -4971,18 +4709,11 @@ def test_runtime_quoted_invite_time_change_records_negotiation_checkpoint(tmp_pa
 def test_runtime_candidate_decline_releases_existing_seat_and_reopens_game(tmp_path) -> None:
     db_path = tmp_path / "agent_runtime_candidate_decline.sqlite3"
     store = seeded_store(SQLiteAgentStore(db_path))
-    game, _ = store.create_game(
-        conversation_id="runtime_candidate_decline",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-        known_players=[
+    game, _ = store.create_game(conversation_id="runtime_candidate_decline", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="setup_candidate_decline", known_players=[{"customer_id": "zhang", "display_name": "张哥"}, *([
             {"customer_id": "ran", "display_name": "冉姐", "status": "confirmed"},
             {"customer_id": "liu", "display_name": "刘姐", "status": "confirmed"},
             {"customer_id": "an", "display_name": "安姐", "status": "confirmed"},
-        ],
-        trace_id="setup_candidate_decline",
-    )
+        ])], registered_by_customer_id="zhang")
     store.update_game_status(game_id=game.game_id, status="ready", reason="setup_full_table", trace_id="setup_candidate_decline")
     trace = InMemoryTraceRecorder()
     client = StaticAgentClient(
@@ -5060,24 +4791,17 @@ def test_runtime_candidate_decline_releases_existing_seat_and_reopens_game(tmp_p
 def test_runtime_candidate_decline_tool_result_tells_model_not_to_start_new_search(tmp_path) -> None:
     db_path = tmp_path / "agent_runtime_candidate_decline_policy.sqlite3"
     store = seeded_store(SQLiteAgentStore(db_path))
-    game, _ = store.create_game(
-        conversation_id="runtime_candidate_decline_policy",
-        organizer_id="xingyue",
-        organizer_name="星月",
-        requirement={
+    game, _ = store.create_game(conversation_id="runtime_candidate_decline_policy", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "smoking",
             "start_time": "18:30",
             "needed_seats": 2,
             "user_visible_summary": "两个人，18.30 星月的局，371 她",
-        },
-        known_players=[
+        }, trace_id="setup_candidate_decline_policy", known_players=[
             {"customer_id": "xingyue", "display_name": "星月", "status": "confirmed"},
             {"customer_id": "friend_of_xingyue", "display_name": "她", "status": "confirmed"},
-        ],
-        trace_id="setup_candidate_decline_policy",
-    )
+        ], registered_by_customer_id="xingyue")
     client = StaticAgentClient(
         [
             action_json(
@@ -5130,25 +4854,18 @@ def test_runtime_candidate_decline_tool_result_tells_model_not_to_start_new_sear
 def test_runtime_search_current_games_tool_result_carries_customer_reply_contract(tmp_path) -> None:
     db_path = tmp_path / "agent_runtime_search_reply_contract.sqlite3"
     store = seeded_store(SQLiteAgentStore(db_path))
-    store.create_game(
-        conversation_id="owner_real_customer_chat",
-        organizer_id="xiaori",
-        organizer_name="夏日",
-        requirement={
+    store.create_game(conversation_id="owner_real_customer_chat", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
             "start_time": "19:00",
             "needed_seats": 1,
             "user_visible_summary": "七点三缺一",
-        },
-        known_players=[
+        }, trace_id="setup_search_reply_contract", known_players=[
             {"customer_id": "xiaori", "display_name": "夏日", "status": "confirmed"},
             {"customer_id": "xiaolian", "display_name": "笑脸", "status": "confirmed"},
             {"customer_id": "third-confirmed-seat", "display_name": "第三位", "status": "confirmed"},
-        ],
-        trace_id="setup_search_reply_contract",
-    )
+        ], registered_by_customer_id="xiaori")
     client = StaticAgentClient(
         [
             action_json(
@@ -5298,14 +5015,7 @@ def test_runtime_outbound_message_draft_is_tool_driven_and_persisted(tmp_path) -
 
 def test_runtime_illegal_game_status_transition_is_rejected_by_state_machine() -> None:
     store = seeded_store()
-    game, _ = store.create_game(
-        conversation_id="runtime_state_machine",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="setup_state_machine",
-    )
+    game, _ = store.create_game(conversation_id="runtime_state_machine", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="setup_state_machine", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     client = StaticAgentClient(
         [
             action_json(
@@ -5351,14 +5061,7 @@ def test_runtime_illegal_game_status_transition_is_rejected_by_state_machine() -
 
 def test_runtime_tool_permission_denial_is_fed_back_to_model_without_side_effect() -> None:
     store = seeded_store()
-    game, _ = store.create_game(
-        conversation_id="runtime_permission",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="setup_permission",
-    )
+    game, _ = store.create_game(conversation_id="runtime_permission", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="setup_permission", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     trace = InMemoryTraceRecorder()
     gateway = ToolGateway(
         store=store,
@@ -5432,12 +5135,7 @@ def test_runtime_tool_handler_exception_is_traced_and_fed_back_without_side_effe
                 tool_calls=[
                     {
                         "name": "create_game",
-                        "arguments": {
-                            "requirement": {"game_type": "hangzhou_mahjong", "stake": "1"},
-                            "organizer_id": "zhang",
-                            "organizer_name": "张哥",
-                            "known_players": [{"customer_id": "zhang", "display_name": "张哥"}],
-                        },
+                        "arguments": {"requirement": {"game_type": "hangzhou_mahjong", "stake": "1"}, "known_players": [{"customer_id": "zhang", "display_name": "张哥"}]},
                         "reason": "验证工具内部异常会进入 trace 和下一轮上下文。",
                     }
                 ],
@@ -5734,14 +5432,7 @@ def test_runtime_message_idempotency_is_scoped_by_conversation_and_sender() -> N
 
 def test_runtime_new_user_message_supersedes_pending_outputs() -> None:
     store = seeded_store()
-    game, _ = store.create_game(
-        conversation_id="runtime_supersede",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-        known_players=[],
-        trace_id="trace_seed_game",
-    )
+    game, _ = store.create_game(conversation_id="runtime_supersede", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="trace_seed_game", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     invite_drafts, _ = store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[{"customer_id": "ran", "display_name": "冉姐", "message_text": "1块，打吗？"}],
@@ -5835,12 +5526,7 @@ def test_runtime_stale_run_blocks_state_writing_tools() -> None:
                     tool_calls=[
                         {
                             "name": "create_game",
-                            "arguments": {
-                                "requirement": {"game_type": "hangzhou_mahjong", "stake": "1"},
-                                "organizer_id": "zhang",
-                                "organizer_name": "张哥",
-                                "known_players": [],
-                            },
+                            "arguments": {"requirement": {"game_type": "hangzhou_mahjong", "stake": "1"}, "known_players": [{"customer_id": "zhang", "display_name": "张哥"}]},
                             "reason": "创建待组局记录。",
                         }
                     ],
@@ -6012,12 +5698,7 @@ def test_runtime_tool_gateway_serializes_concurrent_same_backend_idempotency_key
     gateway = ToolGateway(store=store, trace_recorder=trace)
     call = ToolCall(
         name="create_game",
-        arguments={
-            "requirement": {"game_type": "hangzhou_mahjong", "stake": "1", "user_visible_summary": "杭麻 1块"},
-            "organizer_id": "zhang",
-            "organizer_name": "张哥",
-            "known_players": [{"customer_id": "zhang", "display_name": "张哥"}],
-        },
+        arguments={"requirement": {"game_type": "hangzhou_mahjong", "stake": "1", "user_visible_summary": "杭麻 1块"}, "known_players": [{"customer_id": "zhang", "display_name": "张哥"}]},
         idempotency_key="model-key-should-not-win",
     )
     original_handler = gateway.tools["create_game"].handler
@@ -6084,12 +5765,7 @@ def test_runtime_tool_idempotency_is_scoped_by_conversation_and_sender() -> None
     gateway = ToolGateway(store=store, trace_recorder=trace)
     call = ToolCall(
         name="create_game",
-        arguments={
-            "requirement": {"game_type": "hangzhou_mahjong", "stake": "1"},
-            "organizer_id": "zhang",
-            "organizer_name": "张哥",
-            "known_players": [{"customer_id": "zhang", "display_name": "张哥"}],
-        },
+        arguments={"requirement": {"game_type": "hangzhou_mahjong", "stake": "1"}, "known_players": [{"customer_id": "zhang", "display_name": "张哥"}]},
         idempotency_key="model-key-cannot-collapse-conversations",
     )
     first = gateway.execute(
@@ -6139,14 +5815,7 @@ def test_runtime_tool_idempotency_is_scoped_by_conversation_and_sender() -> None
 
 def test_tool_gateway_rejects_participation_write_from_unresolved_quote() -> None:
     store = seeded_store()
-    game, _ = store.create_game(
-        conversation_id="runtime_unresolved_quote_write",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥"}],
-        trace_id="trace_unresolved_quote_setup",
-    )
+    game, _ = store.create_game(conversation_id="runtime_unresolved_quote_write", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3}, trace_id="trace_unresolved_quote_setup", known_players=[{"customer_id": "zhang", "display_name": "张哥"}], registered_by_customer_id="zhang")
     gateway = ToolGateway(store)
 
     result = gateway.execute(
@@ -6186,12 +5855,7 @@ def test_runtime_tool_gateway_claims_idempotency_before_executing_side_effect(tm
     gateway = ToolGateway(store=store, trace_recorder=trace)
     call = ToolCall(
         name="create_game",
-        arguments={
-            "requirement": {"game_type": "hangzhou_mahjong", "stake": "1"},
-            "organizer_id": "zhang",
-            "organizer_name": "张哥",
-            "known_players": [{"customer_id": "zhang", "display_name": "张哥"}],
-        },
+        arguments={"requirement": {"game_type": "hangzhou_mahjong", "stake": "1"}, "known_players": [{"customer_id": "zhang", "display_name": "张哥"}]},
         idempotency_key="model-key-ignored-by-backend-when-message-id-exists",
     )
 
@@ -6212,7 +5876,7 @@ def test_runtime_tool_gateway_claims_idempotency_before_executing_side_effect(tm
     persisted = store.idempotent_result(result.idempotency_key)
     assert persisted is not None
     assert persisted.called is True
-    assert persisted.result["game"]["organizer_id"] == "zhang"
+    assert persisted.result["game"]["participants"][0]["customer_id"] == "zhang"
     claim_event = next(event for event in trace.get_trace("trace_tool_claim") if event.step == "tool_idempotency_claimed")
     assert claim_event.content["claimed"] is True
     assert claim_event.content["idempotency_key"] == result.idempotency_key
@@ -6348,12 +6012,7 @@ def test_runtime_trace_completeness_requires_state_transition_for_tool_side_effe
                 tool_calls=[
                     {
                         "name": "create_game",
-                        "arguments": {
-                            "requirement": {"game_type": "hangzhou_mahjong", "stake": "1"},
-                            "organizer_id": "zhang",
-                            "organizer_name": "张哥",
-                            "known_players": [{"customer_id": "zhang", "display_name": "张哥"}],
-                        },
+                        "arguments": {"requirement": {"game_type": "hangzhou_mahjong", "stake": "1"}, "known_players": [{"customer_id": "zhang", "display_name": "张哥"}]},
                         "reason": "创建待组局记录。",
                     }
                 ],
@@ -6548,7 +6207,7 @@ def test_runtime_context_checkpoint_is_tool_driven_and_survives_context_packing(
                         "arguments": {
                             "summary": "张哥正在让老板帮忙组一桌杭麻，倾向人齐开，烟况都可。",
                             "facts": {
-                                "organizer_id": "zhang",
+                                "requester_id": "zhang",
                                 "game_type": "hangzhou_mahjong",
                                 "start_time_kind": "asap_when_full",
                                 "smoke_preference": "any",
@@ -6622,7 +6281,7 @@ def test_runtime_sqlite_store_persists_context_checkpoint(tmp_path) -> None:
     checkpoint, transition = store.upsert_conversation_checkpoint(
         conversation_id="runtime_checkpoint_sqlite",
         summary="张哥当前在组 1 块杭麻，人齐开。",
-        facts={"organizer_id": "zhang", "stake": "1", "start_time_kind": "asap_when_full"},
+        facts={"requester_id": "zhang", "stake": "1", "start_time_kind": "asap_when_full"},
         open_questions=["烟况是否都可"],
         trace_id="trace_checkpoint_sqlite",
     )
@@ -6704,14 +6363,7 @@ def test_runtime_requirement_splits_stake_base_and_cap_score() -> None:
 
 def test_runtime_store_search_current_games_respects_split_cap_score() -> None:
     store = seeded_store()
-    game, _ = store.create_game(
-        conversation_id="cap_eval",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "sichuan_mahjong", "stake": "2-32", "smoke_preference": "any"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥", "seat_count": 1}],
-        trace_id="trace_cap",
-    )
+    game, _ = store.create_game(conversation_id="cap_eval", requirement={"game_type": "sichuan_mahjong", "stake": "2-32", "smoke_preference": "any"}, trace_id="trace_cap", known_players=[{"customer_id": "zhang", "display_name": "张哥", "seat_count": 1}], registered_by_customer_id="zhang")
 
     assert game.requirement["stake"] == "2"
     assert game.requirement["base_stake"] == 2.0
@@ -6732,14 +6384,7 @@ def test_runtime_store_search_current_games_respects_split_cap_score() -> None:
 
 def test_runtime_sqlite_store_persists_split_stake_base_and_cap_score(tmp_path) -> None:
     store = seeded_store(SQLiteAgentStore(tmp_path / "agent_runtime_stake_cap.sqlite3"))
-    game, _ = store.create_game(
-        conversation_id="cap_eval_sqlite",
-        organizer_id="zhang",
-        organizer_name="张哥",
-        requirement={"game_type": "sichuan_mahjong", "stake": "216"},
-        known_players=[{"customer_id": "zhang", "display_name": "张哥", "seat_count": 1}],
-        trace_id="trace_cap_sqlite",
-    )
+    game, _ = store.create_game(conversation_id="cap_eval_sqlite", requirement={"game_type": "sichuan_mahjong", "stake": "216"}, trace_id="trace_cap_sqlite", known_players=[{"customer_id": "zhang", "display_name": "张哥", "seat_count": 1}], registered_by_customer_id="zhang")
 
     persisted = store.require_game(game.game_id)
     assert persisted.requirement["stake"] == "2"
@@ -6813,17 +6458,12 @@ class PlanningClient:
                 tool_calls=[
                     {
                         "name": "create_game",
-                        "arguments": {
-                            "requirement": {
+                        "arguments": {"requirement": {
                                 "game_type": "hangzhou_mahjong",
                                 "stake": "1",
                                 "duration_kind": "overnight",
                                 "user_visible_summary": "杭麻 1块 通宵",
-                            },
-                            "organizer_id": "zhang",
-                            "organizer_name": "张哥",
-                            "known_players": [{"customer_id": "zhang", "display_name": "张哥"}],
-                        },
+                            }, "known_players": [{"customer_id": "zhang", "display_name": "张哥"}]},
                         "reason": "创建待组局记录。",
                     }
                 ],

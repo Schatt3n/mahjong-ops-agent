@@ -34,10 +34,8 @@ def run_participation_case(store, send, generate_follow_up, checks: dict, events
              'cross_conversation_game_is_full', 'cross_conversation_keeps_origin',
              'cross_conversation_withdrawal_persisted', 'cross_conversation_does_not_create_duplicate']
     checks.update({name: False for name in names})
-    game, _ = store.create_game(conversation_id='operational:another_customer', organizer_id='fixture_organizer', organizer_name='回归发起人',
-        requirement={'game_type':'national_standard_mahjong','stake':'1','smoke_preference':'any','start_time_kind':'asap_when_full',
-                     'user_visible_summary':'国标1块，人齐开，三缺一'},
-        known_players=[{'customer_id':'fixture_organizer','display_name':'回归发起人','seat_count':3}], trace_id='participation_fixture')
+    game, _ = store.create_game(conversation_id='operational:another_customer', requirement={'game_type':'national_standard_mahjong','stake':'1','smoke_preference':'any','start_time_kind':'asap_when_full',
+                     'user_visible_summary':'国标1块，人齐开，三缺一'}, trace_id='participation_fixture', known_players=[{'customer_id':'fixture_organizer','display_name':'回归发起人','seat_count':3}], registered_by_customer_id='fixture_organizer')
     history = []
 
     def exchange(text, generation=None):

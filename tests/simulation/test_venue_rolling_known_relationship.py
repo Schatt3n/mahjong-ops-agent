@@ -93,7 +93,7 @@ def test_only_disclosed_current_task_avoidance_filters_exact_compatible_tables(t
         created, _ = _private(channel, source=message_id, sender=owner, at=opened + timedelta(seconds=offset),
                               text="老板帮我组今晚七点的一块底无烟杭麻，打两小时，先算我一个。")
         game = _successful_tool(created, "create_game")["game"]
-        assert game["organizer_id"] == owner
+        assert any(p["customer_id"] == owner for p in game["participants"])
         game_ids[owner] = game["game_id"]
     assert len(set(game_ids.values())) == 2
     before_games = {key: game.to_dict() for key, game in store.games.items()}

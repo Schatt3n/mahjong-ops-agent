@@ -224,7 +224,7 @@ class VenueDialogues:
         for game_id in (value for value in game_ids if value):
             game = self.store.require_game(game_id)
             participant = next((person for person in game.participants if person.customer_id == customer_id), None)
-            if game.organizer_id != customer_id and participant is None:
+            if game.primary_participant().customer_id != customer_id and participant is None:
                 continue
             if participant is not None and participant.status in {"declined", "rejected"}:
                 return {**result, "kind": "declined", "game": game.to_dict()}

@@ -110,8 +110,7 @@ def test_stake_overlap_can_locate_the_table_but_cannot_authorize_a_seat(tmp_path
                  "start_time_kind": "asap_when_full", "smoke_preference": "no_smoking"}
         if agreed_duration:
             terms["duration_hours"] = agreed_duration
-        game, _ = store.create_game(conversation_id="dm", organizer_id="host", organizer_name="牌友",
-                                    requirement=terms, known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id="dm", requirement=terms, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         _activate(store, started=MULTI_SENT)
         arguments = {"game_id": game.game_id, "customer_id": "guest", "display_name": "顾客"}
         if tool_name == "record_candidate_reply":
@@ -182,13 +181,10 @@ def test_v9_personal_gameplay_filter_requires_same_customer_evidence(tmp_path, s
         types = ["hangzhou_mahjong", expected_game] if source == "option" else ["hangzhou_mahjong"]
         games = {}
         for game_type in types:
-            game, _ = store.create_game(conversation_id=f"pool-{game_type}", organizer_id=f"host-{game_type}",
-                organizer_name="牌友", known_players=[], trace_id=f"seed-{game_type}",
-                requirement={"game_type": game_type, "stake": "0.5", "smoke_preference": "no_smoking",
-                             "planned_start_at": "2026-11-25T19:30:00+08:00"})
+            game, _ = store.create_game(conversation_id=f"pool-{game_type}", trace_id=f"seed-{game_type}", requirement={"game_type": game_type, "stake": "0.5", "smoke_preference": "no_smoking",
+                             "planned_start_at": "2026-11-25T19:30:00+08:00"}, known_players=[{"customer_id": f"host-{game_type}", "display_name": "牌友"}], registered_by_customer_id=f"host-{game_type}")
             games[game_type] = game.game_id
-        store.create_game(conversation_id="unrelated", organizer_id="unrelated", organizer_name="另一位牌友",
-            known_players=[], trace_id="other-stake", requirement={"game_type": expected_game, "stake": "1"})
+        store.create_game(conversation_id="unrelated", trace_id="other-stake", requirement={"game_type": expected_game, "stake": "1"}, known_players=[{"customer_id": "unrelated", "display_name": "另一位牌友"}], registered_by_customer_id="unrelated")
         sampled = submit("search_current_games", {"lookup_scope": "personal", "requirement": lookup}, 1)
         assert sampled.called and sampled.allowed, sampled.error
         assert sampled.result["requirement"]["game_type"] == expected_game
@@ -209,9 +205,9 @@ def test_v9_personal_gameplay_filter_requires_same_customer_evidence(tmp_path, s
         if source in {"0103", "0437"}:
             opening = ({"start_time_kind": "asap_when_full"} if source == "0437" else {
                 "start_time_kind": "scheduled", "planned_start_at": "2026-11-25T19:30:00+08:00"})
-            rejected = submit("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "requirement": {
+            rejected = submit("create_game", {"requirement": {
                 "game_type": expected_game, "stake": "0.5", "smoke_preference": "no_smoking", **opening,
-            }}, 2, [sampled])
+            }, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, 2, [sampled])
             assert not rejected.called and not rejected.allowed
             assert rejected.result["validation_error"]["code"] == (
                 "create_game_gameplay_required" if source == "0437" else "verified_table_availability_conflict")
@@ -278,7 +274,7 @@ def test_verified_arrival_can_bound_sandbox_formation_without_a_fixed_start(tmp_
     if case == "known_duration_past_close":
         terms["duration_hours"] = 4
     action = AgentAction("承接新桌", "needs_tool", "原话核对后登记", tool_calls=[
-        ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "requirement": terms}),
+        ToolCall("create_game", {"requirement": terms, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}),
     ])
     prior_results = []
     with using_clock(lambda: at):
@@ -366,7 +362,7 @@ def test_bounded_flexible_opening_honors_current_time_window_and_duration_limit(
                 run_version=store.conversation_version("dm")).tool_results
             assert len(read) == 1 and read[0].called and not read[0].result["matches"]
         action = AgentAction("组桌", "needs_tool", "保留核实的开场范围和时长上限", tool_calls=[
-            ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "requirement": terms}),
+            ToolCall("create_game", {"requirement": terms, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}),
         ])
         receipt, = service.execute_tool_calls(action, message=message, trace_id=message.message_id,
             previous_step_tool_results=read, step_index=2, run_id="window",
@@ -414,8 +410,7 @@ def test_personal_duration_search_does_not_choose_duration_of_new_table(same_sou
             "requirement": terms | filters}), [])
         assert read.called and read.result["matches"] == []
         assert {key: read.result["requirement"][key] for key in search_fields} == filters
-        proposed = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客",
-            "requirement": terms | {"start_time_kind": "asap_when_full"}})
+        proposed = ToolCall("create_game", {"requirement": terms | {"start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
         if same_source:
             evidence = {"lookup_scope": "personal", "personal_duration_quote": "我想打四个小时"}
             for blocked in (
@@ -550,9 +545,7 @@ def test_named_unscheduled_table_still_found_after_rejecting_personal_arrival_fi
     with using_clock(lambda: at):
         _activate(store, started=at)
         _persist(store, message)
-        original, _ = store.create_game(conversation_id="other-owner-dm", organizer_id="table-host", organizer_name="桌主",
-            requirement=terms | {"start_time_kind": "asap_when_full"}, known_players=[{"customer_id": "table-host"}],
-            trace_id="named-board-table")
+        original, _ = store.create_game(conversation_id="other-owner-dm", requirement=terms | {"start_time_kind": "asap_when_full"}, trace_id="named-board-table", known_players=[{"display_name": "桌主", "customer_id": "table-host"}], registered_by_customer_id="table-host")
         assert original.planned_start_at is None and original.remaining_seats() == 3
         original_state = original.to_dict()
 
@@ -630,9 +623,7 @@ def test_mixed_named_and_personal_reads_keep_separate_verified_conditions_and_re
     with using_clock(lambda: at):
         _activate(store, started=at)
         _persist(store, message)
-        original, _ = store.create_game(conversation_id="board-dm", organizer_id="host", organizer_name="桌主",
-            requirement={"game_type": "sichuan_mahjong", "stake": "1", "start_time_kind": "asap_when_full"},
-            known_players=[{"customer_id": "host"}], trace_id="board-dm")
+        original, _ = store.create_game(conversation_id="board-dm", requirement={"game_type": "sichuan_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}, trace_id="board-dm", known_players=[{"display_name": "桌主", "customer_id": "host"}], registered_by_customer_id="host")
         before = original.to_dict()
         window = {"start_at": arrival, "end_at": "2026-11-26T23:59:00+08:00"}
 
@@ -706,9 +697,7 @@ def test_mixed_lookup_keeps_qualified_opening_bound_when_verifier_returns_only_d
                                          ("early", "red_center_mahjong", {"planned_start_at": "2026-11-26T18:50:00+08:00"}),
                                          ("late", "red_center_mahjong", {"planned_start_at": "2026-11-27T02:00:00+08:00"}),
                                          ("next_morning", "red_center_mahjong", {"planned_start_at": "2026-11-27T06:01:00+08:00"})):
-            games[host], _ = store.create_game(conversation_id=host, organizer_id=host, organizer_name="桌主",
-                requirement={"game_type": game_type, "stake": "1", **opening},
-                known_players=[{"customer_id": host}], trace_id=host)
+            games[host], _ = store.create_game(conversation_id=host, requirement={"game_type": game_type, "stake": "1", **opening}, trace_id=host, known_players=[{"display_name": "桌主", "customer_id": host}], registered_by_customer_id=host)
         initial_states = {game.game_id: game.to_dict() for game in games.values()}
 
         def query(scope, terms, step):
@@ -815,9 +804,8 @@ def test_v5_0103_unverified_personal_opening_rejection_explains_how_to_query_wit
                 for event in trace.get_trace(message.message_id) if event.step == "tool_called"]
 
     with using_clock(lambda: prior_at):
-        other, _ = store.create_game(conversation_id="other-host", organizer_id="other-host", organizer_name="其他牌友",
-            requirement={**terms, "game_type": "red_center_mahjong", "planned_start_at": "2026-11-25T20:15:00+08:00",
-                         "start_time_kind": "scheduled"}, known_players=[], trace_id="seed-alternative")
+        other, _ = store.create_game(conversation_id="other-host", requirement={**terms, "game_type": "red_center_mahjong", "planned_start_at": "2026-11-25T20:15:00+08:00",
+                         "start_time_kind": "scheduled"}, trace_id="seed-alternative", known_players=[{"customer_id": "other-host", "display_name": "其他牌友"}], registered_by_customer_id="other-host")
         _activate(store, started=prior_at)
         _persist(store, prior)
         store.append_assistant_turn("dm", "今晚这会儿无烟、0.5到1底的现成桌暂时没查到能搭的诶，要不我帮你组一桌？", "shop",
@@ -899,9 +887,7 @@ def test_v5_0437_historical_status_requires_an_independent_opening_confirmation(
             run_version=store.conversation_version(message.conversation_id)).tool_results[0]
 
     with using_clock(lambda: at - timedelta(days=1)):
-        historical, _ = store.create_game(conversation_id="old-table", organizer_id="guest", organizer_name="顾客",
-            requirement={**terms, "planned_start_at": historical_point, "start_time_kind": "scheduled"},
-            known_players=[], trace_id="seed-old-table")
+        historical, _ = store.create_game(conversation_id="old-table", requirement={**terms, "planned_start_at": historical_point, "start_time_kind": "scheduled"}, trace_id="seed-old-table", known_players=[{"customer_id": "guest", "display_name": "顾客"}], registered_by_customer_id="guest")
 
     with using_clock(lambda: initial_at):
         _activate(store, started=initial_at)
@@ -923,8 +909,7 @@ def test_v5_0437_historical_status_requires_an_independent_opening_confirmation(
             assert read.called and read.allowed and read.result["matches"] == []
 
         scheduled = {**terms, "planned_start_at": point, "start_time_kind": "scheduled"}
-        create = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "requirement": scheduled,
-                                           "known_players": []})
+        create = ToolCall("create_game", {"requirement": scheduled, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
         result = submit(create, 2)
         if not writes:
             assert not result.called and not result.allowed and "顾客在问以前提过的桌" in result.error
@@ -976,9 +961,7 @@ def test_v6_0038_same_clock_can_locate_the_original_table_only_with_attached_wor
             run_version=store.conversation_version(message.conversation_id)).tool_results[0]
 
     with using_clock(lambda: at - timedelta(minutes=10)):
-        target, _ = store.create_game(conversation_id="separate-host", organizer_id="other-host", organizer_name="牌友",
-            requirement={**terms, "planned_start_at": opening, "start_time_kind": "scheduled"},
-            known_players=[{"customer_id": "player-2"}, {"customer_id": "player-3"}], trace_id="seed-original")
+        target, _ = store.create_game(conversation_id="separate-host", requirement={**terms, "planned_start_at": opening, "start_time_kind": "scheduled"}, trace_id="seed-original", known_players=[{"customer_id": "other-host", "display_name": "牌友"}, *([{"customer_id": "player-2"}, {"customer_id": "player-3"}])], registered_by_customer_id="other-host")
         if case == "other_room_quote":
             group = UserMessage("unrelated-room", "other-speaker", "另一个群成员", "川麻371那桌七点半的，有一位。",
                                 message_id="other-group-original", sent_at=at - timedelta(minutes=10),
@@ -1010,8 +993,7 @@ def test_v6_0038_same_clock_can_locate_the_original_table_only_with_attached_wor
         if admitted:
             assert proof["clock_role"] == "arrival_estimate" and proof["personal_clocks_not_opening"] == []
 
-        proposed = submit(ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-            "requirement": terms | {"planned_start_at": opening, "start_time_kind": "scheduled"}}, call_id="write"), 3)
+        proposed = submit(ToolCall("create_game", {"requirement": terms | {"planned_start_at": opening, "start_time_kind": "scheduled"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, call_id="write"), 3)
         assert not proposed.allowed and not proposed.called
 
     assert len(verifier.calls) == 2 and set(store.games) == {target.game_id}
@@ -1047,13 +1029,10 @@ def test_rolling_0022_missing_named_table_scope_requires_confirmed_paired_read(t
             run_version=store.conversation_version(message.conversation_id)).tool_results
 
     with using_clock(lambda: at - timedelta(minutes=15)):
-        original, _ = store.create_game(conversation_id="original-owner", organizer_id="original-owner",
-            organizer_name="牌友", requirement={"game_type": "sichuan_mahjong", "stake": 1,
-            "planned_start_at": original_opening, "start_time_kind": "scheduled"}, known_players=[], trace_id="seed-original")
-        other, _ = store.create_game(conversation_id="hangzhou-owner", organizer_id="hangzhou-owner",
-            organizer_name="另一牌友", requirement={"game_type": "hangzhou_mahjong", "stake": 1,
-            "planned_start_at": "2026-11-26T20:30:00+08:00", "start_time_kind": "scheduled"},
-            known_players=[], trace_id="seed-other")
+        original, _ = store.create_game(conversation_id="original-owner", requirement={"game_type": "sichuan_mahjong", "stake": 1,
+            "planned_start_at": original_opening, "start_time_kind": "scheduled"}, trace_id="seed-original", known_players=[{"customer_id": "original-owner", "display_name": "牌友"}], registered_by_customer_id="original-owner")
+        other, _ = store.create_game(conversation_id="hangzhou-owner", requirement={"game_type": "hangzhou_mahjong", "stake": 1,
+            "planned_start_at": "2026-11-26T20:30:00+08:00", "start_time_kind": "scheduled"}, trace_id="seed-other", known_players=[{"customer_id": "hangzhou-owner", "display_name": "另一牌友"}], registered_by_customer_id="hangzhou-owner")
 
     with using_clock(lambda: at):
         _activate(store, started=at)
@@ -1088,9 +1067,8 @@ def test_rolling_0022_missing_named_table_scope_requires_confirmed_paired_read(t
                 assert not actual.called and "查局用途与核实的原话不一致" in actual.error
 
         if recheck == "both":
-            write = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                "requirement": {"game_type": "hangzhou_mahjong", "stake_range": {"min": 0.5, "max": 1}, "planned_start_at": arrival,
-                                "start_time_kind": "scheduled"}}, call_id="write", depends_on=["lookup_original_table"])
+            write = ToolCall("create_game", {"requirement": {"game_type": "hangzhou_mahjong", "stake_range": {"min": 0.5, "max": 1}, "planned_start_at": arrival,
+                                "start_time_kind": "scheduled"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, call_id="write", depends_on=["lookup_original_table"])
             _, _, denied = submit(specific, personal, write, step=5)
             assert not denied.called and "还没选定" in denied.error
             assert denied.result["table_availability_evidence"]["lookup_scope"] == "personal"
@@ -1118,8 +1096,7 @@ def test_delivered_original_table_can_be_rechecked_without_a_personal_query(tmp_
     with using_clock(lambda: at):
         task, _ = _activate(store, started=at)
         _persist(store, opening)
-        game, _ = store.create_game(conversation_id="other-private", organizer_id="host", organizer_name="牌友",
-                                    requirement=terms, known_players=[], trace_id="seed-table")
+        game, _ = store.create_game(conversation_id="other-private", requirement=terms, trace_id="seed-table", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         store.append_assistant_turn("dm", "无烟杭麻，人齐开，0.5 到 1.5 元，开场和打多久都没定。",
             trace_id="first-reply", metadata={"task_context_id": task.task_context_id,
                 "conversation_version": store.conversation_version("dm"), "delivery_status": "pending_operator_send",
@@ -1187,12 +1164,8 @@ def test_delivered_offer_personal_recheck_keeps_rejected_table_terms_out(tmp_pat
     with using_clock(lambda: at):
         task, _ = _activate(store, started=at)
         _persist(store, first)
-        original, _ = store.create_game(conversation_id="original-private", organizer_id="host",
-                                        organizer_name="牌友", requirement=terms | {"max_duration_hours": 2},
-                                        known_players=[], trace_id="seed-original")
-        other, _ = store.create_game(conversation_id="other-private", organizer_id="another-host",
-                                     organizer_name="其他牌友", known_players=[], trace_id="seed-other",
-                                     requirement=terms | {"planned_start_at": at.replace(hour=16, minute=0).isoformat()})
+        original, _ = store.create_game(conversation_id="original-private", requirement=terms | {"max_duration_hours": 2}, trace_id="seed-original", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
+        other, _ = store.create_game(conversation_id="other-private", trace_id="seed-other", requirement=terms | {"planned_start_at": at.replace(hour=16, minute=0).isoformat()}, known_players=[{"customer_id": "another-host", "display_name": "其他牌友"}], registered_by_customer_id="another-host")
         store.append_assistant_turn("dm", "有位的，两点那桌杭麻一块的，现在还差三位，最多打两小时，你要来吗？",
             trace_id="delivered-offer", metadata={"task_context_id": task.task_context_id,
                 "conversation_version": store.conversation_version("dm"), "delivery_status": "pending_operator_send",
@@ -1228,8 +1201,7 @@ def test_delivered_offer_personal_recheck_keeps_rejected_table_terms_out(tmp_pat
             action = AgentAction("另查牌局", "needs_tool", "不用原桌的开场和时长", tool_calls=[
                 ToolCall("search_current_games", {"lookup_scope": "personal", "requirement": requirement}, call_id="personal"),
                 ToolCall("search_current_games", {"lookup_scope": "specific_table", "requirement": terms}, call_id="specific"),
-                ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                    "requirement": terms | {"max_duration_hours": 2}}, call_id="write", depends_on=["personal"]),
+                ToolCall("create_game", {"requirement": terms | {"max_duration_hours": 2}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, call_id="write", depends_on=["personal"]),
             ])
             read, specific, write = service.execute_tool_calls(action, message=message, trace_id=message.message_id,
                 previous_step_tool_results=[], step_index=3, run_id="duration-and-arrival-run",
@@ -1272,8 +1244,7 @@ def test_personal_read_recheck_is_not_available_to_a_write_in_the_same_plan():
         action = AgentAction(goal="查局", objective_status="needs_tool", reasoning_summary="核对范围", tool_calls=[
             ToolCall("search_current_games", {"lookup_scope": "personal", "requirement": {"start_time_range": range_at_opening}},
                      call_id="personal", depends_on=[]),
-            ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                     "requirement": {"stake": "1", "start_time_kind": "scheduled", "planned_start_at": opening}},
+            ToolCall("create_game", {"requirement": {"stake": "1", "start_time_kind": "scheduled", "planned_start_at": opening}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]},
                      call_id="write", depends_on=["personal"]),
         ])
         personal, write = service.execute_tool_calls(action, message=message, trace_id=message.message_id,
@@ -1341,9 +1312,7 @@ def test_verified_single_stake_allows_exact_search_without_widening_or_changing_
     with using_clock(lambda: at):
         _activate(store, started=at)
         _persist(store, message)
-        game, _ = store.create_game(conversation_id="one-stake-host", organizer_id="host", organizer_name="桌主",
-            known_players=[{"customer_id": "host"}], trace_id="one-stake-host",
-            requirement=table_terms | {"stake": "1"} | cap_terms)
+        game, _ = store.create_game(conversation_id="one-stake-host", trace_id="one-stake-host", requirement=table_terms | {"stake": "1"} | cap_terms, known_players=[{"display_name": "桌主", "customer_id": "host"}], registered_by_customer_id="host")
         initial_game = game.to_dict()
 
         def search(terms, step):
@@ -1383,9 +1352,7 @@ def test_verified_personal_departure_is_required_on_executed_read_instead_of_inv
         _activate(store, started=at)
         _persist(store, message)
         for label, start, length in (("too-long", "19:30", 4), ("fits", "19:45", 2)):
-            store.create_game(conversation_id=label, organizer_id=label, organizer_name="桌主",
-                requirement={"planned_start_at": f"2026-11-25T{start}:00+08:00", "duration_hours": length},
-                known_players=[{"customer_id": label, "display_name": "桌主"}], trace_id=label)
+            store.create_game(conversation_id=label, requirement={"planned_start_at": f"2026-11-25T{start}:00+08:00", "duration_hours": length}, trace_id=label, known_players=[{"customer_id": label, "display_name": "桌主"}], registered_by_customer_id=label)
 
         def submit(terms, step):
             call = ToolCall("search_current_games", {"requirement": terms})
@@ -1433,7 +1400,7 @@ def test_clockless_creation_requires_verified_exact_play_duration(backend, text,
         def create(extra, step):
             requirement = {"game_type": "red_center_mahjong", "stake": 2, "start_time_kind": "asap_when_full", **extra}
             action = AgentAction("帮顾客组桌", "needs_tool", "核对口头时长", tool_calls=[
-                ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "requirement": requirement}),
+                ToolCall("create_game", {"requirement": requirement, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}),
             ])
             return service.execute_tool_calls(action, message=message, trace_id=message.message_id, step_index=step,
                 previous_step_tool_results=[], run_id="clockless-duration",
@@ -1498,8 +1465,7 @@ def test_archived_two_clocks_block_fixed_create_and_invented_duration_before_any
                 run_version=store.conversation_version(message.conversation_id)).tool_results[0]
 
         # 补全合法档位表示，使新建提案能走到本例专门核验的时间守卫。
-        wrong = submit(ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-            "requirement": {"stake": "0.5", "start_time_kind": "scheduled", "planned_start_at": opening, "duration_hours": 1.83}}), 1)
+        wrong = submit(ToolCall("create_game", {"requirement": {"stake": "0.5", "start_time_kind": "scheduled", "planned_start_at": opening, "duration_hours": 1.83}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}), 1)
         assert not wrong.called and not wrong.allowed and "还没选定" in wrong.error
         proof = wrong.result["table_availability_evidence"]
         assert proof["arrival_lookup_floor_at"] == opening and proof["play_until_at"] == leaving
@@ -1546,9 +1512,7 @@ def test_rolling_0102_single_numbered_arrival_estimate_keeps_later_tables_visibl
         _persist(store, message)
         games = []
         for host, start in (("nearby", "2026-11-26T19:25:00+08:00"), ("later", "2026-11-26T20:00:00+08:00")):
-            game, _ = store.create_game(conversation_id=host, organizer_id=host, organizer_name="牌友",
-                requirement=terms | {"start_time_kind": "scheduled", "planned_start_at": start},
-                known_players=[], trace_id="seed")
+            game, _ = store.create_game(conversation_id=host, requirement=terms | {"start_time_kind": "scheduled", "planned_start_at": start}, trace_id="seed", known_players=[{"customer_id": host, "display_name": "牌友"}], registered_by_customer_id=host)
             games.append(game)
         early, later = games
         point = terms | {"planned_start_at": arrival, "start_time": "19:30", "start_time_kind": "scheduled"}
@@ -1565,8 +1529,7 @@ def test_rolling_0102_single_numbered_arrival_estimate_keeps_later_tables_visibl
         nearby, = corrected.result["nearby_options"]
         assert nearby["game"]["game_id"] == early.game_id and nearby["requires_timing_confirmation"] is True
 
-        rejected_create = submit(ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客",
-            "known_players": [], "requirement": point}), 3)
+        rejected_create = submit(ToolCall("create_game", {"requirement": point, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}), 3)
         assert not rejected_create.called and "还没选定" in rejected_create.error
 
     assert len(review.calls) == 1 and set(store.games) == {early.game_id, later.game_id}
@@ -1609,9 +1572,7 @@ def test_rolling_0038_numbered_opening_keeps_evening_search_after_eight(tmp_path
         _activate(store, started=at)
         _persist(store, message)
         for start in ("19:45", "20:15"):
-            store.create_game(conversation_id=start, organizer_id=start, organizer_name="牌友",
-                requirement=terms | {"start_time_kind": "scheduled", "planned_start_at": f"2026-11-25T{start}:00+08:00"},
-                known_players=[], trace_id=start)
+            store.create_game(conversation_id=start, requirement=terms | {"start_time_kind": "scheduled", "planned_start_at": f"2026-11-25T{start}:00+08:00"}, trace_id=start, known_players=[{"customer_id": start, "display_name": "牌友"}], registered_by_customer_id=start)
         too_early = {**window, "start_at": at.isoformat()}
         rejected = _execute_scope_search(service, message, terms | {"start_time_range": too_early}, step=1)
         assert not rejected.called and window["start_at"] in rejected.error
@@ -1622,8 +1583,7 @@ def test_rolling_0038_numbered_opening_keeps_evening_search_after_eight(tmp_path
         assert found.called and found.allowed and found.result["requirement"]["start_time_range"] == window
         assert [row["game"]["planned_start_at"] for row in found.result["matches"]] == ["2026-11-25T20:15:00+08:00"]
         assert not found.result.get("nearby_options")
-        fixed = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-            "requirement": terms | {"planned_start_at": window["start_at"], "start_time_kind": "scheduled"}})
+        fixed = ToolCall("create_game", {"requirement": terms | {"planned_start_at": window["start_at"], "start_time_kind": "scheduled"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
         action = AgentAction("核实开场", "needs_tool", "检查无固定权限", tool_calls=[fixed])
         created, = service.execute_tool_calls(action, message=message, trace_id=message.message_id,
             previous_step_tool_results=[], step_index=3, run_id="numbered-opening",
@@ -1740,8 +1700,7 @@ def test_v4_0038_asap_recruitment_expiry_does_not_bind_the_end_of_play(tmp_path,
             run_version=store.conversation_version("dm")).tool_results[0]
 
     def create(step, requirement):
-        return run_tool("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                                        "requirement": terms | requirement}, step)
+        return run_tool("create_game", {"requirement": terms | requirement, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, step)
 
     with using_clock(lambda: prior.sent_at):
         _activate(store, started=prior.sent_at)
@@ -1770,9 +1729,7 @@ def test_v4_0038_asap_recruitment_expiry_does_not_bind_the_end_of_play(tmp_path,
             games = {}
             for minute in (0, 15):
                 host = f"existing-{minute}"
-                game, _ = store.create_game(conversation_id=host, organizer_id=host, organizer_name=host,
-                    known_players=[{"customer_id": host}], trace_id=host,
-                    requirement=terms | {"planned_start_at": f"2026-11-26T12:{minute:02d}:00+08:00", "duration_hours": 4})
+                game, _ = store.create_game(conversation_id=host, trace_id=host, requirement=terms | {"planned_start_at": f"2026-11-26T12:{minute:02d}:00+08:00", "duration_hours": 4}, known_players=[{"display_name": host, "customer_id": host}], registered_by_customer_id=host)
                 games[minute] = game.game_id
             query = run_tool("search_current_games", {"lookup_scope": "personal", "requirement": terms | {"must_end_by": cutoff}}, 4)
             assert query.called and query.allowed and query.result["requirement"]["must_end_by"] == cutoff
@@ -1822,10 +1779,9 @@ def test_v5_0146_repeated_arrival_time_prompts_only_the_opening_decision(tmp_pat
                                    metadata={"delivery_status": "delivered"})
     with using_clock(lambda: at):
         _persist(store, message)
-        other, _ = store.create_game(conversation_id="unrelated", organizer_id="host", organizer_name="桌主",
-            known_players=[{"customer_id": "host"}], trace_id="unrelated", requirement={
+        other, _ = store.create_game(conversation_id="unrelated", trace_id="unrelated", requirement={
                 "game_type": "hangzhou_mahjong", "stake": 2, "planned_start_at": start,
-            })
+            }, known_players=[{"display_name": "桌主", "customer_id": "host"}], registered_by_customer_id="host")
 
     fixed = {"start_time_kind": "scheduled", "planned_start_at": start}
     read = run_tool(message, ToolCall("search_current_games", {"lookup_scope": "personal", "requirement": terms | {
@@ -1834,8 +1790,7 @@ def test_v5_0146_repeated_arrival_time_prompts_only_the_opening_decision(tmp_pat
     assert read.called and read.allowed and not read.result["matches"]
     assert read.result["customer_reply_contract"]["evidence_scope"]["unfiltered_available_pool_empty"] is False
 
-    write = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                                      "requirement": terms | fixed})
+    write = ToolCall("create_game", {"requirement": terms | fixed, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
     refused = run_tool(message, write, 2)
     assert not refused.called and not refused.allowed and not creation.calls
     assert all(clause in refused.error for clause in (
@@ -1911,9 +1866,7 @@ def test_v6_0038_preserves_arrival_by_and_afternoon_without_inventing_duration(
         _persist(store, message)
         games = []
         for start, hours in (("12:30", 2), ("15:00", 4)):
-            game, _ = store.create_game(conversation_id=start, organizer_id=start, organizer_name="桌主",
-                known_players=[{"customer_id": start}], trace_id=start,
-                requirement=terms | {"planned_start_at": f"2026-11-26T{start}:00+08:00", "duration_hours": hours})
+            game, _ = store.create_game(conversation_id=start, trace_id=start, requirement=terms | {"planned_start_at": f"2026-11-26T{start}:00+08:00", "duration_hours": hours}, known_players=[{"display_name": "桌主", "customer_id": start}], registered_by_customer_id=start)
             games.append(game.game_id)
 
         filters = cap if hard_cap else {}
@@ -1931,8 +1884,7 @@ def test_v6_0038_preserves_arrival_by_and_afternoon_without_inventing_duration(
         assert not wrong_point.called and "按核实的时段" in wrong_point.error
 
         for step, opening in enumerate(({"start_time_kind": "asap_when_full"}, {"planned_start_at": arrival}), 5):
-            denied = submit(ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                                                       "requirement": terms | filters | opening}), step)
+            denied = submit(ToolCall("create_game", {"requirement": terms | filters | opening, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}), step)
             assert not denied.called and not denied.allowed
             evidence = denied.result["table_availability_evidence"]
             assert evidence["arrival_by_at"] == arrival and evidence["opening_window"] == afternoon
@@ -1988,8 +1940,7 @@ def test_rolling_0146_verified_clocks_replace_only_unsupported_earlier_read_dura
             return result
 
         def create(patch, call_id):
-            return submit(ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                                                   "requirement": terms | patch}, call_id=call_id))
+            return submit(ToolCall("create_game", {"requirement": terms | patch, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, call_id=call_id))
 
         stale_read = submit(ToolCall("search_current_games", {"lookup_scope": "personal",
             "requirement": terms | {"duration_hours": 2.8333}}, call_id="c1"))
@@ -2046,8 +1997,7 @@ def test_explicit_archived_control_retries_with_verified_cap_and_persists_same_s
         _persist(store, message)
 
         def submit(terms, step):
-            call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                                           "requirement": terms})
+            call = ToolCall("create_game", {"requirement": terms, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
             action = AgentAction(goal="照已核实的开场组一桌", objective_status="needs_tool", reasoning_summary="组桌",
                                  tool_calls=[call])
             return service.execute_tool_calls(action, message=message, trace_id=message.message_id,
@@ -2321,9 +2271,8 @@ def test_rolling_personal_duration_preference_cannot_become_an_invented_booking_
         _persist(store, message)
         for hours in (4, 4.25):
             host = f"host-{hours}"
-            game, _ = store.create_game(conversation_id=host, organizer_id=host, organizer_name="桌主", trace_id=host,
-                known_players=[{"customer_id": host}], requirement={"stake": 2, "smoke_preference": "no_smoking",
-                    "planned_start_at": "2026-11-25T19:30:00+08:00", "duration_hours": hours})
+            game, _ = store.create_game(conversation_id=host, trace_id=host, requirement={"stake": 2, "smoke_preference": "no_smoking",
+                    "planned_start_at": "2026-11-25T19:30:00+08:00", "duration_hours": hours}, known_players=[{"display_name": "桌主", "customer_id": host}], registered_by_customer_id=host)
             games[hours] = game.game_id
         requirement = {"stake_range": stakes, "smoke_preference": "no_smoking", "start_time_range": {
             "start_at": "2026-11-25T19:09:00+08:00", "end_at": "2026-11-25T23:59:59+08:00",
@@ -2362,9 +2311,8 @@ def test_rolling_latest_arrival_does_not_exclude_the_live_earlier_table(tmp_path
         _persist(store, message)
         games = {}
         for starts in ("19:45", "20:15"):
-            game, _ = store.create_game(conversation_id=starts, organizer_id=starts, organizer_name="桌主", trace_id=starts,
-                known_players=[{"customer_id": starts}], requirement={"game_type": "hangzhou_mahjong", "stake": 1,
-                    "planned_start_at": f"2026-11-25T{starts}:00+08:00"})
+            game, _ = store.create_game(conversation_id=starts, trace_id=starts, requirement={"game_type": "hangzhou_mahjong", "stake": 1,
+                    "planned_start_at": f"2026-11-25T{starts}:00+08:00"}, known_players=[{"display_name": "桌主", "customer_id": starts}], registered_by_customer_id=starts)
             games[starts] = game.game_id
         requirement = {"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "any",
                        "requesting_party": {"seat_count": 1}}
@@ -2404,9 +2352,8 @@ def test_evening_arrival_without_clock_recovers_v8_hard_departure_and_actual_loo
         _persist(store, message)
         games = []
         for label, duration in (("fits", 2.5), ("too_late", 3)):
-            game, _ = store.create_game(conversation_id=label, organizer_id=label, organizer_name="桌主", trace_id=label,
-                known_players=[], requirement={"game_type": "red_center_mahjong", "stake": 2,
-                    "planned_start_at": "2026-11-26T19:00:00+08:00", "duration_hours": duration})
+            game, _ = store.create_game(conversation_id=label, trace_id=label, requirement={"game_type": "red_center_mahjong", "stake": 2,
+                    "planned_start_at": "2026-11-26T19:00:00+08:00", "duration_hours": duration}, known_players=[{"customer_id": label, "display_name": "桌主"}], registered_by_customer_id=label)
             games.append(game.game_id)
         terms = {"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
                  "max_duration_hours": 5, "requesting_party": {"seat_count": 1}}
@@ -2421,8 +2368,7 @@ def test_evening_arrival_without_clock_recovers_v8_hard_departure_and_actual_loo
         assert not overrode_hours.called and "max_duration_hours" in overrode_hours.error
         actual = _execute_scope_search(service, message, terms | {"must_end_by": deadline}, step=3)
         create = AgentAction("尝试人齐开", "needs_tool", "待组桌", tool_calls=[
-            ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客",
-                                     "requirement": {**terms, "start_time_kind": "asap_when_full"}}),
+            ToolCall("create_game", {"requirement": {**terms, "start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}),
         ])
         rejected, = service.execute_tool_calls(create, message=message, trace_id=message.message_id,
             previous_step_tool_results=[], step_index=4, run_id="v8-hard-departure",
@@ -2520,9 +2466,8 @@ def test_rolling_evening_scope_preserves_unique_hard_departure_and_real_conflict
         _persist(store, message)
         games = {}
         for starts, duration in (("18:30", 3), ("20:00", 2)):
-            game, _ = store.create_game(conversation_id=starts, organizer_id=starts, organizer_name="桌主", trace_id=starts,
-                known_players=[{"customer_id": starts}], requirement={"game_type": "red_center_mahjong", "stake": 1,
-                    "planned_start_at": f"2026-11-26T{starts}:00+08:00", "duration_hours": duration})
+            game, _ = store.create_game(conversation_id=starts, trace_id=starts, requirement={"game_type": "red_center_mahjong", "stake": 1,
+                    "planned_start_at": f"2026-11-26T{starts}:00+08:00", "duration_hours": duration}, known_players=[{"display_name": "桌主", "customer_id": starts}], registered_by_customer_id=starts)
             games[starts] = game.game_id
         opening = {"start_at": "2026-11-26T18:00:00+08:00", "end_at": "2026-11-27T06:00:00+08:00"}
         requirement = {"game_type": "red_center_mahjong", "start_time_range": opening}
@@ -2578,10 +2523,8 @@ def test_current_deadline_daypart_is_independent_of_the_exact_opening_and_prior_
         _persist(store, message)
         before = []
         for actor, duration in (("short", 3), ("long", 5)):
-            game, _ = store.create_game(conversation_id=actor, organizer_id=actor, organizer_name="顾客",
-                requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
-                             "planned_start_at": "2026-11-26T19:00:00+08:00", "duration_hours": duration},
-                known_players=[], trace_id=actor)
+            game, _ = store.create_game(conversation_id=actor, requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+                             "planned_start_at": "2026-11-26T19:00:00+08:00", "duration_hours": duration}, trace_id=actor, known_players=[{"customer_id": actor, "display_name": "顾客"}], registered_by_customer_id=actor)
             before.append(game)
         window = {"start_at": "2026-11-26T19:00:00+08:00", "end_at": "2026-11-26T19:00:00+08:00"}
         params = {"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "no_smoking", "start_time_range": window}
@@ -2638,8 +2581,7 @@ def test_opening_interval_preserves_read_and_requires_separate_authority_for_fix
         reading_window = fixed_window if explicit_point else bounds
         lookup = _execute_scope_search(service, message, terms | {"start_time_range": reading_window}, step=1)
         assert lookup.called and lookup.allowed and lookup.result["requirement"]["start_time_range"] == reading_window
-        call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-            "requirement": terms | {"planned_start_at": point, "start_time_kind": "scheduled"}})
+        call = ToolCall("create_game", {"requirement": terms | {"planned_start_at": point, "start_time_kind": "scheduled"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
         created = service.execute_tool_calls(
             AgentAction(goal="组织同一桌", objective_status="needs_tool", reasoning_summary="核对开场并组局", tool_calls=[call]),
             message=message, trace_id=message.message_id, previous_step_tool_results=[lookup], step_index=2,
@@ -2716,8 +2658,7 @@ def test_rolling_0437_keeps_future_named_opening_and_uses_real_write_permission(
         _persist(store, message)
 
         def create(step, schedule):
-            call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                                            "requirement": {**terms, **schedule}})
+            call = ToolCall("create_game", {"requirement": {**terms, **schedule}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
             return service.execute_tool_calls(
                 AgentAction(goal="组桌", objective_status="needs_tool", reasoning_summary="核对开场", tool_calls=[call]),
                 message=message, trace_id=message.message_id, previous_step_tool_results=[], step_index=step,
@@ -2765,9 +2706,8 @@ def test_named_future_opening_unverified_cannot_use_quiet_asap_default(review_ou
     )
     review = ReviewClient([] if ordinary else [response])
     service = ToolExecutionService(store, ToolGateway(store), InMemoryTraceRecorder(), table_availability_client=review)
-    call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-        "requirement": {"game_type": "hangzhou_mahjong", "stake_range": {"min": 1, "max": 3},
-                        "smoke_preference": "no_smoking", "start_time_kind": "asap_when_full"}})
+    call = ToolCall("create_game", {"requirement": {"game_type": "hangzhou_mahjong", "stake_range": {"min": 1, "max": 3},
+                        "smoke_preference": "no_smoking", "start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
     with using_clock(lambda: sent):
         _activate(store, started=sent)
         _persist(store, message)
@@ -2809,6 +2749,9 @@ def test_named_future_opening_keeps_late_same_origin_date_anchor():
     ("红中一点底，下午两点半到，四点开", ["两点半", "四点"]),
     ("下午一点底注一块", ["一点"]),
     ("川麻一点的小局", ["一点"]),
+    ("老板，帮我约一桌今晚9点1块无烟杭麻4小时，就我一个人", ["9点"]),
+    ("今晚9点10块无烟杭麻", ["9点"]),
+    ("今晚9点5分1块无烟杭麻", ["9点5分"]),
 ])
 def test_stake_units_preserve_only_actual_or_still_ambiguous_clock_candidates(text, observed):
     """带底注单位的点数不占用参考编号，普通钟点与含糊表达仍给模型核对。"""
@@ -2840,10 +2783,8 @@ def test_rolling_0038_stake_only_message_does_not_lock_broad_search_to_one_ocloc
         _persist(store, message)
         games = []
         for opening in ("14:00", "16:00"):
-            game, _ = store.create_game(conversation_id=opening, organizer_id=opening, organizer_name="桌主",
-                trace_id=opening, known_players=[{"customer_id": opening}],
-                requirement={"game_type": "hangzhou_mahjong", "stake": 1,
-                             "planned_start_at": f"2026-11-26T{opening}:00+08:00"})
+            game, _ = store.create_game(conversation_id=opening, trace_id=opening, requirement={"game_type": "hangzhou_mahjong", "stake": 1,
+                             "planned_start_at": f"2026-11-26T{opening}:00+08:00"}, known_players=[{"display_name": "桌主", "customer_id": opening}], registered_by_customer_id=opening)
             games.append(game.game_id)
         lookup = _execute_scope_search(
             service, message, {"game_type": "hangzhou_mahjong", "stake": 1, "start_time_range": span}, step=1,
@@ -2887,8 +2828,7 @@ def test_same_game_opening_confirmation_carries_prior_flexible_departure_into_re
                        "smoke_preference": "no_smoking", "planned_start_at": opening, "start_time_kind": "scheduled"}
 
         def execute(step, **updates):
-            call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                                            "requirement": {**requirement, **updates}})
+            call = ToolCall("create_game", {"requirement": {**requirement, **updates}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
             action = AgentAction(goal="按确认开场组织同一桌", objective_status="needs_tool", reasoning_summary="已选开场",
                                  tool_calls=[call])
             return service.execute_tool_calls(action, message=current, trace_id=current.message_id, step_index=step,
@@ -2961,10 +2901,9 @@ def test_clockless_creation_continuation_only_reuses_matching_personal_end(tmp_p
             if case == "different_task":
                 _activate(store, started=sent, reset=True)
             _persist(store, current)
-            call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                "requirement": {"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
+            call = ToolCall("create_game", {"requirement": {"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
                                 "smoke_preference": "any", "planned_start_at": proposed_opening,
-                                "start_time_kind": "scheduled"}})
+                                "start_time_kind": "scheduled"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
             action = AgentAction(goal="登记顾客明确委托的待组桌", objective_status="needs_tool",
                                  reasoning_summary="玩法已明确", tool_calls=[call])
             result, = service.execute_tool_calls(action, message=current, trace_id="prior-end-continuation",
@@ -3047,8 +2986,7 @@ def test_clockless_creation_retains_selected_table_end(tmp_path, backend, propos
                 reads.append(read)
             if proposed_duration is not None:
                 terms["duration_hours"] = proposed_duration
-            call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客",
-                                           "known_players": [], "requirement": terms})
+            call = ToolCall("create_game", {"requirement": terms, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
             action = AgentAction("登记待组桌", "needs_tool", "", tool_calls=[call])
             result, = service.execute_tool_calls(action, message=current, trace_id="table-end",
                 step_index=len(reads) + 1, previous_step_tool_results=reads, run_id="table-end",
@@ -3145,8 +3083,7 @@ def test_rev10_0146_current_flexible_end_is_visible_to_owner_reply_without_promi
     with using_clock(lambda: lookup_at):
         _activate(store, started=lookup_at)
         _persist(store, lookup)
-        other, _ = store.create_game(conversation_id="other", organizer_id="another-host", organizer_name="牌友",
-            trace_id="other-type", known_players=[], requirement={"game_type": "hangzhou_mahjong", "stake": 1})
+        other, _ = store.create_game(conversation_id="other", trace_id="other-type", requirement={"game_type": "hangzhou_mahjong", "stake": 1}, known_players=[{"customer_id": "another-host", "display_name": "牌友"}], registered_by_customer_id="another-host")
         rejected = submit(lookup, "search_current_games", {"lookup_scope": "personal",
             "requirement": terms | {"must_end_by": cutoff}}, 1)
         assert not rejected.called and not rejected.allowed
@@ -3161,8 +3098,7 @@ def test_rev10_0146_current_flexible_end_is_visible_to_owner_reply_without_promi
 
     with using_clock(lambda: create_at):
         _persist(store, create)
-        args = {"organizer_id": "guest", "organizer_name": "顾客",
-                "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}
+        args = {"known_players": [{"customer_id": "guest", "display_name": "顾客"}]}
         creating = terms | {"start_time_kind": "asap_when_full"}
         for index, unsupported in enumerate(({"must_end_by": cutoff}, {"max_duration_hours": 3}, {"duration_hours": 3}), 1):
             denied = submit(create, "create_game", args | {"requirement": creating | unsupported}, index)
@@ -3314,9 +3250,7 @@ def test_current_flexible_end_projection_preserves_verified_agreed_duration(tmp_
                                    creation_authorization_client=creation)
     requirement = {"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
                    "start_time_kind": "scheduled", "planned_start_at": opening, "duration_hours": 2}
-    action = AgentAction("按顾客约定登记", "needs_tool", "保留约定时长", tool_calls=[ToolCall("create_game", {
-        "organizer_id": "guest", "organizer_name": "顾客", "known_players": [], "requirement": requirement,
-    })])
+    action = AgentAction("按顾客约定登记", "needs_tool", "保留约定时长", tool_calls=[ToolCall("create_game", {"requirement": requirement, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})])
     with using_clock(lambda: at):
         _activate(store, started=at)
         _persist(store, message)
@@ -3424,10 +3358,8 @@ def test_evening_arrival_can_disambiguate_same_date_departure_without_selecting_
         _persist(store, message)
         games = {}
         for start, duration in (("18:00", 3), ("19:00", 3), ("20:00", 3)):
-            game, _ = store.create_game(conversation_id=start, organizer_id=start, organizer_name="桌主",
-                trace_id=start, known_players=[{"customer_id": start}],
-                requirement={"game_type": "sichuan_mahjong", "stake": 2, "smoke_preference": "no_smoking",
-                             "planned_start_at": f"2026-11-26T{start}:00+08:00", "duration_hours": duration})
+            game, _ = store.create_game(conversation_id=start, trace_id=start, requirement={"game_type": "sichuan_mahjong", "stake": 2, "smoke_preference": "no_smoking",
+                             "planned_start_at": f"2026-11-26T{start}:00+08:00", "duration_hours": duration}, known_players=[{"display_name": "桌主", "customer_id": start}], registered_by_customer_id=start)
             games[start] = game.game_id
         floor, deadline = "2026-11-26T18:30:00+08:00", "2026-11-26T22:00:00+08:00"
         requirement = {"game_type": "sichuan_mahjong", "stake_range": stakes, "smoke_preference": "no_smoking",
@@ -3528,10 +3460,9 @@ def test_personal_evening_request_can_read_matching_stock_after_midnight(text, r
         _persist(store, message)
         games = {}
         for host, starts in (("night", "2026-11-26T20:00:00+08:00"), ("after-midnight", "2026-11-27T00:30:00+08:00")):
-            game, _ = store.create_game(conversation_id=host, organizer_id=host, organizer_name="桌主",
-                known_players=[{"customer_id": host}], trace_id=host, requirement={
+            game, _ = store.create_game(conversation_id=host, trace_id=host, requirement={
                     "game_type": game_type, "stake": stakes["max"], "planned_start_at": starts,
-                })
+                }, known_players=[{"display_name": "桌主", "customer_id": host}], registered_by_customer_id=host)
             games[host] = game.game_id
 
         def query(end, step):
@@ -3576,10 +3507,9 @@ def test_han_minutes_keep_the_exact_arrival_lookup_boundary(backend, tmp_path):
         _persist(store, message)
         for opening in ("19:40", "19:45"):
             host = f"host-{opening}"
-            games[opening], _ = store.create_game(conversation_id=host, organizer_id=host, organizer_name="桌主",
-                known_players=[{"customer_id": host}], trace_id=host, requirement={
+            games[opening], _ = store.create_game(conversation_id=host, trace_id=host, requirement={
                     "smoke_preference": "no_smoking", "stake": "1", "planned_start_at": f"2026-11-26T{opening}:00+08:00",
-                })
+                }, known_players=[{"display_name": "桌主", "customer_id": host}], registered_by_customer_id=host)
 
         def submit(tool, step):
             action = AgentAction(goal="帮顾客找一桌能赶上的无烟桌", objective_status="needs_tool", reasoning_summary="核对条件",
@@ -3596,9 +3526,8 @@ def test_han_minutes_keep_the_exact_arrival_lookup_boundary(backend, tmp_path):
         wrong = submit(query("19:00"), 1)
         assert not wrong.allowed and not wrong.called and "19:41:00+08:00" in wrong.error
         result = submit(query("19:41"), 2)
-        too_early = submit(ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-            "requirement": {"start_time_kind": "asap_when_full", "smoke_preference": "no_smoking", "stake": "1",
-                            "extra_constraints": ["19:41 到"]}}), 3)
+        too_early = submit(ToolCall("create_game", {"requirement": {"start_time_kind": "asap_when_full", "smoke_preference": "no_smoking", "stake": "1",
+                            "extra_constraints": ["19:41 到"]}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}), 3)
         assert not too_early.called and not too_early.allowed and "人齐开" in too_early.error
         assert too_early.result["table_availability_evidence"]["arrival_lookup_floor_at"] == "2026-11-26T19:41:00+08:00"
 
@@ -3647,9 +3576,8 @@ def test_personal_approximate_opening_reads_actual_band_without_selecting_a_star
         for opening, hours in (("20:15", 2), ("20:35", 3), ("20:55", 2), ("21:00", 3), ("21:08", 3),
                                ("21:10", 4), ("21:25", 2), ("22:00", 2)):
             host = f"around-{opening}"
-            game, _ = store.create_game(conversation_id=host, organizer_id=host, organizer_name=host,
-                known_players=[{"customer_id": host}], requirement={**condition, "stake": "2", "duration_hours": hours,
-                    "planned_start_at": f"2026-11-25T{opening}:00+08:00"}, trace_id=host)
+            game, _ = store.create_game(conversation_id=host, requirement={**condition, "stake": "2", "duration_hours": hours,
+                    "planned_start_at": f"2026-11-25T{opening}:00+08:00"}, trace_id=host, known_players=[{"display_name": host, "customer_id": host}], registered_by_customer_id=host)
             games[opening] = game.game_id
 
         assert "最多可打时长" in read(actual_range, 1, cap=None).error
@@ -3680,9 +3608,8 @@ def test_personal_approximate_opening_reads_actual_band_without_selecting_a_star
             assert "范围保持" in read({"start_at": "2026-11-25T20:30:00+08:00",
                                       "end_at": "2026-11-26T07:00:00+08:00"}, 6).error
             for step, opening in enumerate(({"planned_start_at": center}, {"start_time_kind": "asap_when_full"}), 7):
-                create = submit("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                    "requirement": {**condition, "stake_range": {"min": 2, "max": 3}, "max_duration_hours": 3,
-                                    **opening}}, step)
+                create = submit("create_game", {"requirement": {**condition, "stake_range": {"min": 2, "max": 3}, "max_duration_hours": 3,
+                                    **opening}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, step)
                 assert not create.allowed and not create.called and "近似开场" in create.error
                 assert create.result["table_availability_evidence"]["opening_window"] is None
         else:
@@ -3707,9 +3634,8 @@ def test_only_off_center_inventory_is_a_timing_decision_in_review_and_offer(hour
     timing = {"nearby_opening_search": {"center_at": "2026-11-25T21:00:00+08:00",
         "period_start_at": "2026-11-25T18:00:00+08:00", "period_end_at": "2026-11-26T05:59:59.999999+08:00"}}
     with using_clock(lambda: at):
-        game, _ = store.create_game(conversation_id="host", organizer_id="host", organizer_name="桌主",
-            known_players=[{"customer_id": "host"}], trace_id="table", requirement={**requirements,
-                "planned_start_at": opening, **({"duration_hours": hours} if hours is not None else {})})
+        game, _ = store.create_game(conversation_id="host", trace_id="table", requirement={**requirements,
+                "planned_start_at": opening, **({"duration_hours": hours} if hours is not None else {})}, known_players=[{"display_name": "桌主", "customer_id": "host"}], registered_by_customer_id="host")
         call = ToolCall("search_current_games", {"lookup_scope": "personal", "include_nearby": False,
             "requirement": {**requirements, "max_duration_hours": 3, "start_time_range": {
                 "start_at": "2026-11-25T20:30:00+08:00", "end_at": "2026-11-25T21:30:00+08:00",
@@ -3775,8 +3701,7 @@ def test_v5_room_window_does_not_become_a_customer_agreed_duration(tmp_path, cas
             run_version=store.conversation_version(host.conversation_id)).tool_results[0]
 
     def create(extra, step, previous):
-        return submit(ToolCall("create_game", {"organizer_id": host.sender_id, "organizer_name": host.sender_name,
-                       "known_players": [], "requirement": terms | extra}, call_id=f"write-{step}"), step, previous)
+        return submit(ToolCall("create_game", {"requirement": terms | extra, "known_players": [{"customer_id": host.sender_id, "display_name": host.sender_name}]}, call_id=f"write-{step}"), step, previous)
 
     with using_clock(lambda: at):
         store.configure_rooms(["room-a", "room-b", "room-c"])
@@ -3872,9 +3797,7 @@ def test_v6_0178_directional_opening_preserves_a_separate_arrival_by_without_cre
         for opening, known in (("2026-11-26T18:50:00+08:00", []), ("2026-11-26T19:45:00+08:00", []),
                 ("2026-11-26T20:00:00+08:00", [{"customer_id": "one"}, {"customer_id": "two"}]),
                 ("2026-11-27T00:15:00+08:00", [])):
-            game, _ = store.create_game(conversation_id=opening, organizer_id=opening, organizer_name="牌友",
-                requirement=terms | {"planned_start_at": opening, "start_time_kind": "scheduled"},
-                known_players=known, trace_id="seed-" + opening)
+            game, _ = store.create_game(conversation_id=opening, requirement=terms | {"planned_start_at": opening, "start_time_kind": "scheduled"}, trace_id="seed-" + opening, known_players=[{"customer_id": opening, "display_name": "牌友"}, *(known)], registered_by_customer_id=opening)
             games[opening] = game.game_id
 
         rejected = search("20:00", 1)
@@ -3893,8 +3816,7 @@ def test_v6_0178_directional_opening_preserves_a_separate_arrival_by_without_cre
             {"start_time_kind": "scheduled", "planned_start_at": "2026-11-26T19:30:00+08:00"},
             {"start_time_kind": "asap_when_full"},
         ), 3):
-            write = submit(ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客",
-                "requesting_party": party, "requirement": terms | timing, "known_players": []}, call_id=f"write-{step}"), step)
+            write = submit(ToolCall("create_game", {"requesting_party": party, "requirement": terms | timing, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, call_id=f"write-{step}"), step)
             assert not write.called and not write.allowed
             assert "table_availability_evidence" in write.result, write.error
             assert write.result["table_availability_evidence"]["has_fixed_opening_authority"] is False
@@ -3951,9 +3873,7 @@ def test_v5_0405_keeps_approximate_opening_center_and_hard_arrival_floor(tmp_pat
         games = {}
         for index, opening in enumerate((too_early, center, later, overnight)):
             host = f"0405-table-{index}"
-            game, _ = store.create_game(conversation_id=host, organizer_id=host, organizer_name=host,
-                known_players=[{"customer_id": host}], trace_id=host,
-                requirement=terms | {"planned_start_at": opening, "duration_hours": 3})
+            game, _ = store.create_game(conversation_id=host, trace_id=host, requirement=terms | {"planned_start_at": opening, "duration_hours": 3}, known_players=[{"display_name": host, "customer_id": host}], registered_by_customer_id=host)
             games[opening] = game.game_id
 
         end = "2026-11-25T20:05:00+08:00"
@@ -3986,8 +3906,7 @@ def test_v5_0405_keeps_approximate_opening_center_and_hard_arrival_floor(tmp_pat
         else:
             assert not next_morning.called and "23:59:59.999999" in next_morning.error
         for step, opening in enumerate(({"planned_start_at": center}, {"start_time_kind": "asap_when_full"}), 6):
-            create = run_tool("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                "requirement": terms | opening}, step)
+            create = run_tool("create_game", {"requirement": terms | opening, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, step)
             assert not create.called and not create.allowed and "近似开场" in create.error
         assert set(store.games) == set(games.values()) and not store.room_reservations and len(review.calls) == 1
     store._connection.close()
@@ -4014,8 +3933,7 @@ def test_approximate_han_minutes_allow_a_read_without_authorizing_creation():
         _activate(store, started=at)
         _persist(store, message)
         search = submit(ToolCall("search_current_games", {"requirement": {"stake": "1"}, "lookup_scope": "personal"}), 1)
-        create = submit(ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-            "requirement": {"start_time_kind": "asap_when_full", "stake": "1"}}), 2)
+        create = submit(ToolCall("create_game", {"requirement": {"start_time_kind": "asap_when_full", "stake": "1"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}), 2)
 
     assert search.allowed and search.called
     assert not create.allowed and not create.called and "钟点用途尚未核实" in create.error
@@ -4041,13 +3959,8 @@ def test_evening_search_separates_earlier_nearby_and_excludes_explicit_duration_
         _persist(store, message)
         for opening, hours in (("18:00", 2), ("19:08", 2.5), ("19:30", 3), ("19:45", 4), ("20:20", 2)):
             host = f"host-{opening}"
-            game, _ = store.create_game(
-                conversation_id=host, organizer_id=host, organizer_name="桌主",
-                known_players=[{"customer_id": host, "display_name": "桌主"}],
-                requirement={"game_type": "hangzhou_mahjong", "stake_range": stakes,
-                             "planned_start_at": f"2026-11-26T{opening}:00+08:00", "duration_hours": hours},
-                trace_id=host,
-            )
+            game, _ = store.create_game(conversation_id=host, requirement={"game_type": "hangzhou_mahjong", "stake_range": stakes,
+                             "planned_start_at": f"2026-11-26T{opening}:00+08:00", "duration_hours": hours}, trace_id=host, known_players=[{"customer_id": host, "display_name": "桌主"}], registered_by_customer_id=host)
             games[opening] = game.game_id
 
         def query(step, start, **extra):
@@ -4254,10 +4167,8 @@ def test_v7_0103_certified_empty_pool_is_not_evidence_of_an_unexecuted_deadline_
 
     duration_only_terms = {key: value for key, value in terms.items() if key not in {"planned_start_at", "start_time"}}
     with using_clock(lambda: at):
-        late_table, _ = store.create_game(conversation_id="other", organizer_id="host", organizer_name="牌友",
-            requirement={"planned_start_at": "2026-11-25T21:00:00+08:00", "start_time_kind": "scheduled",
-                         "smoke_preference": "no_smoking", "stake": 2, "duration_hours": 3},
-            known_players=[], trace_id="late-table")
+        late_table, _ = store.create_game(conversation_id="other", requirement={"planned_start_at": "2026-11-25T21:00:00+08:00", "start_time_kind": "scheduled",
+                         "smoke_preference": "no_smoking", "stake": 2, "duration_hours": 3}, trace_id="late-table", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         fallback_read = ToolGateway(store).execute(ToolCall("search_current_games", {
             "lookup_scope": "personal", "requirement": {**duration_only_terms, "max_duration_hours": 3.5},
         }), trace_id="late-table", conversation_id=message.conversation_id, sender_id=message.sender_id,
@@ -4311,9 +4222,8 @@ def test_rev12_0038_lookup_repair_carries_two_verified_times_and_blocks_unfixed_
         if include_eligible:
             candidates.append(("eligible", "20:00", 3))
         for team, slot, length in candidates:
-            game, _ = store.create_game(conversation_id=team, organizer_id=team, organizer_name="桌主",
-                trace_id=team, known_players=[], requirement={**terms, "start_time_kind": "scheduled",
-                "planned_start_at": f"2026-11-25T{slot}:00+08:00", "duration_hours": length})
+            game, _ = store.create_game(conversation_id=team, trace_id=team, requirement={**terms, "start_time_kind": "scheduled",
+                "planned_start_at": f"2026-11-25T{slot}:00+08:00", "duration_hours": length}, known_players=[{"customer_id": team, "display_name": "桌主"}], registered_by_customer_id=team)
             available[team] = game.game_id
         missing_end = _execute_scope_search(service, message, terms | {
             "start_time_range": reference["start_time_range"]}, step=1, nearby=True)
@@ -4331,8 +4241,7 @@ def test_rev12_0038_lookup_repair_carries_two_verified_times_and_blocks_unfixed_
         assert [row["game"]["game_id"] for row in permitted.result["matches"]] == (
             [available["eligible"]] if include_eligible else [])
         proposed = AgentAction("按当前委托组桌", "needs_tool", "尝试人齐开", tool_calls=[
-            ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                                     "requirement": {**terms, "start_time_kind": "asap_when_full"}}),
+            ToolCall("create_game", {"requirement": {**terms, "start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}),
         ])
         blocked, = service.execute_tool_calls(proposed, message=message, trace_id=message.message_id,
             previous_step_tool_results=[permitted], step_index=5, run_id="rev12-0038",
@@ -4369,9 +4278,8 @@ def test_rev12_0102_lookup_repair_keeps_all_verified_bounds_and_estimate_alterna
                                     "prior-offer-0102", metadata={"delivery_status": "delivered"})
     with using_clock(lambda: at):
         _persist(store, message)
-        near, _ = store.create_game(conversation_id="adjacent", organizer_id="host", organizer_name="桌主",
-            trace_id="adjacent", known_players=[], requirement=terms | {"start_time_kind": "scheduled",
-                "planned_start_at": "2026-11-26T19:25:00+08:00", "duration_hours": 2})
+        near, _ = store.create_game(conversation_id="adjacent", trace_id="adjacent", requirement=terms | {"start_time_kind": "scheduled",
+                "planned_start_at": "2026-11-26T19:25:00+08:00", "duration_hours": 2}, known_players=[{"customer_id": "host", "display_name": "桌主"}], registered_by_customer_id="host")
         fixed = {"planned_start_at": now_arrival, "start_time": "19:30", "start_time_kind": "scheduled"}
         without_deadline = _execute_scope_search(service, message, terms | fixed | {"max_duration_hours": 2}, step=1, nearby=True)
         without_cap = _execute_scope_search(service, message, terms | fixed | {"must_end_by": cutoff}, step=2)
@@ -4390,8 +4298,7 @@ def test_rev12_0102_lookup_repair_keeps_all_verified_bounds_and_estimate_alterna
         alternative, = with_nearby.result["nearby_options"]
         assert alternative["game"]["game_id"] == near.game_id and alternative["requires_timing_confirmation"]
         create = AgentAction("处理未选开场的新桌", "needs_tool", "以到店估计试开", tool_calls=[
-            ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                                     "requirement": terms | fixed | {"max_duration_hours": 2}}),
+            ToolCall("create_game", {"requirement": terms | fixed | {"max_duration_hours": 2}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}),
         ])
         refused, = service.execute_tool_calls(create, message=message, trace_id=message.message_id,
             previous_step_tool_results=[with_nearby], step_index=6, run_id="rev12-0102",
@@ -4432,15 +4339,12 @@ def test_v8_0402_arrival_and_deadline_feedback_requests_real_opening_without_rep
         return result
 
     def create(requirement, step, **kwargs):
-        return submit("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-                                       "requirement": {**terms, **requirement}}, step, **kwargs)
+        return submit("create_game", {"requirement": {**terms, **requirement}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, step, **kwargs)
 
     with using_clock(lambda: at):
         store.configure_rooms(["东包间", "西包间", "中包间"])
-        earlier, _ = store.create_game(conversation_id="other-table", organizer_id="host", organizer_name="牌友",
-            requirement={**terms, "planned_start_at": "2026-11-25T19:45:00+08:00",
-                         "start_time_kind": "scheduled", "duration_hours": 3},
-            known_players=[], trace_id="earlier-unrelated")
+        earlier, _ = store.create_game(conversation_id="other-table", requirement={**terms, "planned_start_at": "2026-11-25T19:45:00+08:00",
+                         "start_time_kind": "scheduled", "duration_hours": 3}, trace_id="earlier-unrelated", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         _activate(store, started=datetime.fromisoformat(archived["ledger"][0]["sent_at"]))
         for row in archived["ledger"][:4]:
             source_at = datetime.fromisoformat(row["sent_at"])
@@ -4586,9 +4490,8 @@ def test_fixed_opening_choice_depends_on_same_task_delegation_and_reply(
         store.append_assistant_turn("dm", shop_text, "shop-asks-opening", metadata={"delivery_status": "delivered"})
     with using_clock(lambda: at):
         _persist(store, current)
-        call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [],
-            "requirement": {"game_type": "hangzhou_mahjong", "stake": 1, "planned_start_at": opening,
-                            "start_time_kind": "scheduled", "smoke_preference": "no_smoking"}})
+        call = ToolCall("create_game", {"requirement": {"game_type": "hangzhou_mahjong", "stake": 1, "planned_start_at": opening,
+                            "start_time_kind": "scheduled", "smoke_preference": "no_smoking"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
         result, = service.execute_tool_calls(AgentAction("创建待组桌", "needs_tool", "独立核对本人选时", tool_calls=[call]),
             message=current, trace_id=current.message_id, previous_step_tool_results=[], step_index=1, run_id="opening-answer",
             run_version=store.conversation_version("dm")).tool_results
@@ -4637,8 +4540,7 @@ def test_same_task_prior_personal_duration_reaches_new_table_reply_without_chang
                                    table_availability_client=review, creation_authorization_client=creation)
     requirement = {"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
                    "planned_start_at": opening, "start_time_kind": "scheduled", "smoke_preference": "any"}
-    call = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客",
-                                   "known_players": [], "requirement": requirement})
+    call = ToolCall("create_game", {"requirement": requirement, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]})
     action = AgentAction(goal="按开场确认登记同桌", objective_status="needs_tool", reasoning_summary="", tool_calls=[call])
     with using_clock(lambda: now_at):
         _persist(store, current)

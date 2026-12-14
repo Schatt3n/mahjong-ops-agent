@@ -88,11 +88,8 @@ def _ready_asap_game(channel, players):
     store = channel.runtime.store
     host, *guests = players
     with using_clock(lambda: _AT - timedelta(minutes=1)):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host.sender_id),
-                                   organizer_id=host.sender_id, organizer_name=host.name,
-                                   known_players=[], trace_id=f"asap-request:{host.sender_id}",
-                                   requirement={"game_type": "hangzhou_mahjong", "stake": 1,
-                                                "start_time_kind": "asap_when_full", "duration_hours": 4})
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host.sender_id), trace_id=f"asap-request:{host.sender_id}", requirement={"game_type": "hangzhou_mahjong", "stake": 1,
+                                                "start_time_kind": "asap_when_full", "duration_hours": 4}, known_players=[{"customer_id": host.sender_id, "display_name": host.name}], registered_by_customer_id=host.sender_id)
         for person in guests:
             store.join_game(game_id=game.game_id, customer_id=person.sender_id, display_name=person.name,
                             trace_id=f"join:{person.sender_id}")

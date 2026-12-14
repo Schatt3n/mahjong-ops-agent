@@ -21,20 +21,13 @@ from mahjong_agent_runtime.coordination import default_coordination_manager
 
 
 def _create_game(store, *, conversation_id: str = "conversation_a", organizer_id: str = "customer_a", seats: int = 1):
-    return store.create_game(
-        conversation_id=conversation_id,
-        organizer_id=organizer_id,
-        organizer_name=organizer_id,
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "known_player_count": seats},
-        known_players=[
+    return store.create_game(conversation_id=conversation_id, requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "known_player_count": seats}, trace_id=f"trace_{conversation_id}", known_players=[
             {
                 "customer_id": organizer_id,
                 "display_name": organizer_id,
                 "seat_count": seats,
             }
-        ],
-        trace_id=f"trace_{conversation_id}",
-    )
+        ], registered_by_customer_id=organizer_id)
 
 
 def test_context_does_not_preload_other_conversation_private_state() -> None:
@@ -114,21 +107,14 @@ def test_private_conversation_is_isolated_while_relationship_constraint_stays_in
             notes=f"{private_canary}；{private_reason}",
         )
     )
-    game, _ = store.create_game(
-        conversation_id="wechaty:contact:customer_b",
-        organizer_id="customer_b",
-        organizer_name="B",
-        requirement={
+    game, _ = store.create_game(conversation_id="wechaty:contact:customer_b", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "start_time_kind": "asap_when_full",
             "known_player_count": 1,
             "needed_seats": 3,
             "user_visible_summary": "0.5 人齐开",
-        },
-        known_players=[{"customer_id": "customer_b", "display_name": "B", "seat_count": 1}],
-        trace_id="trace_b_game",
-    )
+        }, trace_id="trace_b_game", known_players=[{"customer_id": "customer_b", "display_name": "B", "seat_count": 1}], registered_by_customer_id="customer_b")
     drafts, _ = store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[{"customer_id": "customer_a", "display_name": "A", "message_text": "0.5 人齐开，打吗？"}],
@@ -207,19 +193,12 @@ def test_expired_game_rejects_new_invitation_drafts(kind: str, tmp_path) -> None
 
     store = InMemoryAgentStore() if kind == "memory" else SQLiteAgentStore(tmp_path / "expired_invite.sqlite3")
     expired_start = dt.datetime.now().astimezone() - dt.timedelta(hours=8)
-    game, _ = store.create_game(
-        conversation_id="expired_conversation",
-        organizer_id="customer_a",
-        organizer_name="customer_a",
-        requirement={
+    game, _ = store.create_game(conversation_id="expired_conversation", requirement={
             "game_type": "hangzhou_mahjong",
             "start_time_kind": "scheduled",
             "start_at": expired_start.isoformat(),
             "duration_hours": 4,
-        },
-        known_players=[{"customer_id": "customer_a", "display_name": "customer_a"}],
-        trace_id="trace_expired_game",
-    )
+        }, trace_id="trace_expired_game", known_players=[{"customer_id": "customer_a", "display_name": "customer_a"}], registered_by_customer_id="customer_a")
 
     with pytest.raises(ValueError, match="does not accept invitations"):
         store.create_invite_drafts(
@@ -276,7 +255,7 @@ def test_same_terms_decline_excludes_candidate_from_search_and_new_drafts(kind, 
                 "game_id": game.game_id, "requirement": {"game_type": "hangzhou_mahjong"}, "limit": 1,
             }),
             trace_id=f"search_{phase}", step_index=1, conversation_id=game.conversation_id,
-            sender_id=game.organizer_id, sender_name=game.organizer_name,
+            sender_id=game.primary_participant().customer_id, sender_name=game.primary_participant().display_name,
         )
         assert result.called and result.allowed, result.error
         return result
@@ -348,13 +327,13 @@ def test_group_departure_blocks_same_table_reinvites_until_confirmed_rejoin(kind
         result = ToolGateway(store).execute(
             ToolCall("search_customers", {"game_id": table.game_id, "requirement": {"game_type": "hangzhou_mahjong"}}),
             trace_id=f"check_group_departure_search_{phase}", step_index=1, conversation_id=table.conversation_id,
-            sender_id=table.organizer_id, sender_name=table.organizer_name,
+            sender_id=table.primary_participant().customer_id, sender_name=table.primary_participant().display_name,
         )
         assert result.called and result.allowed, result.error
         return seats, {row["customer"]["customer_id"] for row in result.result["candidates"]}
 
     assert seats_and_candidates(game, "after_departure") == (
-        {game.organizer_id: ("joined", "requester"), "guest": ("declined", "table_group_departure")},
+        {game.primary_participant().customer_id: ("joined", "requester"), "guest": ("declined", "table_group_departure")},
         {"replacement"},
     )
     assert "guest" in seats_and_candidates(other, "other_table")[1]
@@ -446,12 +425,7 @@ def test_tool_gateway_binds_write_subject_to_authenticated_sender() -> None:
     result = gateway.execute(
         ToolCall(
             name="create_game",
-            arguments={
-                "organizer_id": "another_customer",
-                "organizer_name": "其他人",
-                "requirement": {"game_type": "hangzhou_mahjong"},
-                "known_players": [{"customer_id": "another_customer", "display_name": "其他人"}],
-            },
+            arguments={"requirement": {"game_type": "hangzhou_mahjong"}, "known_players": [{"customer_id": "another_customer", "display_name": "其他人"}]},
             reason="attempt cross-customer write",
         ),
         trace_id="trace_subject_auth",

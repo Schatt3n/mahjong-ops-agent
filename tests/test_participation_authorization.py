@@ -44,8 +44,7 @@ def test_unknown_table_duration_preflight_protects_real_seat_write(tmp_path, mon
             requirement.update(stake="1", planned_start_at="2026-11-25T20:45:00+08:00")
         if mode == "known_duration":
             requirement["duration_hours"] = 2
-        game, _ = store.create_game(conversation_id="guest-thread", organizer_id="host", organizer_name="发起人",
-            requirement=requirement, known_players=[{"customer_id": "host", "display_name": "发起人"}], trace_id="seed")
+        game, _ = store.create_game(conversation_id="guest-thread", requirement=requirement, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "发起人"}], registered_by_customer_id="host")
         TaskContextManager(store).prepare(UserMessage(conversation_id="guest-thread", sender_id="guest",
             sender_name="顾客", text="晚上有杭麻吗？", message_id="prior", sent_at=AT), trace_id="prepare")
         reference = None
@@ -261,9 +260,7 @@ def test_v8_direct_booking_after_tentative_reply_keeps_exact_authorization_evide
     table_conditions = {"game_type": "hangzhou_mahjong", "stake_range": {"min": 1, "max": 3}, "smoke_preference": "no_smoking",
                         "planned_start_at": "2026-11-26T19:30:00+08:00"}
     with using_clock(lambda: sent_at):
-        game, _ = store.create_game(conversation_id="host-thread", organizer_id="host", organizer_name="发起人",
-            requirement={**table_conditions, "max_duration_hours": 2.5},
-            known_players=[{"customer_id": "host", "display_name": "发起人"}], trace_id="seed")
+        game, _ = store.create_game(conversation_id="host-thread", requirement={**table_conditions, "max_duration_hours": 2.5}, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "发起人"}], registered_by_customer_id="host")
         lookup = StaticAgentClient([action_json(objective_status="needs_tool", tool_calls=[{
             "name": "search_current_games", "arguments": {"lookup_scope": "specific_table", "requirement": table_conditions},
             "reason": "先查顾客所指的原桌",
@@ -338,9 +335,7 @@ def test_real_0103_hard_play_cutoff_requires_matching_agreed_table_end(
     terms = {"game_type": "sichuan_mahjong", "smoke_preference": "no_smoking",
              "stake_range": {"min": 0.5, "max": 1}, "planned_start_at": "2026-11-26T19:30:00+08:00"}
     with using_clock(lambda: prior_at):
-        game, _ = store.create_game(conversation_id="host-thread", organizer_id="host", organizer_name="发起人",
-            requirement=terms | extra_requirement, known_players=[{"customer_id": "other", "display_name": "牌友"}],
-            trace_id="seed")
+        game, _ = store.create_game(conversation_id="host-thread", requirement=terms | extra_requirement, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "发起人"}, *([{"customer_id": "other", "display_name": "牌友"}])], registered_by_customer_id="host")
         if "max_duration_hours" not in extra_requirement and "duration_hours" not in extra_requirement:
             assert game.planned_end_at.isoformat() == "2026-11-26T23:30:00+08:00"
         lookup_planner = StaticAgentClient([action_json(objective_status="needs_tool", tool_calls=[{
@@ -442,9 +437,7 @@ def test_legacy_customer_deadline_uses_original_trace_without_inventing_a_messag
     """旧会话缺少平台消息编号时，仍可凭原始轮次来源保留顾客条件。"""
     store = InMemoryAgentStore()
     with using_clock(lambda: AT):
-        game, _ = store.create_game(conversation_id="host-thread", organizer_id="host", organizer_name="店家",
-            requirement={"game_type": "sichuan_mahjong", "planned_start_at": "2026-11-25T20:45:00+08:00"},
-            known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id="host-thread", requirement={"game_type": "sichuan_mahjong", "planned_start_at": "2026-11-25T20:45:00+08:00"}, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "店家"}], registered_by_customer_id="host")
         store.append_turn("guest-thread", ConversationTurn(
             ConversationRole.USER, "我最多打到22点", "legacy-trace", sender_id="guest",
         ))
@@ -510,20 +503,12 @@ def test_independent_authorization_clients_disable_retry_time_splitting():
             activity_at=AT, started_at=AT, reason="test", force_new=False, archive_previous=False,
         )
         store.accept_user_input(message, trace_id=message.message_id, message_key=message_idempotency_key(message))
-        game, _ = store.create_game(
-            conversation_id="host-thread", organizer_id="host", organizer_name="发起人",
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1元", "smoke_preference": "no_smoking"},
-            known_players=[{"customer_id": "host", "display_name": "发起人"}], trace_id="seed",
-        )
+        game, _ = store.create_game(conversation_id="host-thread", requirement={"game_type": "hangzhou_mahjong", "stake": "1元", "smoke_preference": "no_smoking"}, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "发起人"}], registered_by_customer_id="host")
         check_table_availability(
             store, client, message, trace_id="t1", step_index=0, timeout_seconds=20.0,
             trace_recorder=trace,
         )
-        call = ToolCall(name="create_game", arguments={
-            "organizer_id": "guest", "organizer_name": "顾客",
-            "requirement": {"game_type": "hangzhou_mahjong", "stake": "1元", "smoke_preference": "no_smoking"},
-            "known_players": [{"customer_id": "guest", "display_name": "顾客"}],
-        }, reason="登记待组局")
+        call = ToolCall(name="create_game", arguments={"requirement": {"game_type": "hangzhou_mahjong", "stake": "1元", "smoke_preference": "no_smoking"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, reason="登记待组局")
         check_creation_authorization(
             store, client, call, message, trace_id="t2", step_index=0, timeout_seconds=45.0, trace_recorder=trace,
         )

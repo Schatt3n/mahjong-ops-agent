@@ -51,8 +51,7 @@ def test_public_quote_of_delivered_owner_table_reply_uses_current_same_table(tmp
     channel = SandboxChannel(runtime, room_id=room, archive_path=tmp_path / "chat.sqlite3", identities=people)
     terms = {"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "asap_when_full"}
     with using_clock(lambda: AT - timedelta(minutes=2)):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), organizer_id="host",
-            organizer_name=people["host"], requirement=terms, known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), requirement=terms, trace_id="seed", known_players=[{"customer_id": "host", "display_name": people["host"]}], registered_by_customer_id="host")
         store.ensure_game_board_arrangement(game.game_id, trace_id="arrange-board")
     board = channel.publish_board(trace_id="board", sent_at=AT - timedelta(seconds=30))
     board_item, = board["archive_outputs"]
@@ -120,8 +119,7 @@ def test_public_named_table_claim_needs_accurate_seat_count(tmp_path, review_ena
     terms = {"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "scheduled", "planned_start_at": OPENING}
     try:
         with using_clock(lambda: seed):
-            game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), organizer_id="host",
-                organizer_name="测试发局人", requirement=terms, known_players=[], trace_id="seed")
+            game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), requirement=terms, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "测试发局人"}], registered_by_customer_id="host")
             store.ensure_game_board_arrangement(game.game_id, trace_id="arrange-board")
         board = channel.publish_board(trace_id="board", sent_at=AT - timedelta(seconds=30))
         snapshot, = board["snapshots"]

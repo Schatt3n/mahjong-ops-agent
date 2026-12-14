@@ -75,11 +75,8 @@ _CLEAR_REFERENCE_INSTRUCTIONS = (
 def _source(*, ambiguous_reference: bool = False) -> ReplaySource:
     """日常询问使用看板编号，原合成问法保留用于歧义压力测试。"""
     sent_at = datetime(2026, 11, 26, 18, 35, tzinfo=DEFAULT_TZ)
-    game = {
-        "organizer_id": "mixed-board-host",
-        "requirement": {"game_type": "sichuan_mahjong", "stake_range": {"min": 2, "max": 3},
-                        "smoke_preference": "no_smoking", "start_time_kind": "asap_when_full"},
-    }
+    game = {"requirement": {"game_type": "sichuan_mahjong", "stake_range": {"min": 2, "max": 3},
+                        "smoke_preference": "no_smoking", "start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": "mixed-board-host", "display_name": "mixed-board-host"}]}
     if ambiguous_reference:
         case, message_id = _AMBIGUOUS_REFERENCE_CASE, "customer:synthetic-mixed-board"
         text = "刚才群里说一缺的那桌，是川麻吗？另外今晚七点以后有一块底的红中吗？"
@@ -94,13 +91,13 @@ def _source(*, ambiguous_reference: bool = False) -> ReplaySource:
 
 def _seed_board_game(store: SQLiteAgentStore, channel: SandboxChannel, source: ReplaySource) -> str:
     """在正式门店库预置一人局并由建局事务安排看板。"""
-    organizer = source.initial_game["organizer_id"]
+    participant, = source.initial_game["known_players"]
+    host = participant["customer_id"]
     with using_clock(lambda: source.turns[0].sent_at - timedelta(minutes=15)):
         game, _ = store.create_game(
-            conversation_id=channel.private_conversation_id(organizer), organizer_id=organizer,
-            organizer_name=source.identities[organizer], requirement=source.initial_game["requirement"],
-            known_players=[{"customer_id": organizer, "status": "confirmed", "seat_count": 1}],
-            trace_id=f"{source.source_kind}:fixture",
+            conversation_id=channel.private_conversation_id(host), requirement=source.initial_game["requirement"],
+            known_players=[{"customer_id": host, "display_name": source.identities[host], "status": "confirmed", "seat_count": 1}],
+            registered_by_customer_id=host, trace_id=f"{source.source_kind}:fixture",
         )
     return game.game_id
 

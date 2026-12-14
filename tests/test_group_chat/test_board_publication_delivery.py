@@ -56,11 +56,10 @@ def setup_delivery(store, monkeypatch, *, approved=True, requirement_overrides=N
     review = ReviewClient(approved)
     runtime = AgentRuntime(llm_client=review, store=store, reply_self_review_enabled=True)
     store.upsert_group_room_policy(GroupRoomPolicy(room_id="room", merge_window_seconds=30))
-    game, _ = store.create_game(conversation_id="private:requester", organizer_id="requester",
-        organizer_name="PRIVATE_OWNER_CANARY", requirement={"game_type": "hangzhou_mahjong",
+    game, _ = store.create_game(conversation_id="private:requester", requirement={"game_type": "hangzhou_mahjong",
             "stake": "1", "stake_label": "1-256", "cap_score": 256, "smoke_preference": "any",
             "start_time_kind": "asap_when_full", "known_player_count": 1,
-            "private_note": "PRIVATE_NOTE_CANARY", **(requirement_overrides or {})}, known_players=[], trace_id="create")
+            "private_note": "PRIVATE_NOTE_CANARY", **(requirement_overrides or {})}, trace_id="create", known_players=[{"customer_id": "requester", "display_name": "PRIVATE_OWNER_CANARY"}], registered_by_customer_id="requester")
     monkeypatch.setattr(app, "get_runtime", lambda: runtime)
     scheduler = ScheduledAgentTaskScheduler(store=store, handler=app.handle_due_scheduled_agent_task,
         trace_recorder=runtime.trace_recorder, retry_delay_seconds=1)
@@ -302,8 +301,7 @@ def test_startup_group_configuration_supports_first_private_message_and_revokes_
     assert not store.get_group_room_policy("old-room").managed
     assert store.get_group_room_policy("new-room").managed
     assert not store.get_group_room_policy("new-room").outbound_enabled
-    game, _ = store.create_game(conversation_id="private:first", organizer_id="first", organizer_name="客户",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, known_players=[], trace_id="first")
+    game, _ = store.create_game(conversation_id="private:first", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id="first", known_players=[{"customer_id": "first", "display_name": "客户"}], registered_by_customer_id="first")
     assert {link.room_id for link in store.game_conversation_links(game_id=game.game_id)} == {"new-room"}
     assert store.game_board_arrangement(game.game_id)["pending_task_count"] == 1
 
@@ -350,10 +348,9 @@ def test_identical_text_for_different_game_preserves_distinct_number_mapping(sto
     engine = BoardEngine(store=store, messenger=messenger)
     first = engine.publish("room", trace_id="old", publication_id="same-job")
     store.update_game_status(game_id=first_game.game_id, status="cancelled", reason="customer cancelled", trace_id="cancel")
-    second_game, _ = store.create_game(conversation_id="private:replacement", organizer_id="replacement",
-        organizer_name="PRIVATE_REPLACEMENT", requirement={"game_type": "hangzhou_mahjong", "stake": "1",
+    second_game, _ = store.create_game(conversation_id="private:replacement", requirement={"game_type": "hangzhou_mahjong", "stake": "1",
             "stake_label": "1-256", "cap_score": 256, "smoke_preference": "any", "start_time_kind": "asap_when_full",
-            "known_player_count": 1}, known_players=[], trace_id="replace")
+            "known_player_count": 1}, trace_id="replace", known_players=[{"customer_id": "replacement", "display_name": "PRIVATE_REPLACEMENT"}], registered_by_customer_id="replacement")
     second = engine.publish("room", trace_id="new", publication_id="same-job")
     assert first.rendered_text == second.rendered_text
     assert first.snapshot_id != second.snapshot_id and len(messenger.delivered) == 2

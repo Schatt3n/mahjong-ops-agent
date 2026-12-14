@@ -264,7 +264,7 @@ def test_venue_judge_receives_actual_native_claim_and_participation_scope(tmp_pa
     notified = [row for row in chat if row["source_message_id"] == native["message_id"]
                 and row["direction"] == "outbound" and row["sender_id"] == AGENT_ID and row["kind"] == "private"]
     assert len({row["recipient_id"] for row in notified}) == 4
-    organizer = SQLiteAgentStore(run_dir / "agent.sqlite3").require_game(report["game_id"]).organizer_id
+    organizer = SQLiteAgentStore(run_dir / "agent.sqlite3").require_game(report["game_id"]).primary_participant().customer_id
     assert claim["private_recipient_memberships"] == [
         {"message_id": row["message_id"], "recipient_id": row["recipient_id"], "seat_count": 1,
          "status": "joined" if row["recipient_id"] == organizer else "confirmed"}

@@ -14,7 +14,8 @@ from mahjong_agent_runtime import (
 from mahjong_agent_runtime.services import ToolExecutionService
 from mahjong_agent_runtime.models import using_clock
 from mahjong_agent_runtime.tool_consistency import (
-    executed_requirement_contract, validate_explicit_task_fact_consistency, validate_table_availability,
+    executed_requirement_contract, latest_read_requirement, validate_explicit_task_fact_consistency,
+    validate_table_availability,
     validate_tool_call_consistency,
 )
 
@@ -97,6 +98,68 @@ def test_new_table_preserves_duration_cap_from_executed_lookup():
     assert "max_duration_hours" in validate_tool_call_consistency(fixed, [lookup])
     assert validate_tool_call_consistency(capped, [lookup]) is None
     assert executed_requirement_contract([lookup])["preserve_requirement"] == {"max_duration_hours": 3}
+
+
+def _rejected_duration(terms, evidence):
+    """沿用实际时长核验生成的回执，避免在测试里另写一套拒绝指令。"""
+    call = ToolCall("create_game", {"requirement": terms})
+    error = validate_table_availability(call, evidence, require_duration_evidence=True)
+    assert error
+    return ToolResult("create_game", False, False, error=error, result={
+        "validation_error": {"code": "verified_table_availability_conflict", "message": error},
+        "table_availability_evidence": evidence,
+    })
+
+
+@pytest.mark.parametrize("kind", ["fixed", "flexible", "overnight"])
+@pytest.mark.parametrize("evidence", [None, {"lookup_scope": "personal"}, {"lookup_scope": "personal", "max_duration_hours": 3}])
+def test_duration_retry_only_releases_rejected_fields(kind, evidence):
+    """允许去掉未约定的时长，已核实的上限、非固定类别及其他查局条件仍生效。"""
+    terms = {"stake": "1", "duration_kind": kind, "duration_hours": 2, "duration": 2}
+    expected = {"stake": "1"}
+    if kind != "fixed":
+        expected["duration_kind"] = kind
+    if evidence is None or evidence.get("max_duration_hours"):
+        terms["max_duration_hours"] = 3
+    if evidence and evidence.get("max_duration_hours"):
+        expected["max_duration_hours"] = 3
+    read = ToolResult("search_current_games", True, True, result={"requirement": terms})
+    blocked = _rejected_duration(terms, evidence)
+    feedback = ToolResult("create_game", False, False, error="mismatch", result={
+        "reference_tool_name": "search_current_games", "reference_requirement": terms,
+    })
+    for previous in ([read, blocked], [read, feedback, blocked]):
+        original = deepcopy(previous)
+        assert latest_read_requirement(previous, tool_name="search_current_games") == expected
+        assert executed_requirement_contract(previous)["preserve_requirement"] == expected
+        assert validate_tool_call_consistency(ToolCall("create_game", {"requirement": expected}), previous) is None
+        for key in expected:
+            missing = {k: v for k, v in expected.items() if k != key}
+            assert key in validate_tool_call_consistency(ToolCall("create_game", {"requirement": missing}), previous)
+        assert previous == original
+
+
+def test_duration_retry_expires_on_new_personal_read_and_leaves_other_tools_untouched():
+    """同一轮的重查失败、原桌查询都保留修正，新成功查局重新绑定时长。"""
+    terms = {"stake": "1", "duration_hours": 4}
+    read = ToolResult("search_current_games", True, True, result={"requirement": terms})
+    contacts = ToolResult("search_customers", True, True, result={"requirement": terms})
+    blocked = _rejected_duration(terms, None)
+    retry = ToolCall("create_game", {"requirement": {"stake": "1"}})
+    previous = [read, contacts, blocked, ToolResult("search_current_games", False, False, error="denied"),
+                ToolResult("search_current_games", True, True, result={"requirement": terms, "lookup_scope": "specific_table"})]
+    assert latest_read_requirement(previous, tool_name="search_customers") == terms
+    assert validate_tool_call_consistency(retry, previous) is None
+    rechecked = ToolResult("search_current_games", True, True, call_id="new",
+                           result={"requirement": {"stake": "1", "duration_hours": 2}})
+    previous.append(rechecked)
+    assert "duration_hours" in validate_tool_call_consistency(retry, previous)
+    assert executed_requirement_contract(previous)["preserve_requirement"] == rechecked.result["requirement"]
+    assert executed_requirement_contract(previous)["source_call_id"] == "new"
+    for unrelated in (ToolResult("create_game", False, False, error="其他工具引用：" + blocked.error),
+                      ToolResult("create_game", True, False, error=blocked.error),
+                      ToolResult("search_customers", False, False, error=blocked.error)):
+        assert "duration_hours" in validate_tool_call_consistency(retry, [read, unrelated])
 
 
 def test_flexible_game_cannot_start_before_future_lookup_window():
@@ -216,9 +279,9 @@ def test_tool_service_enforces_verified_terms_before_store_read_and_write(monkey
         assert not wrong.called and not wrong.allowed and wrong.result["table_availability_evidence"] == evidence
         corrected = submit(ToolCall("search_current_games", {"requirement": {"stake_range": stakes, "start_time_range": window}}), 2)
         assert corrected.called and corrected.allowed and corrected.result["requirement"]["start_time_range"] == window
-        unsafe = submit(ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客", "known_players": [], "requirement": {
+        unsafe = submit(ToolCall("create_game", {"requirement": {
             "stake_range": stakes, "planned_start_at": window["start_at"], "start_time_kind": "scheduled",
-        }}), 3)
+        }, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}), 3)
         assert not unsafe.called and unsafe.result["validation_error"]["code"] == "verified_table_availability_conflict"
         assert seen == [message.message_id] * 3
         assert not store.games
@@ -304,9 +367,8 @@ def test_new_scheduled_game_cannot_begin_before_the_business_clock(backend, tmp_
     gateway = ToolGateway(store)
 
     def submit(time_terms, sender="guest"):
-        return gateway.execute(ToolCall("create_game", {"organizer_id": sender, "organizer_name": "顾客",
-            "known_players": [], "requirement": {"game_type": "hangzhou_mahjong", "stake": "0.5",
-                "max_duration_hours": 3, "start_time_kind": "scheduled", **time_terms}}),
+        return gateway.execute(ToolCall("create_game", {"requirement": {"game_type": "hangzhou_mahjong", "stake": "0.5",
+                "max_duration_hours": 3, "start_time_kind": "scheduled", **time_terms}, "known_players": [{"customer_id": sender, "display_name": "顾客"}]}),
             trace_id="opening-guard", step_index=1, conversation_id=f"dm-{sender}", sender_id=sender,
             sender_name="顾客", source_message_id=f"source-{sender}",
             message_reference_contract={"game_creation_authorization": "create"})
@@ -350,8 +412,7 @@ def test_flexible_creation_must_not_expire_before_the_successfully_searched_time
                 trace_id="window", step_index=1, conversation_id=message.conversation_id,
                 sender_id=message.sender_id, sender_name=message.sender_name)
             assert lookup.called and lookup.allowed and executed_requirement_contract([lookup])["searched_opening_window"] == evening
-            create = ToolCall("create_game", {"organizer_id": message.sender_id, "organizer_name": message.sender_name,
-                                              "requirement": {"start_time_kind": "asap_when_full"}})
+            create = ToolCall("create_game", {"requirement": {"start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": message.sender_id, "display_name": message.sender_name}]})
             result, = service.execute_tool_calls(AgentAction("组桌", "needs_tool", "查局后执行", tool_calls=[create]),
                 message=message, trace_id="window", previous_step_tool_results=[lookup], step_index=2,
                 run_id="window-run", run_version=store.conversation_version(message.conversation_id), context_payload={}).tool_results

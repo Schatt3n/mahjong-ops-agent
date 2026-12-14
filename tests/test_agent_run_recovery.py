@@ -92,23 +92,18 @@ def _create_game_action() -> str:
         tool_calls=[
             {
                 "name": "create_game",
-                "arguments": {
-                    "requirement": {
+                "arguments": {"requirement": {
                         "game_type": "hangzhou_mahjong",
                         "stake": "0.5",
                         "smoke_preference": "no_smoking",
                         "start_time_kind": "asap_when_full",
-                    },
-                    "organizer_id": "zhang",
-                    "organizer_name": "张哥",
-                    "known_players": [
+                    }, "known_players": [
                         {
                             "customer_id": "zhang",
                             "display_name": "张哥",
                             "seat_count": 1,
                         }
-                    ],
-                },
+                    ]},
                 "reason": "创建一个待组局。",
             }
         ],

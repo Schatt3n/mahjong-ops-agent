@@ -154,7 +154,8 @@ def _private_created_ids(session: Dialogue, conversation: str, archive: dict, re
             created = tool.get("result", {}).get("game") or {}
             game_id = created.get("game_id")
             game = persisted.get(game_id)
-            if (game and game.organizer_id == created.get("organizer_id") == customer_id
+            if (game and game.has_active_participant(customer_id)
+                    and any(p.get("customer_id") == customer_id for p in created.get("participants", []))
                     and game.conversation_id == created.get("conversation_id") == conversation
                     and game.option_root_game_id is None and game.status in {GameStatus.FORMING, GameStatus.INVITING}):
                 games.add(game_id)

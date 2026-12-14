@@ -167,6 +167,5 @@ class TaskContextManager:
     def _related(game: Game, message: UserMessage) -> bool:
         return bool(
             game.conversation_id == message.conversation_id
-            or game.organizer_id == message.sender_id
             or any(participant.customer_id == message.sender_id for participant in game.participants)
         )

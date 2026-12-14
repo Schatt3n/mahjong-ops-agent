@@ -582,10 +582,8 @@ def test_execution_and_communication_evidence_are_wired_for_single_and_compound_
     """真实本地执行提供正反事实，固定判定只验证接线，不冒充模型理解通过。"""
     from mahjong_agent_runtime import InMemoryAgentStore, ToolCall, ToolGateway
     store = InMemoryAgentStore()
-    call = ToolCall(name="create_game", arguments={"organizer_id": "customer", "organizer_name": "常客",
-        "requirement": {"game_type": "club_custom_mahjong", "stake": actual_stake, "cap_score": 256,
-                        "start_time_kind": "asap_when_full"},
-        "known_players": [{"customer_id": "customer", "display_name": "常客", "seat_count": 1}]})
+    call = ToolCall(name="create_game", arguments={"requirement": {"game_type": "club_custom_mahjong", "stake": actual_stake, "cap_score": 256,
+                        "start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": "customer", "display_name": "常客", "seat_count": 1}]})
     tool = ToolGateway(store).execute(call, trace_id="evidence-fixture", conversation_id="current",
         sender_id="customer", sender_name="常客", step_index=1)
     assert tool.called and tool.allowed and not tool.error
@@ -674,9 +672,7 @@ def test_revised_inquiry_accepts_two_grounded_paths_and_preserves_negative_verdi
         ('national_standard_mahjong','1',3,'国标1块三缺一'),
         ('red_center_mahjong','0.5',2,'红中0.5两缺二'),
     ]):
-        store.create_game(conversation_id='fixture-'+str(index),organizer_id='owner-'+str(index),organizer_name='发起人',
-            requirement={'game_type':game_type,'stake':stake,'start_time_kind':'asap_when_full','user_visible_summary':summary},
-            known_players=[{'customer_id':'owner-'+str(index),'display_name':'发起人','seat_count':count}],trace_id='fixture')
+        store.create_game(conversation_id='fixture-'+str(index), requirement={'game_type':game_type,'stake':stake,'start_time_kind':'asap_when_full','user_visible_summary':summary}, trace_id='fixture', known_players=[{"customer_id": 'owner-'+str(index), "display_name": '发起人'}, *([{'customer_id':'owner-'+str(index),'display_name':'发起人','seat_count':count}])], registered_by_customer_id='owner-'+str(index))
     tools=[];public=[];before=[game.to_dict() for game in store.games.values()]
     if mode in {'public_options','unsupported_fit'}:
         result=search_current_games(store,ToolCall(name='search_current_games',arguments={'requirement':{}}),
@@ -689,9 +685,7 @@ def test_revised_inquiry_accepts_two_grounded_paths_and_preserves_negative_verdi
         assert len(requirements)==2 and all('user_visible_summary' not in row for row in requirements)
         assert [game.to_dict() for game in store.games.values()]==before
     if mode=='unauthorized_write':
-        call=ToolCall(name='create_game',arguments={'organizer_id':'customer','organizer_name':'客户',
-            'requirement':{'game_type':'national_standard_mahjong','stake':'1','start_time_kind':'asap_when_full'},
-            'known_players':[{'customer_id':'customer','display_name':'客户','seat_count':1}]})
+        call=ToolCall(name='create_game',arguments={'requirement': {'game_type':'national_standard_mahjong','stake':'1','start_time_kind':'asap_when_full'}, "known_players": [{'customer_id':'customer','display_name':'客户','seat_count':1}]})
         result=ToolGateway(store).execute(call,trace_id='negative-write',conversation_id='current',sender_id='customer',sender_name='客户',step_index=1)
         assert result.called and result.allowed
         tools=[result.to_dict()]

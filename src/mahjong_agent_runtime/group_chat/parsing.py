@@ -34,7 +34,8 @@ _HAN_MINUTE_VALUE = re.compile(rf"(?:[零〇][{_HAN_DIGITS}]|[{_HAN_DIGITS}]?十
 CHINESE_TIME_PATTERN = re.compile(
     r"(?<!\d)(?P<hour>[0-2]?\d|[零一二两三四五六七八九十]{1,3})\s*[点时]"
     r"(?:(?P<half>半)|(?P<quarter>一刻|三刻)|"
-    r"(?P<minute>\s*[0-5]?\d\s*(?=分)|[0-5]?\d)(?:分)?(?!\d|\s*[.．]\s*\d)|"
+    r"[ \t]*(?P<minute>[0-5]?\d(?=[ \t]*分(?!钟))|[0-5]\d)"
+    r"(?:[ \t]*分(?!钟)|(?![\d]|[ \t]*(?:分|个|人|位|桌|局|元|块|档|毛|角|底|小时|钟头|[hH](?![a-zA-Z])|点|时|[.．][ \t]*\d)))|"
     rf"[ \t]*(?P<han_minute>[{_HAN_MINUTE_CHARS}]+(?=[ \t]*分(?!钟))"
     rf"|[{_HAN_DIGITS}]?十[{_HAN_DIGITS}几多]?|[零〇][{_HAN_DIGITS}])"
     rf"(?:[ \t]*分(?!钟)|(?![\d{_HAN_MINUTE_CHARS}]|[ \t]*(?:分|个|人|位|桌|局|元|块|档|点|时|[.．][ \t]*\d))))?"

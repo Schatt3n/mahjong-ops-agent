@@ -31,8 +31,7 @@ def test_direct_gameplay_replay_uses_archived_prefix_and_production_tool_boundar
     monkeypatch.setattr(app, "build_wechaty_input_gate_client", lambda: None)
     source = _source(case)
     explicit = case == "explicit-gameplay"
-    proposal = _call("create_game", {"organizer_id": _GUEST, "organizer_name": source.identities[_GUEST],
-        "requirement": {"game_type": "red_center_mahjong", "stake": 0.5, "start_time_kind": "asap_when_full"}})
+    proposal = _call("create_game", {"requirement": {"game_type": "red_center_mahjong", "stake": 0.5, "start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": _GUEST, "display_name": source.identities[_GUEST]}]})
     actions = [proposal]
     if explicit:
         actions.extend((_call("search_customers", {"exclude_customer_ids": [_GUEST]}),

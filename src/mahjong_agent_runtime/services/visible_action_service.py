@@ -338,7 +338,7 @@ class CustomerVisibleActionService:
         if own_seat and own_seat.get("participation_already_recorded") is True:
             game_id = own_seat["game_id"]
             notice = full_table_notice_creation_receipt(
-                self.store, game_id, conversation_id=message.conversation_id, organizer_id=message.sender_id, at=now(),
+                self.store, game_id, conversation_id=message.conversation_id, customer_id=message.sender_id, at=now(),
             )
             if notice:
                 review_context["existing_own_full_table_notice"] = {"game_id": game_id, **notice}

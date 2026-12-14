@@ -36,11 +36,7 @@ def seed_pending_outputs(store, *, suffix="old", conversation_id="chat"):
     """真实创建邀约、外发草稿和未展示回复，覆盖全部待废弃持久状态。"""
     for customer_id in ("owner", "candidate"):
         store.upsert_customer(CustomerProfile(customer_id=customer_id, display_name=customer_id))
-    game, _ = store.create_game(
-        conversation_id=conversation_id, organizer_id="owner", organizer_name="发起人",
-        requirement={"game_type": "national_standard_mahjong", "stake": "1", "start_time_kind": "asap_when_full"},
-        known_players=[{"customer_id": "owner", "display_name": "发起人"}], trace_id=f"seed-{suffix}",
-    )
+    game, _ = store.create_game(conversation_id=conversation_id, requirement={"game_type": "national_standard_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}, trace_id=f"seed-{suffix}", known_players=[{"customer_id": "owner", "display_name": "发起人"}], registered_by_customer_id="owner")
     invites, _ = store.create_invite_drafts(game_id=game.game_id,
         invitations=[{"customer_id": "candidate", "display_name": "候选人", "message_text": "来打吗？"}],
         trace_id=f"seed-{suffix}")

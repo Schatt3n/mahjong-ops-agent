@@ -21,13 +21,9 @@ def _open_questions(store):
     """从两桌通过各自正常合同登记问题，询问送达由个案决定。"""
     condition_game_id = _seed(store, count=1)
     assert _request(store, condition_game_id, mode="negotiate_only").allowed
-    late_game, _ = store.create_game(
-        conversation_id=_private("second"), organizer_id="second", organizer_name="第二位",
-        requirement={"game_type": "red_center_mahjong", "stake": "1",
+    late_game, _ = store.create_game(conversation_id=_private("second"), requirement={"game_type": "red_center_mahjong", "stake": "1",
                      "planned_start_at": (AT + timedelta(minutes=10)).isoformat(),
-                     "start_time_kind": "scheduled", "duration_hours": 3},
-        known_players=[{"customer_id": "first", "display_name": "第一位", "seat_count": 1}], trace_id="late-table",
-    )
+                     "start_time_kind": "scheduled", "duration_hours": 3}, trace_id="late-table", known_players=[{"customer_id": "second", "display_name": "第二位"}, *([{"customer_id": "first", "display_name": "第一位", "seat_count": 1}])], registered_by_customer_id="second")
     store.ensure_game_board_arrangement(late_game.game_id, trace_id="late-board")
     arrival = AT.replace(hour=20, minute=0)
     _input(store, "guest", "我大概20:00到，红中那桌能等吗？", "late-ask", "late-trace")

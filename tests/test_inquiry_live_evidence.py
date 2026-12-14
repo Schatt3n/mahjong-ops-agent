@@ -23,10 +23,8 @@ def _state(store):
 
 
 def _create(store,customer='customer',conversation='current'):
-    return store.create_game(conversation_id=conversation,organizer_id=customer,organizer_name='PRIVATE_REMARK',
-        requirement={'game_type':'national_standard_mahjong','stake_range':{'min':1,'max':3},'start_time_kind':'asap_when_full',
-                     'internal_note':'PRIVATE_NOTE','user_visible_summary':'国标1至3块人齐开'},
-        known_players=[{'customer_id':customer,'display_name':'PRIVATE_REMARK','seat_count':1}],trace_id='fixture')[0]
+    return store.create_game(conversation_id=conversation, requirement={'game_type':'national_standard_mahjong','stake_range':{'min':1,'max':3},'start_time_kind':'asap_when_full',
+                     'internal_note':'PRIVATE_NOTE','user_visible_summary':'国标1至3块人齐开'}, trace_id='fixture', known_players=[{'customer_id':customer,'display_name':'PRIVATE_REMARK','seat_count':1}], registered_by_customer_id=customer)[0]
 
 
 def test_read_query_projects_real_evidence_without_other_customer_private_fields(store):
@@ -54,9 +52,7 @@ def test_silent_domain_write_fails_even_without_claimed_tool_or_changed_reply(st
 
 def test_actual_write_tool_fails_even_if_state_projection_is_falsely_unchanged(store):
     before=_state(store)
-    result=ToolGateway(store).execute(ToolCall(name='create_game',arguments={
-        'organizer_id':'customer','organizer_name':'客户','requirement':{'game_type':'national_standard_mahjong','stake':'1','start_time_kind':'asap_when_full'},
-        'known_players':[{'customer_id':'customer','display_name':'客户','seat_count':1}]}),
+    result=ToolGateway(store).execute(ToolCall(name='create_game',arguments={'requirement': {'game_type':'national_standard_mahjong','stake':'1','start_time_kind':'asap_when_full'}, "known_players": [{'customer_id':'customer','display_name':'客户','seat_count':1}]}),
         trace_id='write-negative',conversation_id='current',sender_id='customer',sender_name='客户',step_index=1)
     assert result.called and result.allowed
     checks=inquiry_business_side_effect_checks([result.to_dict()],{'before':before,'after':before})

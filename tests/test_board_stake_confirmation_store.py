@@ -183,8 +183,7 @@ def board_game(store, *, stake=None, board_only=True):
         requirement["recruitment_mode"] = "board_only"
     if stake is not None:
         requirement["stake"] = stake
-    return store.create_game(conversation_id="group:room-1:customer:organizer-a", organizer_id="organizer-a",
-        organizer_name="发局人A", requirement=requirement, known_players=[], trace_id="board-fixture")[0]
+    return store.create_game(conversation_id="group:room-1:customer:organizer-a", requirement=requirement, trace_id="board-fixture", known_players=[{"customer_id": "organizer-a", "display_name": "发局人A"}], registered_by_customer_id="organizer-a")[0]
 
 
 def test_question_and_requester_update_are_registered_together_without_refreshing(store):

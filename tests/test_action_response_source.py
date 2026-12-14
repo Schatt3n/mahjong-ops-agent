@@ -549,9 +549,8 @@ def test_v6_0402_stale_scope_guidance_uses_only_an_executed_receipt_and_keeps_re
     runtime = AgentRuntime(store=store, llm_client=client, trace_recorder=trace, reply_self_review_enabled=True,
                            reply_self_review_client=reviewer)
     with using_clock(lambda: at):
-        game, _ = store.create_game(conversation_id="v6-red-center-organizer", organizer_id="host", organizer_name="牌友",
-            requirement={"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
-                         "start_time_kind": "asap_when_full"}, known_players=[], trace_id="seed-table")
+        game, _ = store.create_game(conversation_id="v6-red-center-organizer", requirement={"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
+                         "start_time_kind": "asap_when_full"}, trace_id="seed-table", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         result = runtime.handle_user_message(message, trace_id="source-trace")
 
     assert result.final_reply == correct and result.status == "completed"
@@ -612,8 +611,7 @@ def test_v4_0038_retains_action_contract_hint_only_for_same_trace_http_recovery(
         if mode == "actual_read":
             tool = ToolCall("search_current_games", {"requirement": terms}, "按顾客档位查客席", call_id="lookup")
         else:
-            tool = ToolCall("create_game", {"organizer_id": "guest", "organizer_name": "顾客",
-                "known_players": [], "requirement": terms | {"start_time_kind": "asap_when_full"}}, "申请组局", call_id="create")
+            tool = ToolCall("create_game", {"requirement": terms | {"start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": "guest", "display_name": "顾客"}]}, "申请组局", call_id="create")
         corrected = AgentAction(goal=plan["goal"], objective_status="needs_tool", reasoning_summary="提交实际工具",
             tool_calls=[tool], stop_reason=restored["stop_reason"])
         outputs.append(_text(json.dumps(corrected.to_dict(), ensure_ascii=False), number=6))

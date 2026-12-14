@@ -52,8 +52,8 @@ def test_existing_friends_with_same_nickname_create_separate_games_via_their_pri
         "forming_games": 2, "recruiting_games": 0, "scoped_creation_evidence_required": True,
     }
     persisted = SQLiteAgentStore(store.path).games
-    assert {game.organizer_id for game in persisted.values()} == {person.sender_id for person in people}
-    assert {game.organizer_name for game in persisted.values()} == {"周末来打牌"}
+    assert {game.primary_participant().customer_id for game in persisted.values()} == {person.sender_id for person in people}
+    assert {game.primary_participant().display_name for game in persisted.values()} == {"周末来打牌"}
     assert {game.conversation_id for game in persisted.values()} == {channel.private_conversation_id(p.sender_id) for p in people}
     assert {game.planned_start_at.strftime("%H:%M") for game in persisted.values()} == {"19:00", "19:30"}
     archive = channel.events()

@@ -126,8 +126,7 @@ def test_cold_topic_recovery_never_cancels_game_or_archives_memory(store):
     message,topic=source(store,1)
     context=manager.prepare(message,trace_id='first').context
     memory,_=store.record_task_memory(conversation_id=GROUP,customer_id='a',memory_type='requirement',field='stake',value='0.5',trace_id='m')
-    game,_=store.create_game(conversation_id=GROUP,organizer_id='a',organizer_name='甲',
-        requirement={'game_type':'hangzhou_mahjong','stake':'0.5','start_time':'19:30'},known_players=[],trace_id='g')
+    game,_=store.create_game(conversation_id=GROUP, requirement={'game_type':'hangzhou_mahjong','stake':'0.5','start_time':'19:30'}, trace_id='g', known_players=[{"customer_id": 'a', "display_name": '甲'}], registered_by_customer_id='a')
     assert not store.list_group_topics(room_id='room',at=STAMP+timedelta(hours=6))
     continuation,_=source(store,2,topic_id=topic,selected=context.task_context_id,new=False,stamp=STAMP+timedelta(hours=6))
     resumed=manager.prepare(continuation,trace_id='cold')

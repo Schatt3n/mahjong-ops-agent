@@ -45,7 +45,7 @@ def _source(fixture: dict, *, decline_only: bool = False) -> ReplaySource:
     identities = dict(zip(members, ("牌友甲", "牌友乙", "牌友丙")))
     identities.update({_CUSTOMER: "牌友丁", _NEIGHBOR: "牌友戊"})
     initial_game = {
-        "organizer_id": members[0], "remaining_seats": 1,
+        "remaining_seats": 1,
         "participants": [
             {"customer_id": customer, "status": "confirmed", "seat_count": 1} for customer in members
         ],

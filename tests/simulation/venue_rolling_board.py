@@ -79,7 +79,7 @@ class VenueRollingBoard:
                 continue
             for game_id in _written_games(row, {"create_game"}):
                 game = games.get(game_id)
-                if game is not None and (game.organizer_id, game.conversation_id) == (
+                if game is not None and (game.primary_participant().customer_id, game.conversation_id) == (
                     source["sender_id"], source["conversation_id"],
                 ):
                     created.setdefault(game_id, source)

@@ -33,13 +33,10 @@ def _play(store, day, *, terms=None, attendees=ATTENDEES, outcome="played", part
              ] if party_with_known_guest else []
     individual_guests = attendees[2:] if party_with_known_guest else attendees[1:]
     with using_clock(lambda: start - timedelta(hours=1)):
-        game, _ = store.create_game(
-            conversation_id=f"historical-chat:{day}", organizer_id=attendees[0], organizer_name=attendees[0],
-            requirement={
+        game, _ = store.create_game(conversation_id=f"historical-chat:{day}", requirement={
                 **(DEFAULT_TERMS if terms is None else terms),
                 "start_time_kind": "scheduled", "planned_start_at": start.isoformat(), "duration_hours": 2,
-            }, known_players=setup, trace_id=f"create:{day}",
-        )
+            }, trace_id=f"create:{day}", known_players=[{"customer_id": attendees[0], "display_name": attendees[0]}, *(setup)], registered_by_customer_id=attendees[0])
         for guest in individual_guests:
             game, _ = store.join_game(game_id=game.game_id, customer_id=guest, display_name=guest, trace_id=f"join:{day}")
     assert game.status == GameStatus.READY

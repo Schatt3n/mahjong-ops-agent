@@ -75,21 +75,14 @@ def _play_completed_game(
         else []
     )
     with using_clock(lambda: started - timedelta(hours=1)):
-        game, _ = store.create_game(
-            conversation_id=f"dm_{customer_id}_{day_offset}",
-            organizer_id=customer_id,
-            organizer_name=customer_id,
-            requirement={
+        game, _ = store.create_game(conversation_id=f"dm_{customer_id}_{day_offset}", requirement={
                 "game_type": "hangzhou_mahjong",
                 "stake": "0.5",
                 "smoke_preference": "no_smoking",
                 "start_time_kind": "scheduled",
                 "planned_start_at": started.isoformat(),
                 "duration_hours": 4,
-            },
-            known_players=setup,
-            trace_id=f"create_{customer_id}_{day_offset}",
-        )
+            }, trace_id=f"create_{customer_id}_{day_offset}", known_players=[{"customer_id": customer_id, "display_name": customer_id}, *(setup)], registered_by_customer_id=customer_id)
         for guest in others[: max(0, 4 - seat_count)]:
             store.join_game(
                 game_id=game.game_id,

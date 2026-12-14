@@ -27,10 +27,8 @@ def store(request, tmp_path):
 def seed(store, *, members='AB', party_size=1):
     stamp = now()
     planned = stamp+timedelta(hours=31)
-    game, _ = store.create_game(conversation_id='private:A', organizer_id='A', organizer_name='甲',
-        requirement={'game_type':'sichuan_mahjong', 'stake':'1', 'smoke_preference':'no_smoking',
-                     'planned_start_at':planned.isoformat(), 'duration_hours':4, 'party_size':party_size},
-        known_players=[{'customer_id':x, 'display_name':x} for x in members], trace_id='seed-game')
+    game, _ = store.create_game(conversation_id='private:A', requirement={'game_type':'sichuan_mahjong', 'stake':'1', 'smoke_preference':'no_smoking',
+                     'planned_start_at':planned.isoformat(), 'duration_hours':4, 'party_size':party_size}, trace_id='seed-game', known_players=[{"customer_id": 'A', "display_name": '甲'}, *([{'customer_id':x, 'display_name':x} for x in members])], registered_by_customer_id='A')
     return game, planned+timedelta(minutes=30)
 
 
@@ -385,9 +383,7 @@ def test_deadline_cannot_discharge_unrelated_or_successful_followup(store,mismat
         'due_at':deadline.isoformat(),'expires_at':game.expires_at.isoformat()},source='old-attempt')
     assert failed.allowed is (mismatch=='successful_notification')
     if mismatch=='ambiguous_games':
-        other,_=store.create_game(conversation_id='private:A',organizer_id='A',organizer_name='甲',
-            requirement={**game.requirement,'planned_start_at':(game.planned_start_at+timedelta(minutes=30)).isoformat(),'duration_hours':3.5},
-            known_players=[{'customer_id':'A','display_name':'甲'}],alternative_to_game_id=game.game_id,trace_id='alternative')
+        other,_=store.create_game(conversation_id='private:A', requirement={**game.requirement,'planned_start_at':(game.planned_start_at+timedelta(minutes=30)).isoformat(),'duration_hours':3.5}, alternative_to_game_id=game.game_id, trace_id='alternative', known_players=[{'customer_id':'A','display_name':'甲'}], registered_by_customer_id='A')
         assert other.expires_at==game.expires_at
     source='new-attempt' if mismatch=='different_source' else 'old-attempt'
     recovered,_=schedule(store,game,deadline,source=source)
@@ -442,9 +438,7 @@ def test_manual_advance_uses_real_deadline_handler_and_retains_other_tasks(tmp_p
     handle_manual_simulation({'run_id':run_id,'action':'send','request_id':'input','text':'还没齐我就不等了'},runtime_dir=tmp_path)
     path=tmp_path/'runs'/run_id/'test_sim.db'; source_store=SQLiteAgentStore(path)
     conversation=f'manual:{run_id}';customer='manual_customer';planned=now()+timedelta(hours=31)
-    game,_=source_store.create_game(conversation_id=conversation,organizer_id=customer,organizer_name='甲',trace_id='seed',
-        requirement={'game_type':'sichuan_mahjong','stake':'1','smoke_preference':'no_smoking','planned_start_at':planned.isoformat(),'duration_hours':4},
-        known_players=[{'customer_id':customer,'display_name':'甲'},{'customer_id':'manual_customer_2','display_name':'乙'}])
+    game,_=source_store.create_game(conversation_id=conversation, trace_id='seed', requirement={'game_type':'sichuan_mahjong','stake':'1','smoke_preference':'no_smoking','planned_start_at':planned.isoformat(),'duration_hours':4}, known_players=[{'customer_id':customer,'display_name':'甲'},{'customer_id':'manual_customer_2','display_name':'乙'}], registered_by_customer_id=customer)
     turn=next(t for t in reversed(source_store.recent_turns(conversation)) if t.role.value=='user')
     result=ToolGateway(source_store).execute(ToolCall('set_participation_deadline',{'game_id':game.game_id,'deadline_at':(planned+timedelta(minutes=30)).isoformat()}),
         trace_id=turn.trace_id,step_index=1,conversation_id=conversation,sender_id=customer,sender_name='甲',source_message_id=turn.metadata['source_message_id'])

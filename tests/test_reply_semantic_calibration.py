@@ -255,10 +255,8 @@ def test_original_profile_fixture_board_task_survives_restart_and_next_fake_send
     trace = InMemoryTraceRecorder()
     from mahjong_agent_runtime import ToolGateway
     gateway = ToolGateway(store, trace_recorder=trace)
-    call = ToolCall(name="create_game", arguments={"organizer_id": scene.message.sender_id, "organizer_name": scene.message.sender_name,
-        "requirement": {"game_type": "national_standard_mahjong", "stake": "1", "cap_score": 256,
-            "start_time_kind": "asap_when_full", "smoke_preference": "any", "known_player_count": 1, "needed_seats": 3},
-        "known_players": [{"customer_id": scene.message.sender_id, "display_name": scene.message.sender_name, "seat_count": 1}]})
+    call = ToolCall(name="create_game", arguments={"requirement": {"game_type": "national_standard_mahjong", "stake": "1", "cap_score": 256,
+            "start_time_kind": "asap_when_full", "smoke_preference": "any", "known_player_count": 1, "needed_seats": 3}, "known_players": [{"customer_id": scene.message.sender_id, "display_name": scene.message.sender_name, "seat_count": 1}]})
     created = gateway.execute(call, trace_id="original", conversation_id=scene.message.conversation_id,
         sender_id=scene.message.sender_id, sender_name=scene.message.sender_name, step_index=1)
     trace.record("original", "tool_result", created.to_dict())

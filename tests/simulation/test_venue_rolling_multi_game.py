@@ -65,7 +65,7 @@ def _create(channel, fixture, *, message_id, organizer, at, hour, game_type, ali
     assert reply["kind"] == "private" and reply["recipient_id"] == organizer
     game_id = created["result"]["game"]["game_id"]
     game = channel.runtime.store.require_game(game_id)
-    assert game.organizer_id == organizer and game.conversation_id == channel.private_conversation_id(organizer)
+    assert game.primary_participant().customer_id == organizer and game.conversation_id == channel.private_conversation_id(organizer)
     return game_id, {"message_id": message_id, "tool_results": tools}
 
 
@@ -126,14 +126,20 @@ def test_same_group_renumbering_does_not_move_a_quoted_claim_to_another_game(tmp
     at, refreshed_a, refreshed_mapping = _publish(board)
     assert refreshed_mapping == latest_mapping
 
+    # 阿远（claim-a）已报名在席，阿文（owner-a）无权把整桌直接取消；由门店级取消后验证旧看板引用失效。
     fixture.cancel_target = game_a
-    cancelled = _send(channel, MessageEnvelope(
+    denied_cancel = _send(channel, MessageEnvelope(
         "cancel-original", "owner-a", "老板，麻烦取消我那桌今晚八点的杭麻。", at + timedelta(seconds=1), "private", OWNER_ID,
     ))
-    cancellation, = [tool for tool in cancelled["tool_results"] if tool["name"] == "update_game_status"]
-    assert cancellation["called"] and cancellation["allowed"] and not cancellation["error"]
-    assert cancellation["result"]["game"]["game_id"] == game_a
+    cancellation, = [tool for tool in denied_cancel["tool_results"] if tool["name"] == "update_game_status"]
+    assert not cancellation["called"] and not cancellation["allowed"]
+    assert "other confirmed participants remain" in str(cancellation["error"])
+    assert store.require_game(game_a).status == GameStatus.FORMING
+    store.update_game_status(
+        game_id=game_a, status="cancelled", reason="venue_cancelled_table", trace_id="venue-cancel-game-a",
+    )
     assert store.require_game(game_a).status == GameStatus.CANCELLED
+    store.ensure_game_board_arrangement(game_a, trace_id="venue-cancel-game-a", refresh=True, at=at + timedelta(seconds=2))
     at, _, current_mapping = _publish(board)
     assert current_mapping == {1: game_b}
     cancelled_a = store.require_game(game_a).to_dict()

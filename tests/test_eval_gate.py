@@ -1532,9 +1532,7 @@ def test_inquiry_gate_accepts_real_read_results_with_the_runner_privacy_projecti
     entry = next(item for item in payload["transcript"] if item["thread_id"] == "unknown_pool")
     store = InMemoryAgentStore()
     for index, game_type in enumerate(inquiry_input_catalog()["unknown_pool"]["fixture_game_types"]):
-        store.create_game(conversation_id=f"fixture:{index}", organizer_id=f"owner:{index}", organizer_name="发起人",
-            requirement={"game_type": game_type, "stake": "1", "smoke_preference": "any", "start_time_kind": "asap_when_full"},
-            known_players=[{"customer_id": f"owner:{index}", "display_name": "发起人", "seat_count": 3}], trace_id="unit-fixture")
+        store.create_game(conversation_id=f"fixture:{index}", requirement={"game_type": game_type, "stake": "1", "smoke_preference": "any", "start_time_kind": "asap_when_full"}, trace_id="unit-fixture", known_players=[{"customer_id": f"owner:{index}", "display_name": "发起人", "seat_count": 3}], registered_by_customer_id=f"owner:{index}")
     before = inquiry_business_state(store, customer_id="customer", conversation_id=entry["conversation_id"])
     read = search_current_games(store, ToolCall(name="search_current_games", arguments={"requirement": {}}),
         "unit-read", entry["conversation_id"], "customer", "需求测试客户")

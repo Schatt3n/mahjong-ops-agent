@@ -38,9 +38,8 @@ def execute(store, name, arguments, *, actor='requester', trace='inquiry'):
 
 
 def seed_inquiry(store):
-    game, _ = store.create_game(conversation_id='group:room:customer:organizer', organizer_id='organizer',
-        organizer_name='客户A', requirement={'game_type': 'hangzhou_mahjong', 'start_time': '19:00',
-        'recruitment_mode': 'board_only', 'party_size': 3, 'preferred_gender': '女'}, known_players=[], trace_id='register')
+    game, _ = store.create_game(conversation_id='group:room:customer:organizer', requirement={'game_type': 'hangzhou_mahjong', 'start_time': '19:00',
+        'recruitment_mode': 'board_only', 'party_size': 3, 'preferred_gender': '女'}, trace_id='register', known_players=[{"customer_id": 'organizer', "display_name": '客户A'}], registered_by_customer_id='organizer')
     store.append_user_turn(UserMessage(conversation_id='private:requester', sender_id='requester', sender_name='客户B',
                                       text='晚上有人打牌吗', message_id='inquiry'), 'inquiry')
     lookup = execute(store, 'search_current_games', {'requirement': {'stake_range': {'min': 0.5, 'max': 2}}})
@@ -68,9 +67,8 @@ def test_stake_request_safely_retries_after_search_in_supplemented_turn(store):
 
 def test_stake_request_does_not_send_known_table_back_to_same_search(store):
     """已查明档位的原桌仍可能有未知桌况，核档工具应返回不可用且不产生问询。"""
-    game, _ = store.create_game(conversation_id='group:room:customer:organizer', organizer_id='organizer',
-        organizer_name='客户A', requirement={'game_type': 'sichuan_mahjong', 'stake': '1',
-        'start_time_kind': 'asap_when_full'}, known_players=[], trace_id='seed')
+    game, _ = store.create_game(conversation_id='group:room:customer:organizer', requirement={'game_type': 'sichuan_mahjong', 'stake': '1',
+        'start_time_kind': 'asap_when_full'}, trace_id='seed', known_players=[{"customer_id": 'organizer', "display_name": '客户A'}], registered_by_customer_id='organizer')
     before = set(store.scheduled_tasks)
     store.append_user_turn(UserMessage('private:requester', 'requester', '客户B',
         '麻烦帮我问下那桌打不打无烟', message_id='inquiry'), 'inquiry')

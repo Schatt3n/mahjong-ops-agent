@@ -153,9 +153,11 @@ class GroupMessageHandler:
             )
             topic = routing.topic_routing.get("topic")
             if game and topic:
-                self.store.bind_group_topic_customer(topic_id=topic["topic_id"], customer_id=game.organizer_id,
-                    conversation_id=game.conversation_id, game_ids=[game.game_id],
-                    source_message_id=msg.message_id, at=msg.sent_at)
+                primary = game.primary_participant()
+                if primary is not None:
+                    self.store.bind_group_topic_customer(topic_id=topic["topic_id"], customer_id=primary.customer_id,
+                        conversation_id=game.conversation_id, game_ids=[game.game_id],
+                        source_message_id=msg.message_id, at=msg.sent_at)
             return GroupHandleResult(action=routing.action, game_id=game.game_id if game else None,
                 detail={"topic_routing": routing.topic_routing,
                         "board_arrangement": self.store.game_board_arrangement(game.game_id) if game else None})
@@ -347,7 +349,7 @@ class GroupMessageHandler:
         prior = binding
         game_ids = set(prior["game_ids"] if prior and task and prior.get("task_context_id") == task.task_context_id else [])
         game_ids.update(t.entity_id for t in result.state_transitions if t.entity_type == "game"
-                        and t.entity_id in self.store.games and self.store.games[t.entity_id].organizer_id == message.sender_id)
+                        and t.entity_id in self.store.games and self.store.games[t.entity_id].has_active_participant(message.sender_id))
         self.store.bind_group_topic_customer(topic_id=topic["topic_id"], customer_id=message.sender_id,
             conversation_id=message.conversation_id, task_context_id=task.task_context_id if task else None,
             game_ids=sorted(game_ids), source_message_id=msg.message_id, allow_conversation_change=True, at=msg.sent_at)

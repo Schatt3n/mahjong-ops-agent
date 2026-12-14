@@ -46,14 +46,10 @@ def _seed_notice(store, outcome):
     for user in ("host", "guest"):
         store.upsert_channel_identity(ChannelIdentity("wechaty", f"channel-{user}", user,
             public_name=f"private-name-{user}", private_conversation_id=f"dm:{user}", can_private_message=True))
-    game, _ = store.create_game(
-        conversation_id="dm:host", organizer_id="host", organizer_name="private-name-host",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1",
+    game, _ = store.create_game(conversation_id="dm:host", requirement={"game_type": "hangzhou_mahjong", "stake": "1",
                      "start_time_kind": "scheduled", "planned_start_at": (PROPOSED if joined else ORIGINAL).isoformat(),
-                     "smoke_preference": "no_smoking" if joined else "any"},
-        known_players=[{"customer_id": user, "display_name": f"private-name-{user}", "seat_count": 1}
-                       for user in (("host", "guest") if joined else ("host",))], trace_id="seed-table",
-    )
+                     "smoke_preference": "no_smoking" if joined else "any"}, trace_id="seed-table", known_players=[{"customer_id": "host", "display_name": "private-name-host"}, *([{"customer_id": user, "display_name": f"private-name-{user}", "seat_count": 1}
+                       for user in (("host", "guest") if joined else ("host",))])], registered_by_customer_id="host")
     store.link_game_conversation(GameConversationLink(
         "origin", game.game_id, "dm:host", "group", "host", "private_board_created",
     ))

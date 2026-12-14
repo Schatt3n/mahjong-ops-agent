@@ -265,10 +265,8 @@ def test_0102_preflight_keeps_late_arrival_under_its_own_contract(tmp_path, outb
     channel = SandboxChannel(runtime, room_id="venue", identities={sender: "顾客", host: "牌友"},
         archive_path=tmp_path / "chat.sqlite3", write_guard=guard, show_verified_write_scope=True)
     with using_clock(lambda: at):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host),
-            organizer_id=host, organizer_name="牌友", known_players=[], trace_id="seed-table",
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled",
-                         "planned_start_at": start})
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id(host), trace_id="seed-table", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled",
+                         "planned_start_at": start}, known_players=[{"customer_id": host, "display_name": "牌友"}], registered_by_customer_id=host)
         store.ensure_game_board_arrangement(game.game_id, trace_id="seed-board-link")
         store.upsert_group_room_policy(replace(store.get_group_room_policy("venue"), outbound_enabled=outbound_enabled))
         before = store.require_game(game.game_id).to_dict()

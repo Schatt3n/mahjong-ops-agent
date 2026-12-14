@@ -180,20 +180,13 @@ def run_abc_live_eval() -> dict[str, Any]:
             )
 
             # 阶段 1：A 已有 1 块有烟 371 人齐开 5h 的局，请老板问刚在群里说话的阿乙打不打。
-            game_a, _ = store.create_game(
-                conversation_id="wechaty:contact:player_a",
-                organizer_id="player_a",
-                organizer_name="阿甲",
-                requirement={
+            game_a, _ = store.create_game(conversation_id="wechaty:contact:player_a", requirement={
                     "game_type": "杭州麻将",
                     "stake": "1",
                     "smoke_preference": "烟",
                     "start_time_kind": "when_full",
                     "duration_hours": 5,
-                },
-                known_players=[{"customer_id": "player_a", "display_name": "阿甲", "seat_count": 3}],
-                trace_id="trace_seed_game_a",
-            )
+                }, trace_id="trace_seed_game_a", known_players=[{"customer_id": "player_a", "display_name": "阿甲", "seat_count": 3}], registered_by_customer_id="player_a")
             print("[abc_live_eval] running step 1 (A asks boss to invite B)...", file=sys.stderr, flush=True)
             step1 = runtime.handle_user_message(
                 UserMessage(
@@ -253,20 +246,13 @@ def run_abc_live_eval() -> dict[str, Any]:
             )
 
             # 阶段 3：C 同样组 1 块有烟 371 人齐开，请老板问阿乙；后端必须拦截，不再新建邀约，直接回复 C 不打有烟的。
-            game_c, _ = store.create_game(
-                conversation_id="wechaty:contact:player_c",
-                organizer_id="player_c",
-                organizer_name="阿丙",
-                requirement={
+            game_c, _ = store.create_game(conversation_id="wechaty:contact:player_c", requirement={
                     "game_type": "杭州麻将",
                     "stake": "1",
                     "smoke_preference": "烟",
                     "start_time_kind": "when_full",
                     "duration_hours": 5,
-                },
-                known_players=[{"customer_id": "player_c", "display_name": "阿丙", "seat_count": 3}],
-                trace_id="trace_seed_game_c",
-            )
+                }, trace_id="trace_seed_game_c", known_players=[{"customer_id": "player_c", "display_name": "阿丙", "seat_count": 3}], registered_by_customer_id="player_c")
             print("[abc_live_eval] running step 3 (C asks boss to invite B for 1 yuan smoking)...", file=sys.stderr, flush=True)
             step3 = runtime.handle_user_message(
                 UserMessage(
@@ -285,20 +271,13 @@ def run_abc_live_eval() -> dict[str, Any]:
             print(f"[abc_live_eval] step 3 done: no_repeat={step3_no_repeat_invite} reply={step3.final_reply!r}", file=sys.stderr, flush=True)
 
             # 阶段 4（相邻反例）：D 组 5 毛无烟 371 找阿乙，条件完全匹配，应允许新建对阿乙的邀约草稿。
-            game_d, _ = store.create_game(
-                conversation_id="wechaty:contact:player_d",
-                organizer_id="player_d",
-                organizer_name="阿丁",
-                requirement={
+            game_d, _ = store.create_game(conversation_id="wechaty:contact:player_d", requirement={
                     "game_type": "杭州麻将",
                     "stake": "0.5",
                     "smoke_preference": "无烟",
                     "start_time_kind": "when_full",
                     "duration_hours": 5,
-                },
-                known_players=[{"customer_id": "player_d", "display_name": "阿丁", "seat_count": 3}],
-                trace_id="trace_seed_game_d",
-            )
+                }, trace_id="trace_seed_game_d", known_players=[{"customer_id": "player_d", "display_name": "阿丁", "seat_count": 3}], registered_by_customer_id="player_d")
             print("[abc_live_eval] running step 4 (D asks boss to invite B for 0.5 no-smoke)...", file=sys.stderr, flush=True)
             step4 = runtime.handle_user_message(
                 UserMessage(

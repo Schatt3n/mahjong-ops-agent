@@ -115,11 +115,10 @@ class GameStore(Protocol):
         self,
         *,
         conversation_id: str,
-        organizer_id: str,
-        organizer_name: str,
         requirement: dict[str, Any],
         known_players: list[dict[str, Any]],
         trace_id: str,
+        registered_by_customer_id: str | None = None,
         alternative_to_game_id: str | None = None,
     ) -> tuple[Game, StateTransition]:
         """创建牌局，并返回持久化后的权威结果。"""
@@ -217,6 +216,7 @@ class GameStore(Protocol):
         status: str,
         reason: str,
         trace_id: str,
+        actor_customer_id: str | None = None,
     ) -> tuple[Game, StateTransition]:
         """更新牌局状态，同时维护相关状态不变量。"""
         ...

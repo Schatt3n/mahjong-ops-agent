@@ -17,11 +17,8 @@ def query_gateway(request, tmp_path):
     ids = {}
     for remaining in [1, 3]:
         owner = f"owner-{remaining}"
-        game, _ = store.create_game(conversation_id=f"pool-{remaining}", organizer_id=owner, organizer_name=owner,
-            requirement={"game_type": "national_standard_mahjong", "stake": "1", "smoke_preference": "any",
-                "start_time_kind": "asap_when_full"},
-            known_players=[{"customer_id": owner, "display_name": owner, "seat_count": 4-remaining}],
-            trace_id=f"setup-{remaining}")
+        game, _ = store.create_game(conversation_id=f"pool-{remaining}", requirement={"game_type": "national_standard_mahjong", "stake": "1", "smoke_preference": "any",
+                "start_time_kind": "asap_when_full"}, trace_id=f"setup-{remaining}", known_players=[{"customer_id": owner, "display_name": owner, "seat_count": 4-remaining}], registered_by_customer_id=owner)
         ids[remaining] = game.game_id
     trace = InMemoryTraceRecorder()
     yield store, ToolGateway(store=store, trace_recorder=trace), trace, ids

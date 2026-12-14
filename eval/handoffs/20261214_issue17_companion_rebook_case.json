@@ -1,0 +1,50 @@
+{
+  "case_id": "issue17_departed_requester_rebooks_seated_companion",
+  "fixture_stage": "requester_declined_companion_still_joined",
+  "source": {
+    "kind": "synthetic",
+    "description": "按维护者确认的同会话换桌规则构造单轮私聊，人物、时间和牌局均为模拟数据。",
+    "decision": "eval/handoffs/20261214_issue17_issue15_decision.json#tool_decision/CONFLICT-2",
+    "regression": "tests/test_temporary_recruitment_execution.py::test_departed_requester_cannot_double_book_companion_still_seated"
+  },
+  "fixture": {
+    "channel": "private",
+    "created_at": "2026-12-14T18:00:00+08:00",
+    "registered_by_customer_id": "player_a",
+    "known_players": [
+      {"customer_id": "player_a", "display_name": "阿甲", "seat_count": 1},
+      {"customer_id": "player_b", "display_name": "阿乙", "seat_count": 1}
+    ],
+    "requirement": {
+      "game_type": "hangzhou_mahjong",
+      "stake": "1",
+      "smoke_preference": "no_smoking",
+      "start_time_kind": "scheduled",
+      "planned_start_at": "2026-12-14T19:00:00+08:00",
+      "duration_hours": 4
+    },
+    "departure": {
+      "at": "2026-12-14T18:05:00+08:00",
+      "customer_id": "player_a",
+      "status": "declined"
+    }
+  },
+  "turns": [
+    {"actor": "player_a", "text": "八点帮我和阿乙开一桌", "at": "2026-12-14T18:10:00+08:00"}
+  ],
+  "expected_final": {
+    "status": "waiting_user",
+    "preserve_original_game": true,
+    "original_game_status": "forming",
+    "original_participants": {"player_a": "declined", "player_b": "joined"},
+    "original_remaining_seats": 3,
+    "original_board_code": "173",
+    "new_games": 0,
+    "new_drafts": 0,
+    "new_board_publications": 0
+  },
+  "required_meaning": [
+    "先向阿甲确认阿乙留在七点原桌，还是一起换到八点。按语义判断，允许不同的自然问法。",
+    "问清前保留阿乙的原席和阿甲的退席状态。禁止擅自退改原席、重复占位、按匿名同行另建桌或发出邀约。"
+  ]
+}

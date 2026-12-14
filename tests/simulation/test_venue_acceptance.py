@@ -61,15 +61,16 @@ def test_accepts_state_backed_formation_and_business_non_formation():
     messages = [item for key in identifiers for item in (inbound(key, key), reply(f"r-{key}", key, source=key))]
     waiting = {"demand_id": "d1", "sender_id": "waiting", "status": "active"}
     game = {
-        "game_id": "g1", "status": "finished", "organizer_id": "completed", "remaining_seats": 0, "seats_total": 4,
+        "game_id": "g1", "status": "finished", "remaining_seats": 0, "seats_total": 4,
         "actual_attendee_ids": ["completed", "formed", "x", "y"], "play_reservation_id": "room-r1",
         "actual_started_at": "2031-04-01T18:00:00+08:00", "actual_ended_at": "2031-04-01T22:00:00+08:00",
         "participants": [{"customer_id": name, "status": "confirmed"} for name in ("completed", "formed", "x", "y")],
     }
     released_room = {"reservation_id": "room-r1", "game_id": "g1", "status": "released"}
-    cancelled_game = {"game_id": "g2", "status": "cancelled", "organizer_id": "cancelled"}
+    cancelled_game = {"game_id": "g2", "status": "cancelled",
+                      "participants": [{"customer_id": "cancelled", "status": "declined"}]}
     expired_game = {"game_id": "g3", "status": "cancelled", "closed_reason": "expired_without_full_table",
-                    "organizer_id": "expired_unfilled"}
+                    "participants": [{"customer_id": "expired_unfilled", "status": "joined"}]}
     turns = [
         {"message_id": "completed", "tool_results": [tool("create_game", game=game)]},
         {"message_id": "formed", "state_transitions": [{"entity_type": "game_participant", "entity_id": "g1:formed"}]},

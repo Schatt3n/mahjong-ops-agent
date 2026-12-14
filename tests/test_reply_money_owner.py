@@ -28,9 +28,7 @@ def owner_case(monkeypatch, tmp_path, *, reply="晚上七点1块三缺一，你�
         def setup(store):
             original_setup(store)
             game = next(iter(store.games.values()))
-            store.create_game(conversation_id="another_pool", organizer_id="another-host", organizer_name="牌友",
-                requirement=deepcopy(game.requirement), known_players=[{"customer_id": "another-host", "seat_count": 3}],
-                trace_id="money-another-game")
+            store.create_game(conversation_id="another_pool", requirement=deepcopy(game.requirement), trace_id="money-another-game", known_players=[{"display_name": "牌友", "customer_id": "another-host", "seat_count": 3}], registered_by_customer_id="another-host")
 
         scene = replace(scene, setup=setup, expected_tool_result_paths={})
     calls = []

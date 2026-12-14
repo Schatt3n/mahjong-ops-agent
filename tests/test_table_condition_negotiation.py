@@ -54,11 +54,8 @@ def _seed(store, count, *, anonymous=False, duration_hours=None):
                    "planned_start_at": OPENING.isoformat(), "start_time_kind": "scheduled"}
     if duration_hours is not None:
         requirement.update(duration_kind="fixed", duration_hours=duration_hours)
-    game, _ = store.create_game(conversation_id=_private("first"), organizer_id="first", organizer_name="第一位",
-        requirement=requirement,
-        known_players=[{"customer_id": account, "display_name": account,
-                        "seat_count": 2 if anonymous else 1} for account in MEMBERS[:count]],
-        trace_id="setup")
+    game, _ = store.create_game(conversation_id=_private("first"), requirement=requirement, trace_id="setup", known_players=[{"customer_id": "first", "display_name": "第一位"}, *([{"customer_id": account, "display_name": account,
+                        "seat_count": 2 if anonymous else 1} for account in MEMBERS[:count]])], registered_by_customer_id="first")
     store.ensure_game_board_arrangement(game.game_id, trace_id="setup-board")
     return game.game_id
 
@@ -432,25 +429,18 @@ def test_named_companion_in_same_party_still_requires_independent_vote(store):
             channel=CHANNEL, external_user_id=account, customer_id=account, public_name=account,
             private_conversation_id=_private(account), can_private_message=True, is_friend=True,
         ))
-    game, _ = store.create_game(
-        conversation_id=_private("first"),
-        organizer_id="first",
-        organizer_name="first",
-        requirement={
+    game, _ = store.create_game(conversation_id=_private("first"), requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "2",
             "smoke_preference": "any",
             "planned_start_at": OPENING.isoformat(),
             "start_time_kind": "scheduled",
-        },
-        known_players=[{
+        }, trace_id="seed-named-party", known_players=[{
             "customer_id": "first",
             "display_name": "first",
             "seat_count": 2,
             "known_member_ids": ["first", "second"],
-        }],
-        trace_id="seed-named-party",
-    )
+        }], registered_by_customer_id="first")
     store.ensure_game_board_arrangement(game.game_id, trace_id="seed-named-party-board")
     assert _request(store, game.game_id).allowed
     questions = _questions(store)
@@ -575,9 +565,8 @@ def test_inquiry_confirmation_guard_keeps_ordinary_unrelated_actions_available(s
     game_id, update, _ = _pending_duration_inquiry(store)
     target = game_id
     if change == "other_game":
-        other, _ = store.create_game(conversation_id="other", organizer_id="other", organizer_name="其他顾客",
-            requirement={"planned_start_at": PROPOSED.isoformat(), "start_time_kind": "scheduled",
-                         "game_type": "hangzhou_mahjong", "stake": "2"}, known_players=[], trace_id="other-game")
+        other, _ = store.create_game(conversation_id="other", requirement={"planned_start_at": PROPOSED.isoformat(), "start_time_kind": "scheduled",
+                         "game_type": "hangzhou_mahjong", "stake": "2"}, trace_id="other-game", known_players=[{"customer_id": "other", "display_name": "其他顾客"}], registered_by_customer_id="other")
         target = other.game_id
     elif change == "intervening_private_exchange":
         _input(store, "guest", "这次按原约定，也可以打。", "different-terms", "different-terms-trace")

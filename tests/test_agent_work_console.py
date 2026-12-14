@@ -145,8 +145,7 @@ def test_silent_group_registration_finishes_model_wait_and_links_persisted_game(
     })
     trace.record("group-run", "llm_http_attempt_started", {"model": "fixture", "attempt": 1})
     assert agent_work_snapshot(runtime)["detail"]["call_started_at"]
-    game = Game(game_id="game_registered", conversation_id="internal-chat", organizer_id="private-customer",
-        organizer_name="私人姓名", requirement={"smoke_preference": "no_smoking", "recruitment_mode": "board_only"})
+    game = Game(game_id="game_registered", conversation_id="internal-chat", requirement={"smoke_preference": "no_smoking", "recruitment_mode": "board_only"})
     store.games[game.game_id] = game
     trace.record("group-run", "wechaty_managed_group_message_processed",
                  {"result": {"action": "register_self_recruitment", "game_id": game.game_id, "reply": ""}})
@@ -171,16 +170,12 @@ def test_game_board_displays_known_companions_without_turning_unregistered_seats
         channel="wechaty", external_user_id="wxid_test_companion", customer_id="companion-test-id",
         public_name="同行小文", private_conversation_id="private-test-conversation",
     ))
-    store.games["fixture-roster"] = Game(
-        game_id="fixture-roster", conversation_id="fixture-conversation",
-        organizer_id="host-test-id", organizer_name="内部备注", requirement={},
-        participants=[
+    store.games["fixture-roster"] = Game(game_id="fixture-roster", conversation_id="fixture-conversation", requirement={}, participants=[
             GameParticipant("host-test-id", "内部备注", status="joined", seat_count=3,
                             known_member_ids=["host-test-id", "companion-test-id"], anonymous_seat_count=1),
             GameParticipant("confirmed-test-id", "已确认的客人", status="confirmed"),
             GameParticipant("declined-test-id", "已退出的客人", status="declined"),
-        ],
-    )
+        ])
     board = agent_work_snapshot(SimpleNamespace(store=store, trace_recorder=trace))["games"][0]
     roster = board["roster"]
     assert roster["organizer"] == {"name": "桌主小岚", "is_seated": True}

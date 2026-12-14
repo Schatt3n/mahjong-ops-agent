@@ -28,10 +28,9 @@ def store(request, tmp_path):
 
 
 def table(store, *, prefix="original", seats=1, starts_in_hours=2):
-    game, _ = store.create_game(conversation_id=f"{prefix}-private", organizer_id=f"{prefix}-host",
-        organizer_name="桌主", requirement={"game_type": "hangzhou_mahjong", "stake": 1,
+    game, _ = store.create_game(conversation_id=f"{prefix}-private", requirement={"game_type": "hangzhou_mahjong", "stake": 1,
             "start_time_kind": "scheduled", "planned_start_at": (AT + timedelta(hours=starts_in_hours)).isoformat(),
-            "duration_hours": 5}, known_players=[], trace_id=f"{prefix}-create")
+            "duration_hours": 5}, trace_id=f"{prefix}-create", known_players=[{"customer_id": f"{prefix}-host", "display_name": "桌主"}], registered_by_customer_id=f"{prefix}-host")
     return store.join_game(game_id=game.game_id, customer_id="guest", display_name="顾客", seat_count=seats,
                            trace_id=f"{prefix}-claim")[0]
 

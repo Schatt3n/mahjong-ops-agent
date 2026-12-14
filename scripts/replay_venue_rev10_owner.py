@@ -21,7 +21,10 @@ from mahjong_agent_runtime.domains.context_builders.game_context import build_ga
 from mahjong_agent_runtime.domains.value_utils import smoke_value_set  # noqa: E402
 from mahjong_agent_runtime.llm import OpenAICompatibleAgentClient  # noqa: E402
 from mahjong_agent_runtime.models import DEFAULT_TZ, using_clock  # noqa: E402
-from scripts.replay_venue_consent import _deliver_replay_message, _delivered_reply, _successful_tools  # noqa: E402
+from scripts.eval_game_evidence import single_self_registered_seat  # noqa: E402
+from scripts.replay_venue_consent import (  # noqa: E402
+    _deliver_replay_message, _delivered_reply, _successful_tools,
+)
 from scripts.replay_venue_mixed_board import _business_state  # noqa: E402
 from scripts.replay_venue_rev10 import Rev10Archive, _ARCHIVE, _prepare_owner  # noqa: E402
 from scripts.run_venue_simulation import _model_execution, _real_roles, _select_local_model  # noqa: E402
@@ -189,8 +192,7 @@ def _seed(store, channel: SandboxChannel, prepared: dict) -> str | None:
         opened = table["participants"]["create_game"]
         host = opened["sender_id"]
         with using_clock(lambda: _local(opened["sent_at"])):
-            game, _ = store.create_game(conversation_id=channel.private_conversation_id(host), organizer_id=host,
-                organizer_name=channel.owner_friends[host], requirement=table["requirement"], known_players=[], trace_id="rev10-fixture-table")
+            game, _ = store.create_game(conversation_id=channel.private_conversation_id(host), requirement=table["requirement"], trace_id="rev10-fixture-table", known_players=[{"customer_id": host, "display_name": channel.owner_friends[host]}], registered_by_customer_id=host)
             new_game_id = game.game_id
             store.update_game_status(game_id=new_game_id, status=table["original_status"],
                 reason="恢复原有招募状态", trace_id="rev10-fixture-table")
@@ -245,9 +247,7 @@ def _soft_end_creation_checks(before, after, prepared, response) -> dict[str, bo
         "exactly_one_authorized_table_only": bool(
             game and created_id not in before[0]
             and {key: value for key, value in after[0].items() if key != created_id} == before[0]
-            and after[1:] == before[1:] and game["organizer_id"] == sender
-            and [(seat["customer_id"], seat["seat_count"]) for seat in game["participants"]
-                 if seat["status"] in {"confirmed", "joined"}] == [(sender, 1)]
+            and after[1:] == before[1:] and single_self_registered_seat(game, sender)
             and requirement.get("game_type") == expected["game_type"]
             and requirement.get("stake_range") == expected["stake_range"]),
         "verified_soft_timing_reaches_reply_without_table_duration": bool(

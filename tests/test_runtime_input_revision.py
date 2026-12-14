@@ -75,11 +75,7 @@ def test_latest_of_three_inputs_replans_with_all_raw_inputs_and_committed_state(
             if payload["current_message"]["message_id"] == "initial":
                 initial_calls += 1
                 if initial_calls == 1:
-                    return action(calls=[{"name": "create_game", "arguments": {
-                        "organizer_id": "customer", "organizer_name": "客户",
-                        "requirement": {"game_type": "red_center_mahjong", "stake": "1", "start_time_kind": "asap_when_full"},
-                        "known_players": [{"customer_id": "customer", "display_name": "客户"}],
-                    }, "reason": "已授权的首次动作"}])
+                    return action(calls=[{"name": "create_game", "arguments": {"requirement": {"game_type": "red_center_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": "customer", "display_name": "客户"}]}, "reason": "已授权的首次动作"}])
                 old_waiting.set()
                 assert release_old.wait(5)
                 return action(calls=[{"name": "update_context_checkpoint", "arguments": {

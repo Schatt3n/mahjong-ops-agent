@@ -72,10 +72,8 @@ def test_query_option_flexibility_preserves_authorized_recruitment_and_empty_hel
 def test_query_only_runtime_keeps_read_only_boundary_for_both_communication_paths(status, reply):
     """固定动作仅验证两条合法路径、审查与无写入边界，不冒充真实模型理解通过。"""
     store, trace = InMemoryAgentStore(), InMemoryTraceRecorder()
-    game, _ = store.create_game(conversation_id='other', organizer_id='host', organizer_name='牌友',
-        requirement={'game_type': 'national_standard_mahjong', 'stake': '2', 'smoke_preference': 'any',
-                     'start_time_kind': 'asap_when_full'},
-        known_players=[{'customer_id': 'host', 'display_name': '牌友', 'seat_count': 3}], trace_id='seed')
+    game, _ = store.create_game(conversation_id='other', requirement={'game_type': 'national_standard_mahjong', 'stake': '2', 'smoke_preference': 'any',
+                     'start_time_kind': 'asap_when_full'}, trace_id='seed', known_players=[{'customer_id': 'host', 'display_name': '牌友', 'seat_count': 3}], registered_by_customer_id='host')
     before = [value.to_dict() for value in store.games.values()]
     query = AgentAction(goal='仅查询现成局', objective_status='needs_tool', reasoning_summary='按已知条件查询',
         tool_calls=[ToolCall(name='search_current_games', call_id='read-current-games', arguments={'requirement': {

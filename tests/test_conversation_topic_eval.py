@@ -49,7 +49,7 @@ def local_client(case, *, remember_query=False):
             req = {'game_type': 'hangzhou_mahjong', 'stake': '1', 'smoke_preference': 'no_smoke', 'start_time_kind': 'asap_when_full'}
             if source['kind'] == 'delegation':
                 if step == 1: raw = action(tool='search_current_games', arguments={'requirement': req})
-                elif step == 2: raw = action(tool='create_game', arguments={'organizer_id': 'topic_customer', 'organizer_name': '客户', 'requirement': req, 'known_players': []})
+                elif step == 2: raw = action(tool='create_game', arguments={'requirement': req, "known_players": [{"customer_id": 'topic_customer', "display_name": '客户'}]})
                 elif step == 3:
                     created = next(item['result']['game']['game_id'] for item in payload['turn_tool_evidence'] if item['name'] == 'create_game')
                     raw = action(tool='search_customers', arguments={'game_id': created, 'requirement': req, 'exclude_customer_ids': ['topic_customer']})

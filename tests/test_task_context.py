@@ -66,14 +66,7 @@ def seed_finished_morning_task(store, *, conversation_id: str, customer_id: str)
         confidence=0.99,
         trace_id="trace_morning_memory",
     )
-    game, _ = store.create_game(
-        conversation_id=conversation_id,
-        organizer_id=customer_id,
-        organizer_name="A",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "start_time": "10:00"},
-        known_players=[],
-        trace_id="trace_morning_game",
-    )
+    game, _ = store.create_game(conversation_id=conversation_id, requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "start_time": "10:00"}, trace_id="trace_morning_game", known_players=[{"customer_id": customer_id, "display_name": "A"}], registered_by_customer_id=customer_id)
     store.update_game_status(
         game_id=game.game_id,
         status="inviting",
@@ -168,10 +161,7 @@ def test_expiration_at_new_task_boundary_does_not_reset_followup(tmp_path: Path,
     with using_clock(lambda: earlier.sent_at):
         day_one = manager.prepare(earlier, trace_id="day-one")
         store.append_user_turn(earlier, "day-one")
-        game, _ = store.create_game(conversation_id=earlier.conversation_id, organizer_id=earlier.sender_id,
-            organizer_name=earlier.sender_name, requirement={"start_time_kind": "asap_when_full"},
-            known_players=[{"customer_id": earlier.sender_id, "display_name": earlier.sender_name}],
-            trace_id="day-one-game")
+        game, _ = store.create_game(conversation_id=earlier.conversation_id, requirement={"start_time_kind": "asap_when_full"}, trace_id="day-one-game", known_players=[{"customer_id": earlier.sender_id, "display_name": earlier.sender_name}], registered_by_customer_id=earlier.sender_id)
 
     opening = inbound("opening", "上午下午都行", time + timedelta(hours=14))
     with using_clock(lambda: opening.sent_at):
@@ -201,13 +191,8 @@ def test_historical_game_status_supports_original_private_progress_without_activ
         source = UserMessage(conversation_id, "organizer", "顾客", "晚上帮我组一桌", message_id="start", sent_at=earlier)
         manager.prepare(source, trace_id="create")
         store.append_user_turn(source, "create")
-        game, _ = store.create_game(
-            conversation_id=conversation_id, organizer_id="organizer", organizer_name="不公开的备注",
-            requirement={"game_type": "sichuan_mahjong", "stake": "1", "smoke_preference": "no_smoking",
-                         "start_time_kind": "asap_when_full", "internal_note": "私下备注"},
-            known_players=[{"customer_id": "other", "display_name": "不应披露的人名"}],
-            trace_id="create",
-        )
+        game, _ = store.create_game(conversation_id=conversation_id, requirement={"game_type": "sichuan_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+                         "start_time_kind": "asap_when_full", "internal_note": "私下备注"}, trace_id="create", known_players=[{"customer_id": "organizer", "display_name": "不公开的备注"}, *([{"customer_id": "other", "display_name": "不应披露的人名"}])], registered_by_customer_id="organizer")
     next_day = earlier + timedelta(hours=16)
     messages = [
         UserMessage(conversation_id, "organizer", "顾客", "昨天那桌凑起来了吗", message_id="first", sent_at=next_day),
@@ -243,11 +228,7 @@ def test_historical_game_status_is_private_and_bound_to_same_organizer_and_conve
     store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "historical-scope.sqlite3")
     earlier = now() - timedelta(hours=13)
     with using_clock(lambda: earlier):
-        game, _ = store.create_game(
-            conversation_id="private:first", organizer_id="first", organizer_name="顾客",
-            requirement={"game_type": "sichuan_mahjong", "start_time_kind": "asap_when_full"},
-            known_players=[{"customer_id": "second", "display_name": "同桌"}], trace_id="create",
-        )
+        game, _ = store.create_game(conversation_id="private:first", requirement={"game_type": "sichuan_mahjong", "start_time_kind": "asap_when_full"}, trace_id="create", known_players=[{"customer_id": "first", "display_name": "顾客"}, *([{"customer_id": "second", "display_name": "同桌"}])], registered_by_customer_id="first")
     at = earlier + timedelta(hours=14)
     builder = AgentContextBuilder(store, ToolGateway(store))
     scenarios = [
@@ -274,6 +255,88 @@ def test_historical_game_status_is_private_and_bound_to_same_organizer_and_conve
         context_payload=built.payload, review_scope="reply_to_user",
     )
     assert "recent_own_closed_games" not in review
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("proxy", [True, False], ids=["proxy", "requester_withdrew"])
+def test_original_private_history_stays_with_request_after_seat_changes(tmp_path, backend, proxy):
+    """本人接管或原客退席后，席位登记变化不能把原私聊的历史查看权交给同桌。"""
+    path = tmp_path / "closed-request.sqlite3"
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(path)
+    request = UserMessage("dm:a", "a", "阿甲", "替阿乙约一桌" if proxy else "我跟阿乙约一桌")
+    original = TaskContextManager(store).prepare(request, trace_id="request").context
+    store.append_user_turn(request, "request")
+    players = [{"customer_id": "b", "display_name": "阿乙"}]
+    if not proxy:
+        players.insert(0, {"customer_id": "a", "display_name": "阿甲"})
+    game, _ = store.create_game(
+        conversation_id=request.conversation_id, registered_by_customer_id=request.sender_id,
+        requirement={"game_type": "sichuan_mahjong", "start_time_kind": "asap_when_full"},
+        known_players=players, trace_id="request",
+    )
+    store.record_candidate_reply(game_id=game.game_id, customer_id="b", display_name="阿乙",
+        status="confirmed", seat_count=1, trace_id="takeover")
+    if not proxy:
+        store.record_candidate_reply(game_id=game.game_id, customer_id="a", display_name="阿甲",
+            status="declined", seat_count=1, trace_id="withdraw")
+    store.update_game_status(game_id=game.game_id, status="cancelled", reason="营业结束", trace_id="close")
+    if backend == "sqlite":
+        store._connection.close()
+        store = SQLiteAgentStore(path)
+
+    saved = store.require_game(game.game_id)
+    assert saved.creation_task_context_id == original.task_context_id
+    assert "creation_task_context_id" not in saved.to_dict()
+    builder = AgentContextBuilder(store, ToolGateway(store))
+    for channel, sender in [("dm:a", "b"), ("dm:b", "b"), ("dm:b", "a")]:
+        other = UserMessage(channel, sender, "顾客", "前面那桌怎么样了")
+        assert "recent_own_closed_games" not in builder.build(other, trace_id="other").payload
+    follow_up = UserMessage("dm:a", "a", "阿甲", "前面那桌怎么样了")
+    TaskContextManager(store).prepare(follow_up, trace_id="follow-up")
+    closed, = builder.build(follow_up, trace_id="follow-up").payload["recent_own_closed_games"]
+    assert closed["game_id"] == game.game_id and closed["status"] == "cancelled"
+    assert "阿乙" not in str(closed)
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("with_task", [True, False])
+def test_same_conversation_seat_does_not_grant_private_request_projection(tmp_path, backend, with_task):
+    """同桌即使使用原会话标识也只读公开桌况，不能获取原委托人的内部名单及第三人草稿。"""
+    from mahjong_agent_runtime import ContextSummaryManager, StaticAgentClient
+    from mahjong_agent_runtime.domains.context_builders import build_game_context
+
+    store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "private-projection.sqlite3")
+    request = UserMessage("dm:a", "a", "阿甲", "我和阿乙约一桌")
+    if with_task:
+        TaskContextManager(store).prepare(request, trace_id="create")
+    store.append_user_turn(request, "create")
+    game, _ = store.create_game(
+        conversation_id="dm:a", registered_by_customer_id="a", trace_id="create",
+        requirement={"game_type": "sichuan_mahjong", "start_time_kind": "asap_when_full"},
+        known_players=[{"customer_id": "a", "display_name": "阿甲"}, {"customer_id": "b", "display_name": "阿乙"}],
+    )
+    store.create_invite_drafts(game_id=game.game_id, trace_id="invite", invitations=[
+        {"customer_id": "c", "display_name": "阿丙", "message_text": "来打吗？"},
+    ])
+    summaries = ContextSummaryManager(store=store, llm_client=StaticAgentClient([]))
+    own = summaries._build_summary_payload("dm:a")
+    assert own["active_games"][0]["participants"] and own["invite_drafts"][0]["customer_id"] == "c"
+    other, _ = store.activate_task_context(
+        conversation_id="dm:a", customer_id="b", trace_id="other", activity_at=now(), started_at=now(),
+        reason="new_goal", force_new=True, archive_previous=False,
+    )
+    other_context = build_game_context(store, conversation_id="dm:a", sender_id="b")
+    summary = summaries._build_summary_payload("dm:a", task_context_id=other.task_context_id)
+    for item in (other_context.model_contexts[0], summary["active_games"][0]):
+        assert item["game_id"] == game.game_id and item["seat_summary"]["remaining_seats"] == 2
+        assert "participants" not in item and "parties" not in item
+    assert summary["invite_drafts"] == []
+    if not with_task:
+        store.update_game_status(game_id=game.game_id, status="cancelled", reason="营业结束", trace_id="close")
+        followup = UserMessage("dm:a", "a", "阿甲", "前面那桌怎么样了")
+        TaskContextManager(store).prepare(followup, trace_id="later")
+        built = AgentContextBuilder(store, ToolGateway(store)).build(followup, trace_id="later")
+        assert "recent_own_closed_games" not in built.payload
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
@@ -387,14 +450,7 @@ def test_active_game_keeps_context_even_after_long_idle_gap() -> None:
     )
     first = manager.prepare(morning_message, trace_id="trace_active_morning")
     store.append_user_turn(morning_message, "trace_active_morning")
-    store.create_game(
-        conversation_id="active_game_chat",
-        organizer_id="A",
-        organizer_name="A",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "start_time": "19:00"},
-        known_players=[],
-        trace_id="trace_active_game",
-    )
+    store.create_game(conversation_id="active_game_chat", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "start_time": "19:00"}, trace_id="trace_active_game", known_players=[{"customer_id": "A", "display_name": "A"}], registered_by_customer_id="A")
 
     later_message = UserMessage(
         conversation_id="active_game_chat",
@@ -433,21 +489,14 @@ def test_future_appointment_recovers_task_history_after_global_window_is_crowded
     prepared = manager.prepare(appointment, trace_id="trace_future_appointment")
     store.append_user_turn(appointment, "trace_future_appointment")
     start_at = now() + timedelta(days=1)
-    game, _ = store.create_game(
-        conversation_id=appointment.conversation_id,
-        organizer_id="A",
-        organizer_name="A",
-        requirement={
+    game, _ = store.create_game(conversation_id=appointment.conversation_id, requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoking",
             "start_time_kind": "scheduled",
             "planned_start_at": start_at.isoformat(),
             "duration_hours": 4,
-        },
-        known_players=[],
-        trace_id="trace_future_game",
-    )
+        }, trace_id="trace_future_game", known_players=[{"customer_id": "A", "display_name": "A"}], registered_by_customer_id="A")
 
     # 活跃群聊很容易把原始预约挤出会话最近 60 轮；
     # 这些无关消息不能抹除任务证据。
@@ -618,21 +667,14 @@ def test_scheduled_future_task_recovers_original_context_after_another_task_beco
     )
     original = manager.prepare(appointment, trace_id="trace_scheduled_source")
     store.append_user_turn(appointment, "trace_scheduled_source")
-    game, _ = store.create_game(
-        conversation_id=appointment.conversation_id,
-        organizer_id="A",
-        organizer_name="A",
-        requirement={
+    game, _ = store.create_game(conversation_id=appointment.conversation_id, requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoking",
             "start_time_kind": "scheduled",
             "planned_start_at": (now() + timedelta(days=1)).isoformat(),
             "duration_hours": 4,
-        },
-        known_players=[],
-        trace_id="trace_scheduled_game",
-    )
+        }, trace_id="trace_scheduled_game", known_players=[{"customer_id": "A", "display_name": "A"}], registered_by_customer_id="A")
     scheduled = store.scheduled_task_for_game(game.game_id)
     assert scheduled is not None
 
@@ -853,14 +895,7 @@ def test_temporary_candidate_exclusion_does_not_leak_into_next_task(tmp_path: Pa
     )
     assert store.task_memory_excluded_customer_ids(conversation_id, ["A"]) == ["B"]
 
-    game, _ = store.create_game(
-        conversation_id=conversation_id,
-        organizer_id="A",
-        organizer_name="A",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "start_mode": "asap_when_full"},
-        known_players=[],
-        trace_id="trace_candidate_game",
-    )
+    game, _ = store.create_game(conversation_id=conversation_id, requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "start_mode": "asap_when_full"}, trace_id="trace_candidate_game", known_players=[{"customer_id": "A", "display_name": "A"}], registered_by_customer_id="A")
     store.update_game_status(
         game_id=game.game_id,
         status="cancelled",

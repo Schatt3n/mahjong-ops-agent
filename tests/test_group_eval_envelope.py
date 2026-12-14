@@ -218,13 +218,8 @@ def test_group_eval_reuses_identity_isolation_and_public_board_without_private_c
         text=private_canary, message_id="private-observation",
     ), "private-seed")
     store.upsert_customer(CustomerProfile(customer_id="owner", display_name="PRIVATE_DISPLAY_CANARY", public_name="公开昵称"))
-    game, _ = store.create_game(
-        conversation_id="private:owner", organizer_id="owner", organizer_name="PRIVATE_DISPLAY_CANARY",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "无烟",
-                     "start_time_kind": "asap_when_full", "user_visible_summary": "三缺一"},
-        known_players=[{"customer_id": "owner", "display_name": "PRIVATE_DISPLAY_CANARY", "seat_count": 3}],
-        trace_id="board-seed",
-    )
+    game, _ = store.create_game(conversation_id="private:owner", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "无烟",
+                     "start_time_kind": "asap_when_full", "user_visible_summary": "三缺一"}, trace_id="board-seed", known_players=[{"customer_id": "owner", "display_name": "PRIVATE_DISPLAY_CANARY", "seat_count": 3}], registered_by_customer_id="owner")
     store.link_game_conversation(GameConversationLink(
         link_id="board-link", game_id=game.game_id, conversation_id="private:owner", room_id="public-room",
         customer_id="owner", link_type="board_import",

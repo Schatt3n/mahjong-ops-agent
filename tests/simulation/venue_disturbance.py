@@ -138,15 +138,10 @@ class VenueDisturbances:
         term = default_terminology_repository().first_match(person.preferred_game, categories={"game_type"})
         players = (*others, person) if include_customer else others
         with using_clock(lambda: start - timedelta(hours=1)):
-            game, _ = self.store.create_game(
-                conversation_id=self.channel.private_conversation_id(others[0].sender_id),
-                organizer_id=others[0].sender_id, organizer_name=others[0].name,
-                requirement={"game_type": term.term.canonical["requested_game"], "start_time_kind": "scheduled",
+            game, _ = self.store.create_game(conversation_id=self.channel.private_conversation_id(others[0].sender_id), requirement={"game_type": term.term.canonical["requested_game"], "start_time_kind": "scheduled",
                              "planned_start_at": start.isoformat(), "start_time": start.strftime("%H:%M"),
                              "duration_kind": "fixed", "duration_hours": duration, "stake": str(person.stake_min),
-                             "smoke_preference": "no_smoking"},
-                known_players=[], trace_id=f"disturbance-setup:{person.sender_id}:{start.isoformat()}",
-            )
+                             "smoke_preference": "no_smoking"}, trace_id=f"disturbance-setup:{person.sender_id}:{start.isoformat()}", known_players=[{"customer_id": others[0].sender_id, "display_name": others[0].name}], registered_by_customer_id=others[0].sender_id)
             for player in players[1:]:
                 self.store.join_game(game_id=game.game_id, customer_id=player.sender_id,
                                      display_name=player.name, seat_count=1,

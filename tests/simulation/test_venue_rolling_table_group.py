@@ -71,12 +71,7 @@ def _game(scenario, *, ready):
     """由实际业务预约接口形成一张人齐开的三席或四席牌局。"""
     store = scenario.channel.runtime.store
     with using_clock(lambda: _AT - timedelta(minutes=1)):
-        game, _ = store.create_game(
-            conversation_id=scenario.channel.private_conversation_id(_HOST), organizer_id=_HOST,
-            organizer_name=_PEOPLE[0].name, known_players=[],
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "asap_when_full"},
-            trace_id="table-create",
-        )
+        game, _ = store.create_game(conversation_id=scenario.channel.private_conversation_id(_HOST), requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}, trace_id="table-create", known_players=[{"customer_id": _HOST, "display_name": _PEOPLE[0].name}], registered_by_customer_id=_HOST)
         for person in _PEOPLE[1:(4 if ready else 3)]:
             game, _ = store.join_game(game_id=game.game_id, customer_id=person.sender_id,
                 display_name=person.name, trace_id=f"table-confirm:{person.sender_id}")
@@ -92,9 +87,7 @@ def _two_companion_game(scenario, *, planned_start):
     if planned_start is not None:
         terms.update(start_time_kind="scheduled", planned_start_at=planned_start.isoformat())
     with using_clock(lambda: _V5_AT - timedelta(minutes=35)):
-        first, _ = store.create_game(conversation_id=scenario.channel.private_conversation_id(_HOST),
-            organizer_id=_HOST, organizer_name=_PEOPLE[0].name, requirement=terms, trace_id="v5-create-three",
-            known_players=[{"customer_id": _HOST, "seat_count": 3, "anonymous_seat_count": 2}])
+        first, _ = store.create_game(conversation_id=scenario.channel.private_conversation_id(_HOST), requirement=terms, trace_id="v5-create-three", known_players=[{"display_name": _PEOPLE[0].name, "customer_id": _HOST, "seat_count": 3, "anonymous_seat_count": 2}], registered_by_customer_id=_HOST)
     assert first.status == GameStatus.FORMING and first.remaining_seats() == 1
     with using_clock(lambda: _V5_AT):
         ready, _ = store.join_game(game_id=first.game_id, customer_id=_B, display_name=_PEOPLE[1].name,
@@ -308,13 +301,7 @@ def test_binding_the_fourth_contact_wakes_existing_table_shop_once(tmp_path):
     scenario = _open(tmp_path, shop)
     store = scenario.channel.runtime.store
     with using_clock(lambda: _AT - timedelta(minutes=1)):
-        game, _ = store.create_game(
-            conversation_id=scenario.channel.private_conversation_id(_HOST), organizer_id=_HOST,
-            organizer_name=_PEOPLE[0].name,
-            known_players=[{"customer_id": _HOST, "seat_count": 2, "anonymous_seat_count": 1}],
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "asap_when_full"},
-            trace_id="companion-table",
-        )
+        game, _ = store.create_game(conversation_id=scenario.channel.private_conversation_id(_HOST), requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}, trace_id="companion-table", known_players=[{"display_name": _PEOPLE[0].name, "customer_id": _HOST, "seat_count": 2, "anonymous_seat_count": 1}], registered_by_customer_id=_HOST)
         for person in _PEOPLE[1:3]:
             store.join_game(game_id=game.game_id, customer_id=person.sender_id, display_name=person.name,
                             trace_id=f"confirmed:{person.sender_id}")

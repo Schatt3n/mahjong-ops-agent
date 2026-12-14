@@ -98,8 +98,8 @@ def _same_turn_evidence(store, conversation_id: str, sender_id: str, trace_id: s
 
 
 def _contacts(game: Game) -> list[str]:
-    """每个已承诺座位方由其登记联系人答复；桌主始终负责自己的决定。"""
-    return sorted({game.organizer_id} | {
+    """每个已承诺座位方由其登记联系人答复，不再硬塞已退席或不占座的发起人。"""
+    return sorted({
         party.contact_id for party in game.parties if party.status in {"joined", "confirmed"} and party.contact_id
     })
 
@@ -179,7 +179,7 @@ def _candidate_private_routes(store, game: Game, candidate_id: str, conversation
 def _route(store, game: Game, candidate_id: str, candidate_conversation_id: str, *, room_id: str | None = None):
     """同一授权牌局来源渠道须能联系所有责任方，联系不齐便不能给出整桌同意。"""
     accounts = _contacts(game)
-    if not game.organizer_id or candidate_id in accounts:
+    if not accounts or candidate_id in accounts:
         return None
     for policy, candidate in _candidate_private_routes(store, game, candidate_id, candidate_conversation_id, room_id=room_id):
         contacts = {account: _contact(store, account, policy.channel) for account in accounts}

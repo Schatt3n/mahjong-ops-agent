@@ -145,8 +145,8 @@ def test_customer_notification_context_uses_public_projection_only() -> None:
     )
 
     serialized = json.dumps([trigger.payload for trigger in runtime.triggers], ensure_ascii=False)
-    assert game.organizer_id not in serialized
-    assert game.organizer_name not in serialized
+    assert game.primary_participant().customer_id not in serialized
+    assert game.primary_participant().display_name not in serialized
     assert "requesting_party" not in serialized
     assert "seat_claims" not in serialized
     assert identity.customer_id not in serialized
@@ -240,19 +240,12 @@ def test_time_conflict_rejects_claim() -> None:
     _, _, board, claims, _ = _stack(store)
     _, snapshot = _open_game(store, board)
     identity = _identity(store, "busy", friend=True, public_name="忙碌用户")
-    store.create_game(
-        conversation_id="private-busy",
-        organizer_id=identity.customer_id,
-        organizer_name="忙碌用户",
-        requirement={
+    store.create_game(conversation_id="private-busy", requirement={
             "start_time_kind": "scheduled",
             "planned_start_at": TEST_NOW.replace(hour=14, minute=30).isoformat(),
             "duration_hours": 4,
             "known_player_count": 1,
-        },
-        known_players=[],
-        trace_id="trace-busy-game",
-    )
+        }, trace_id="trace-busy-game", known_players=[{"customer_id": identity.customer_id, "display_name": "忙碌用户"}], registered_by_customer_id=identity.customer_id)
 
     result = claims.process_claim(
         _group_message("1来", "busy", message_id="claim-busy", quote=snapshot.external_message_id),
@@ -347,8 +340,8 @@ def test_group_context_includes_public_room_board_without_participant_identity()
     assert built.payload["group_room_board_games"][0]["game_id"] == game.game_id
     assert built.payload["group_room_board_games"][0]["seat_code"] == "371"
     serialized = json.dumps(built.payload["group_room_board_games"], ensure_ascii=False)
-    assert game.organizer_id not in serialized
-    assert game.organizer_name not in serialized
+    assert game.primary_participant().customer_id not in serialized
+    assert game.primary_participant().display_name not in serialized
     assert "requesting_party" not in serialized
     assert "seat_claims" not in serialized
 

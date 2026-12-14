@@ -59,10 +59,9 @@ def test_waiting_match_is_reviewed_and_delivered_once(tmp_path, monkeypatch, bac
         }), trace_id="register-delegation", conversation_id=recipient, sender_id="a", sender_name="甲",
         step_index=1, source_message_id="authorized-wait")
         demand_id = registration.result["waiting_demand"]["demand_id"]
-        new_table, _ = store.create_game(conversation_id=channel.private_conversation_id("b"), organizer_id="b",
-            organizer_name="乙", requirement={"game_type": "hangzhou_mahjong", "stake": "1",
+        new_table, _ = store.create_game(conversation_id=channel.private_conversation_id("b"), requirement={"game_type": "hangzhou_mahjong", "stake": "1",
                 "start_time_kind": "scheduled", "planned_start_at": (at + timedelta(hours=2)).isoformat(),
-                "duration_hours": 3}, known_players=[], trace_id="open-table")
+                "duration_hours": 3}, trace_id="open-table", known_players=[{"customer_id": "b", "display_name": "乙"}], registered_by_customer_id="b")
         assert runtime.match_trigger.match_game(new_table.game_id, trace_id="match", source_tool="create_game") == [demand_id]
         task, = [task for task in store.scheduled_tasks.values() if task.task_type == WAITING_MATCH_NOTICE_TASK_TYPE]
         assert delivered_waiting_game_ids(store, conversation_id=recipient, sender_id="a") == set()

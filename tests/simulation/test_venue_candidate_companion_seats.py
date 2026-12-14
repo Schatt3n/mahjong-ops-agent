@@ -27,11 +27,7 @@ def store(request, tmp_path):
 
 def _create(store, *, known_players=()):
     """从一位发起人的真实牌局开始，已绑定的同行由可信夹具初始化。"""
-    game, _ = store.create_game(
-        conversation_id="host-conversation", organizer_id=_HOST, organizer_name="发起人",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "asap_when_full"},
-        known_players=list(known_players), trace_id="create",
-    )
+    game, _ = store.create_game(conversation_id="host-conversation", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}, trace_id="create", known_players=[{"customer_id": _HOST, "display_name": "发起人"}, *(list(known_players))], registered_by_customer_id=_HOST)
     return game
 
 

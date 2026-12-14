@@ -37,9 +37,7 @@ def _task(store, *, channel="wechaty", outbound=True, friend=True):
         outbound_enabled=outbound))
     store.upsert_channel_identity(ChannelIdentity(channel, "exact-contact", "guest", "退群顾客", "dm:guest",
         can_private_message=friend, is_friend=friend))
-    game, _ = store.create_game(conversation_id="private-host-origin", organizer_id="host", organizer_name="其他客户",
-        requirement={"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "asap_when_full"},
-        known_players=[], trace_id="game-created")
+    game, _ = store.create_game(conversation_id="private-host-origin", requirement={"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "asap_when_full"}, trace_id="game-created", known_players=[{"customer_id": "host", "display_name": "其他客户"}], registered_by_customer_id="host")
     store.link_game_conversation(GameConversationLink("table-link", game.game_id, "table-conversation", room_id, None,
         "table_group"))
     task = plan_table_departure_follow_up(store, room_id=room_id, game_id=game.game_id, customer_id="guest",

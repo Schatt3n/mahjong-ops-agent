@@ -287,7 +287,9 @@ class SQLiteGroupChatStoreMixin:
         stamp = at or now()
         game = self.require_game(game_id)
         links = self.game_conversation_links(game_id=game_id)
-        switch = self.get_recent_active_channel_switch(game.organizer_id, at=stamp)
+        primary = game.primary_participant()
+        primary_customer_id = primary.customer_id if primary else ""
+        switch = self.get_recent_active_channel_switch(primary_customer_id, at=stamp) if primary_customer_id else None
         dedicated_elsewhere = {link.room_id for link in current_table_group_links(self, stamp) if link.game_id != game_id}
         policies = board_room_candidates(game, (p for p in self._board_room_policies()
                                                 if p.room_id not in dedicated_elsewhere), links, switch)
@@ -302,7 +304,7 @@ class SQLiteGroupChatStoreMixin:
                 self._link_game_conversation_in_transaction(GameConversationLink(
                     link_id=new_id("game_conversation_link"), game_id=game_id,
                     conversation_id=game.conversation_id, room_id=policy.room_id,
-                    customer_id=game.organizer_id, link_type=link_type,
+                    customer_id=primary_customer_id, link_type=link_type,
                 ))
             snapshot = self.get_latest_board_snapshot(policy.room_id)
             already_published = snapshot is not None and any(item.game_id == game_id for item in snapshot.items)

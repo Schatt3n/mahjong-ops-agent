@@ -192,10 +192,9 @@ def test_replay_compares_timestamp_instant_after_store_timezone_normalization(st
 def board_fixture(store):
     games=[]
     for index,start in enumerate(('19:30','20:00')):
-        game,_=store.create_game(conversation_id=f'private-board-{index}',organizer_id=f'other-{index}',
-            organizer_name='PRIVATE_PARTICIPANT',requirement={'requested_game':'hangzhou_mahjong','stake':'0.5',
+        game,_=store.create_game(conversation_id=f'private-board-{index}', requirement={'requested_game':'hangzhou_mahjong','stake':'0.5',
             'smoke_preference':'no_smoking','start_time':f'2026-11-06T{start}:00+08:00',
-            'known_player_count':3,'internal_note':'PRIVATE_NOTE'},known_players=[],trace_id='seed')
+            'known_player_count':3,'internal_note':'PRIVATE_NOTE'}, trace_id='seed', known_players=[{"customer_id": f'other-{index}', "display_name": 'PRIVATE_PARTICIPANT'}], registered_by_customer_id=f'other-{index}')
         games.append(game)
     def save(snapshot_id,external,ordered):
         return store.save_board_snapshot(BoardSnapshot(snapshot_id=snapshot_id,room_id='room',

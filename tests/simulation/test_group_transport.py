@@ -25,12 +25,9 @@ def action(user, text, sequence=1):
 
 def seed_private_option(store, host, *, occupied=3):
     """用其他客户的真实待组局测试发送条件，原请求者仍未入局。"""
-    game, _ = store.create_game(conversation_id=f'sim:private:{host.customer_id}',
-        organizer_id=host.customer_id, organizer_name=host.display_name,
-        requirement={'game_type': 'national_standard_mahjong', 'stake': '1', 'smoke_preference': 'no_smoke',
-                     'start_time_kind': 'asap_when_full', 'requesting_party': {'seat_count': occupied}},
-        known_players=[{'customer_id': host.customer_id, 'display_name': host.display_name,
-                        'status': 'confirmed', 'seat_count': occupied}], trace_id='seed-private-option')
+    game, _ = store.create_game(conversation_id=f'sim:private:{host.customer_id}', requirement={'game_type': 'national_standard_mahjong', 'stake': '1', 'smoke_preference': 'no_smoke',
+                     'start_time_kind': 'asap_when_full', 'requesting_party': {'seat_count': occupied}}, trace_id='seed-private-option', known_players=[{'customer_id': host.customer_id, 'display_name': host.display_name,
+                        'status': 'confirmed', 'seat_count': occupied}], registered_by_customer_id=host.customer_id)
     assert game.status.value == 'forming'
     return game
 

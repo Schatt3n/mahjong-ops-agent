@@ -66,10 +66,8 @@ def _run(tmp_path, *, planned):
                              identities={person.sender_id: person.name for person in _PEOPLE})
     filled_at = planned - timedelta(minutes=75)
     with using_clock(lambda: filled_at):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id(_HOST), organizer_id=_HOST,
-            organizer_name=_PEOPLE[0].name, known_players=[], trace_id="overnight-seat-1",
-            requirement={"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "no_smoking",
-                         "start_time_kind": "asap_when_full", "duration_hours": 4})
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id(_HOST), trace_id="overnight-seat-1", requirement={"game_type": "hangzhou_mahjong", "stake": 1, "smoke_preference": "no_smoking",
+                         "start_time_kind": "asap_when_full", "duration_hours": 4}, known_players=[{"customer_id": _HOST, "display_name": _PEOPLE[0].name}], registered_by_customer_id=_HOST)
         for person in _PEOPLE[1:4]:
             game, _ = store.join_game(game_id=game.game_id, customer_id=person.sender_id, display_name=person.name,
                                      trace_id=f"overnight-seat:{person.sender_id}")

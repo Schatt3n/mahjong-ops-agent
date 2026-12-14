@@ -415,19 +415,14 @@ def test_real_search_and_archived_tool_turn_only_send_public_table_facts(store):
             ('current', 'sichuan_mahjong', 20, {'min': 2.0, 'max': 3.0}),
         ):
             organizer = f'RESTRICTED_{key}_ORGANIZER'
-            games[key], _ = store.create_game(
-                conversation_id=f'RESTRICTED_{key}_CONVERSATION', organizer_id=organizer, organizer_name=organizer,
-                requirement={'game_type': game_type, 'planned_start_at': at.replace(hour=hour).isoformat(),
+            games[key], _ = store.create_game(conversation_id=f'RESTRICTED_{key}_CONVERSATION', requirement={'game_type': game_type, 'planned_start_at': at.replace(hour=hour).isoformat(),
                              'stake_range': stakes, 'duration_hours': 3, 'private_note': f'RESTRICTED_{key}_NOTE',
-                             'user_visible_summary': f'RESTRICTED_{key}_SUMMARY'},
-                known_players=[{'customer_id': organizer, 'display_name': organizer},
-                               {'customer_id': f'RESTRICTED_{key}_MEMBER', 'display_name': '同桌'}],
-                trace_id=f'seed-{key}',
-            )
+                             'user_visible_summary': f'RESTRICTED_{key}_SUMMARY'}, trace_id=f'seed-{key}', known_players=[{'customer_id': organizer, 'display_name': organizer},
+                               {'customer_id': f'RESTRICTED_{key}_MEMBER', 'display_name': '同桌'}], registered_by_customer_id=organizer)
         assert runtime.receive_user_message(previous, trace_id=archive_trace)['accepted']
         old_requirement = {'game_type': 'hangzhou_mahjong'}
         old_matches = store.search_current_games(old_requirement, sender_id=previous.sender_id, conversation_id=conversation_id)
-        assert len(old_matches) == 1 and old_matches[0]['game']['organizer_id'] == games['archived'].organizer_id
+        assert len(old_matches) == 1 and old_matches[0]['game']['game_id'] == games['archived'].game_id
         archived_text = json.dumps([ToolResult('search_current_games', True, True, call_id='archived-lookup', result={
             'requirement': old_requirement, 'matches': old_matches, 'alternatives': [],
             'customer_reply_contract': current_game_search_reply_contract(old_requirement, old_matches),

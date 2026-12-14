@@ -26,13 +26,8 @@ def _scenario(tmp_path, *, anonymous=False, ready=True):
     """使用实际业务接口形成具名或带一位匿名同行的牌桌。"""
     store = SQLiteAgentStore(tmp_path / "agent.sqlite3")
     with using_clock(lambda: _OPENED - timedelta(minutes=5)):
-        game, _ = store.create_game(
-            conversation_id="organizer-inbox", organizer_id=_HOST, organizer_name=_ACTORS[0].name,
-            known_players=[{"customer_id": _HOST, "seat_count": 2, "anonymous_seat_count": 1}] if anonymous else [],
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
-                         "start_time_kind": "scheduled", "planned_start_at": _OPENED.replace(hour=19, minute=0).isoformat()},
-            trace_id="game-request",
-        )
+        game, _ = store.create_game(conversation_id="organizer-inbox", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+                         "start_time_kind": "scheduled", "planned_start_at": _OPENED.replace(hour=19, minute=0).isoformat()}, trace_id="game-request", known_players=[{"customer_id": _HOST, "display_name": _ACTORS[0].name}, *([{"customer_id": _HOST, "seat_count": 2, "anonymous_seat_count": 1}] if anonymous else [])], registered_by_customer_id=_HOST)
         others = (1, 2) if anonymous else (1, 2, 3)
         for index in others if ready else others[:-1]:
             actor = _ACTORS[index]

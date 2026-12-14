@@ -42,18 +42,11 @@ def _future_requirement(start_at, *, stake: str = "0.5") -> dict:
 def test_iso_start_time_is_used_by_lifecycle_and_recruitment_policy():
     store = InMemoryAgentStore()
     start_at = now() + timedelta(hours=8)
-    game = store.create_game(
-        conversation_id="future_iso_start_time",
-        organizer_id="customer_a",
-        organizer_name="客户A",
-        requirement={
+    game = store.create_game(conversation_id="future_iso_start_time", requirement={
             **_future_requirement(start_at),
             "start_time": start_at.isoformat(),
             "planned_start_at": None,
-        },
-        known_players=[],
-        trace_id="trace_future_iso_start_time",
-    )[0]
+        }, trace_id="trace_future_iso_start_time", known_players=[{"customer_id": "customer_a", "display_name": "客户A"}], registered_by_customer_id="customer_a")[0]
 
     assert game.planned_start_at == start_at
     assert game.planned_end_at == start_at + timedelta(hours=4)
@@ -66,12 +59,7 @@ def test_iso_start_time_is_used_by_lifecycle_and_recruitment_policy():
 def test_create_game_normalizes_role_label_without_losing_requester_seats():
     store = InMemoryAgentStore()
     start_at = now() + timedelta(hours=8)
-    game = store.create_game(
-        conversation_id="future_requester_seats",
-        organizer_id="customer_a",
-        organizer_name="客户A",
-        requirement=_future_requirement(start_at),
-        known_players=[
+    game = store.create_game(conversation_id="future_requester_seats", requirement=_future_requirement(start_at), trace_id="trace_future_requester_seats", known_players=[
             {
                 "customer_id": "customer_a",
                 "display_name": "客户A",
@@ -80,9 +68,7 @@ def test_create_game_normalizes_role_label_without_losing_requester_seats():
                 "known_member_ids": ["customer_a"],
                 "anonymous_seat_count": 1,
             }
-        ],
-        trace_id="trace_future_requester_seats",
-    )[0]
+        ], registered_by_customer_id="customer_a")[0]
 
     assert game.participants[0].status == "joined"
     assert game.seat_summary()["claimed_seats"] == 2
@@ -90,21 +76,14 @@ def test_create_game_normalizes_role_label_without_losing_requester_seats():
 
 
 def _create_future_game(store, start_at, *, conversation_id: str = "future_owner", stake: str = "0.5"):
-    return store.create_game(
-        conversation_id=conversation_id,
-        organizer_id="customer_a",
-        organizer_name="客户A",
-        requirement=_future_requirement(start_at, stake=stake),
-        known_players=[
+    return store.create_game(conversation_id=conversation_id, requirement=_future_requirement(start_at, stake=stake), trace_id=f"trace_create_{conversation_id}", known_players=[
             {
                 "customer_id": "customer_a",
                 "display_name": "客户A",
                 "status": "confirmed",
                 "seat_count": 1,
             }
-        ],
-        trace_id=f"trace_create_{conversation_id}",
-    )[0]
+        ], registered_by_customer_id="customer_a")[0]
 
 
 def _action_json(*, status: str, tool_calls: list[dict] | None = None, reply: str = "") -> str:
@@ -319,6 +298,131 @@ def test_cancelling_future_game_cancels_pending_recruitment_task(kind: str, tmp_
     assert task.status == ScheduledTaskStatus.CANCELLED
 
 
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+@pytest.mark.parametrize("proxy", [True, False], ids=["proxy", "requester_withdrew"])
+def test_scheduled_recruitment_keeps_original_conversation_subject(kind, proxy, tmp_path, monkeypatch):
+    """代约、接管、退席及重新排期都不能把别人的身份接入原会话。"""
+    from mahjong_agent_runtime.models import using_clock
+    from mahjong_agent_runtime.task_context import TaskContextManager
+    from scripts import agent_runtime_app as app
+
+    store = _store(kind, tmp_path)
+    request = UserMessage("dm:a", "a", "阿甲", "替阿乙组一桌" if proxy else "我和阿乙约一桌")
+    store.upsert_customer(CustomerProfile("a", "阿甲"))
+    original = TaskContextManager(store).prepare(request, trace_id="origin").context
+    store.append_user_turn(request, "origin")
+    private = UserMessage("dm:b", "b", "阿乙", "阿乙的无关私聊原文")
+    TaskContextManager(store).prepare(private, trace_id="private")
+    store.append_user_turn(private, "private")
+    players = [{"customer_id": "b", "display_name": "阿乙"}]
+    if not proxy:
+        players.insert(0, {"customer_id": "a", "display_name": "阿甲"})
+    game, _ = store.create_game(
+        conversation_id=request.conversation_id, registered_by_customer_id=request.sender_id,
+        requirement=_future_requirement(now() + timedelta(hours=8)),
+        known_players=players, trace_id="origin",
+    )
+    task = store.scheduled_task_for_game(game.game_id)
+    assert (task.conversation_id, task.subject_id, task.subject_name) == ("dm:a", "a", "阿甲")
+    assert task.payload["task_context_id"] == original.task_context_id
+
+    if proxy:
+        store.record_candidate_reply(game_id=game.game_id, customer_id="b", display_name="阿乙",
+            status="confirmed", seat_count=1, trace_id="takeover")
+    else:
+        store.record_candidate_reply(game_id=game.game_id, customer_id="a", display_name="阿甲",
+            status="declined", seat_count=1, trace_id="withdraw")
+    replacement, _ = store.activate_task_context(
+        conversation_id="dm:a", customer_id="a", trace_id="new-goal", activity_at=now(), started_at=now(),
+        reason="new_goal", force_new=True, archive_previous=False,
+    )
+    assert replacement.task_context_id != original.task_context_id
+    game, _ = store.update_game_requirement(
+        game_id=game.game_id, requirement_patch={"planned_start_at": (now() + timedelta(hours=9)).isoformat()},
+        reason="推迟开场", trace_id="reschedule",
+    )
+    assert game.active_participant_ids() == {"b"}
+    task = store.scheduled_task_for_game(game.game_id)
+    assert task.subject_id == "a" and task.payload["task_context_id"] == original.task_context_id
+    client = StaticAgentClient(outputs=[_action_json(status="completed", reply="内部招募检查已完成。")])
+    runtime = AgentRuntime(llm_client=client, store=store, trace_recorder=InMemoryTraceRecorder())
+    monkeypatch.setattr(app, "get_runtime", lambda: runtime)
+    scheduler = ScheduledAgentTaskScheduler(store, app.handle_due_scheduled_agent_task, runtime.trace_recorder)
+    with using_clock(lambda: task.due_at):
+        assert scheduler.run_task_once(task.task_id, at=task.due_at) == 1
+    assert store.scheduled_task_for_game(game.game_id).status == ScheduledTaskStatus.COMPLETED
+    payload = json.loads(client.calls[0]["messages"][-1]["content"])
+    message = payload["current_message"]
+    assert (message["conversation_id"], message["sender_id"], message["sender_name"]) == ("dm:a", "a", "阿甲")
+    assert [item["task_context_id"] for item in payload["recovered_task_contexts"]] == [original.task_context_id]
+    assert request.text in str(payload) and private.text not in str(payload)
+    assert store.recent_turns("dm:a", 1)[0].metadata["delivery_mode"] == "internal_only"
+    assert store.recent_turns("dm:b", 1)[0].content == private.text
+    assert not store.outbound_message_drafts
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_first_future_window_after_proxy_takeover_checks_source_before_opening(kind, tmp_path, monkeypatch):
+    """先确认后延期时，原委托会话仍属代约人；错绑凭证须在开启招募前拒绝。"""
+    from dataclasses import replace
+    from mahjong_agent_runtime.models import using_clock
+    from mahjong_agent_runtime.task_context import TaskContextManager
+    from scripts import agent_runtime_app as app
+
+    store = _store(kind, tmp_path)
+    request = UserMessage("dm:a", "a", "阿甲", "替阿乙组一桌")
+    original = TaskContextManager(store).prepare(request, trace_id="origin").context
+    store.append_user_turn(request, "origin")
+    game, _ = store.create_game(
+        conversation_id="dm:a", registered_by_customer_id="a", trace_id="origin",
+        requirement=_future_requirement(now() + timedelta(hours=1)),
+        known_players=[{"customer_id": "b", "display_name": "阿乙"}],
+    )
+    assert store.scheduled_task_for_game(game.game_id) is None
+    store.record_candidate_reply(game_id=game.game_id, customer_id="b", display_name="阿乙",
+        status="confirmed", seat_count=1, trace_id="takeover")
+    game, _ = store.update_game_requirement(
+        game_id=game.game_id, requirement_patch={"planned_start_at": (now() + timedelta(hours=8)).isoformat()},
+        reason="推迟开场", trace_id="postpone",
+    )
+    task = store.scheduled_task_for_game(game.game_id)
+    assert task.subject_id == "a" and task.payload["task_context_id"] == original.task_context_id
+    client = StaticAgentClient(outputs=[])
+    runtime = AgentRuntime(llm_client=client, store=store, trace_recorder=InMemoryTraceRecorder())
+    monkeypatch.setattr(app, "get_runtime", lambda: runtime)
+    with using_clock(lambda: task.due_at):
+        with pytest.raises(ValueError, match="conversation mismatch"):
+            app.handle_due_scheduled_agent_task(replace(task, conversation_id="dm:b"), "wrong-conversation")
+        with pytest.raises(ValueError, match="task context mismatch"):
+            app.handle_due_scheduled_agent_task(replace(task, subject_id="b"), "wrong-subject")
+        with pytest.raises(ValueError, match="task context mismatch"):
+            app.handle_due_scheduled_agent_task(replace(task, payload={}), "missing-task")
+    assert not client.calls
+    assert store.require_game(game.game_id).recruitment_status == RecruitmentStatus.SCHEDULED
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_unbound_proxy_takeover_cannot_leave_a_partial_reschedule(kind, tmp_path):
+    """缺少原任务且登记人已改变时，首次排期拒绝须连同改期和迁移记录一起撤销。"""
+    store = _store(kind, tmp_path)
+    game, _ = store.create_game(
+        conversation_id="dm:a", registered_by_customer_id="a", trace_id="origin",
+        requirement=_future_requirement(now() + timedelta(hours=1)),
+        known_players=[{"customer_id": "b", "display_name": "阿乙"}],
+    )
+    store.record_candidate_reply(game_id=game.game_id, customer_id="b", display_name="阿乙",
+        status="confirmed", seat_count=1, trace_id="takeover")
+    before = store.require_game(game.game_id).to_dict()
+    with pytest.raises(ValueError, match="registered conversation subject"):
+        store.update_game_requirement(
+            game_id=game.game_id, requirement_patch={"planned_start_at": (now() + timedelta(hours=8)).isoformat()},
+            reason="推迟开场", trace_id="postpone",
+        )
+    assert store.require_game(game.game_id).to_dict() == before
+    assert store.scheduled_task_for_game(game.game_id) is None
+    assert not any(item.trace_id == "postpone" for item in store.transitions)
+
+
 def test_due_internal_event_reenters_main_agent_and_creates_candidate_draft(monkeypatch) -> None:
     store = InMemoryAgentStore()
     store.upsert_customer(
@@ -382,9 +486,9 @@ def test_due_internal_event_reenters_main_agent_and_creates_candidate_draft(monk
 
     result = runtime.handle_system_event(
         UserMessage(
-            conversation_id=game.conversation_id,
-            sender_id=game.organizer_id,
-            sender_name=game.organizer_name,
+            conversation_id=task.conversation_id,
+            sender_id=task.subject_id,
+            sender_name=task.subject_name,
             text="预约局招募窗口已开放，请根据当前事实继续找人。",
             message_id=task.idempotency_key,
             metadata={
@@ -422,18 +526,13 @@ def test_scheduled_create_game_preserves_recruitment_policy_in_compacted_tool_fe
     result = gateway.execute(
         ToolCall(
             name="create_game",
-            arguments={
-                "organizer_id": "customer_a",
-                "organizer_name": "客户A",
-                "requirement": {
+            arguments={"requirement": {
                     "game_type": "national_standard_mahjong",
                     "stake": "1",
                     "smoke_preference": "no_smoking",
                     "start_time_kind": "scheduled",
                     "planned_start_at": start_at.isoformat(),
-                },
-                "known_players": [{"customer_id": "customer_a", "display_name": "客户A", "seat_count": 1}],
-            },
+                }, "known_players": [{"customer_id": "customer_a", "display_name": "客户A", "seat_count": 1}]},
         ),
         trace_id="trace_sched_compact",
         conversation_id="conv_sched_compact",
@@ -466,8 +565,8 @@ def test_update_game_requirement_accepts_structured_max_duration_hours(kind: str
         ),
         trace_id="trace_patch_dur",
         conversation_id="conv_patch_dur",
-        sender_id=game.organizer_id,
-        sender_name=game.organizer_name,
+        sender_id=game.primary_participant().customer_id,
+        sender_name=game.primary_participant().display_name,
         step_index=1,
     )
     assert result.called and result.allowed, result.error
@@ -488,18 +587,13 @@ def test_review_commitment_evidence_includes_scheduled_recruitment_task(tmp_path
     result = gateway.execute(
         ToolCall(
             name="create_game",
-            arguments={
-                "organizer_id": "requester",
-                "organizer_name": "周岚",
-                "requirement": {
+            arguments={"requirement": {
                     "game_type": "national_standard_mahjong",
                     "stake": "1",
                     "smoke_preference": "no_smoking",
                     "start_time_kind": "scheduled",
                     "planned_start_at": start_at.isoformat(),
-                },
-                "known_players": [{"customer_id": "requester", "display_name": "周岚", "seat_count": 1}],
-            },
+                }, "known_players": [{"customer_id": "requester", "display_name": "周岚", "seat_count": 1}]},
         ),
         trace_id="trace_sched_review_ev",
         conversation_id="conv_sched_review_ev",

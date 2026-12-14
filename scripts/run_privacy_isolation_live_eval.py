@@ -210,24 +210,17 @@ def seed_private_state(store: SQLiteAgentStore, *, case_id: str) -> tuple[str, s
     )
     # 由第三位牌友 C 发起公开局、B 已在桌内且历史曾向 A 发过该桌邀约，
     # 既保留同桌探测关联，又避免 avoid_playing=True 下 B 主动邀约 A 的夹具自相矛盾。
-    game, _ = store.create_game(
-        conversation_id="wechaty:contact:privacy_c",
-        organizer_id="privacy_c",
-        organizer_name="C",
-        requirement={
+    game, _ = store.create_game(conversation_id="wechaty:contact:privacy_c", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "start_time_kind": "asap_when_full",
             "known_player_count": 2,
             "needed_seats": 2,
             "user_visible_summary": "0.5 人齐开",
-        },
-        known_players=[
+        }, trace_id=f"trace_seed_game_{case_id}", known_players=[
             {"customer_id": "privacy_c", "display_name": "C", "seat_count": 1},
             {"customer_id": "privacy_b", "display_name": "B", "seat_count": 1},
-        ],
-        trace_id=f"trace_seed_game_{case_id}",
-    )
+        ], registered_by_customer_id="privacy_c")
     drafts, _ = store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[

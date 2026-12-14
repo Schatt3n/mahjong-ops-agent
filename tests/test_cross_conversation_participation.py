@@ -27,11 +27,7 @@ def _game(store, seats=3, *, planned_start_at=None):
     requirement = {"game_type": "national_standard_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}
     if planned_start_at is not None:
         requirement.update(start_time_kind="scheduled", planned_start_at=planned_start_at.isoformat(), duration_hours=4)
-    game, _ = store.create_game(
-        conversation_id="private:organizer", organizer_id="organizer", organizer_name="发起人",
-        requirement=requirement,
-        known_players=[{"customer_id": "organizer", "display_name": "发起人", "seat_count": seats}], trace_id="setup",
-    )
+    game, _ = store.create_game(conversation_id="private:organizer", requirement=requirement, trace_id="setup", known_players=[{"customer_id": "organizer", "display_name": "发起人", "seat_count": seats}], registered_by_customer_id="organizer")
     return game
 
 

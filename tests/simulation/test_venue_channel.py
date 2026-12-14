@@ -151,10 +151,8 @@ def test_input_gate_timeout_uses_actual_sandbox_wait_and_original_private_messag
                               at, "private", AGENT_ID)
     fixture.turns[request.message_id] = ("opportunity", {})
     with using_clock(lambda: at):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("b"), organizer_id="b",
-            organizer_name=MEMBERS["b"], known_players=[], trace_id="original-table",
-            requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "scheduled", "start_time": "19:00",
-                         "duration_kind": "fixed", "duration_hours": 4})
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("b"), trace_id="original-table", requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "scheduled", "start_time": "19:00",
+                         "duration_kind": "fixed", "duration_hours": 4}, known_players=[{"customer_id": "b", "display_name": MEMBERS["b"]}], registered_by_customer_id="b")
 
     payloads = []
 
@@ -771,12 +769,8 @@ def test_private_last_seat_schedules_and_delivers_to_all_authorized_players(tmp_
     with using_clock(lambda: stamp):
         opening = ({"start_time_kind": "asap_when_full"} if changes == "unsupported_opening_update" else
                    {"planned_start_at": start.isoformat(), "start_time_kind": "scheduled"})
-        game, _ = store.create_game(
-            conversation_id=channel.private_conversation_id("a"), organizer_id="a", organizer_name=people["a"],
-            requirement={"game_type": "hangzhou_mahjong", "stake": "1", "duration_hours": 4,
-                         "duration_kind": "fixed", **opening},
-            known_players=[{"customer_id": "a", "display_name": people["a"]}], trace_id="create",
-        )
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("a"), requirement={"game_type": "hangzhou_mahjong", "stake": "1", "duration_hours": 4,
+                         "duration_kind": "fixed", **opening}, trace_id="create", known_players=[{"customer_id": "a", "display_name": people["a"]}], registered_by_customer_id="a")
         for participant in ("b", "c"):
             store.join_game(game_id=game.game_id, customer_id=participant, display_name=people[participant],
                             trace_id="earlier-seat")
@@ -1098,9 +1092,8 @@ def test_late_arrival_notices_receive_scoped_private_receipts(sandbox, monkeypat
     runtime.reply_self_review_enabled = True
     monkeypatch.setattr(type(runtime.action_processor), "review_customer_visible_content", approve_review)
     with using_clock(lambda: at):
-        game, _ = store.create_game(conversation_id=host, organizer_id="a", organizer_name=MEMBERS["a"],
-            requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "scheduled", "start_time": "17:30",
-                         "duration_kind": "fixed", "duration_hours": 4}, known_players=[], trace_id="creator")
+        game, _ = store.create_game(conversation_id=host, requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "scheduled", "start_time": "17:30",
+                         "duration_kind": "fixed", "duration_hours": 4}, trace_id="creator", known_players=[{"customer_id": "a", "display_name": MEMBERS["a"]}], registered_by_customer_id="a")
         store.link_game_conversation(GameConversationLink(
             "late-table", game.game_id, host, ROOM, "a", "private_board_created",
         ))

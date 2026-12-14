@@ -12,7 +12,7 @@ def participation_access_source(store: AgentStore, game: Game, *, conversation_i
     """返回本人参与权限的依据；此权限不允许改局条件、取消局或代别人确认。"""
     if game.conversation_id == conversation_id:
         return "originating_conversation"
-    if game.organizer_id == sender_id or any(item.customer_id == sender_id for item in game.participants):
+    if any(item.customer_id == sender_id for item in game.participants):
         return "own_participation"
     if any(draft.game_id == game.game_id and draft.customer_id == sender_id for draft in store.invite_drafts.values()):
         return "own_invitation"

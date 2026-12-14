@@ -45,10 +45,8 @@ def _seed_table(store, channel, source) -> str:
     message, = source.turns
     board_time = datetime.fromisoformat(source.initial_game["sent_at"])
     with using_clock(lambda: board_time - timedelta(minutes=10)):
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), organizer_id="host",
-            organizer_name="牌友", trace_id="v6-smoke-original", known_players=[{"customer_id": "host"}],
-            requirement={"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
-                         "start_time_kind": "asap_when_full"})
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), trace_id="v6-smoke-original", requirement={"game_type": "red_center_mahjong", "stake_range": {"min": 2, "max": 3},
+                         "start_time_kind": "asap_when_full"}, known_players=[{"display_name": "牌友", "customer_id": "host"}], registered_by_customer_id="host")
     channel.publish_owner(kind="group", recipient_id=channel.room_id, text=source.initial_game["text"],
         sent_at=board_time, message_id=f"history:{source.initial_game['message_id']}")
     assert board_time < message.sent_at

@@ -255,8 +255,8 @@ AgentLoop → Response → Channel
 | `CustomerRelationship` | `models.py` | `customer_a_id`, `customer_b_id`, `played_together_count`, `avoid_playing`, `updated_at` | 表示客户之间的同桌和回避关系 |
 | `TaskMemory` | `models.py` | `memory_id`, `conversation_id`, `customer_id`, `field`, `value` | 保存当前任务有效的临时约束 |
 | `PendingMemoryCandidate` | `models.py` | `candidate_id`, `customer_id`, `field`, `value`, `status` | 保存待审核的长期记忆候选 |
-| `Game` | `models.py` | `game_id`, `conversation_id`, `organizer_id`, `requirement`, `status` | 组局领域聚合根 |
-| `GameParticipant` | `models.py` | `customer_id`, `status`, `joined_at`, `seat_count`, `party_id`, `known_member_ids` | 表示客户在某局中的参与和占座状态 |
+| `Game` | `models.py` | `game_id`, `conversation_id`, `creation_task_context_id`, `participants`, `requirement`, `status` | 门店组织牌局，按在席参与者核对席位与退席权限。建局任务编号保存在牌局载荷中，仅用于后端核对原委托会话和恢复招募 |
+| `GameParticipant` | `models.py` | `customer_id`, `status`, `joined_at`, `seat_count`, `party_id`, `known_member_ids`, `registered_by_customer_id` | 记录实际参与者和登记人。熟客代约时被代约人占一席，登记人可不上桌 |
 | `Party` | `models.py` | `party_id`, `contact_id`, `seat_count`, `known_member_ids`, `status` | 表示联系人带领的同行小组 |
 | `InviteDraft` | `models.py` | `draft_id`, `game_id`, `customer_id`, `message_text`, `status` | 保存特定局的待审核邀约 |
 | `OutboundMessageDraft` | `models.py` | `draft_id`, `conversation_id`, `recipient_id`, `channel`, `status` | 保存通道无关的待审核外发消息 |
@@ -322,7 +322,6 @@ erDiagram
     GAME {
         string game_id PK
         string conversation_id FK
-        string organizer_id FK
         string status
         json payload
     }
@@ -412,7 +411,7 @@ erDiagram
     CUSTOMER ||--o{ CUSTOMER_RELATIONSHIP : customer_a
     CUSTOMER ||--o{ CUSTOMER_RELATIONSHIP : customer_b
     CUSTOMER ||--o{ TASK_CONTEXT : owns
-    CUSTOMER ||--o{ GAME : organizes
+    TASK_CONTEXT |o--o{ GAME : commissions
     CUSTOMER ||--o{ INVITE_DRAFT : receives
     CUSTOMER ||--o{ TASK_MEMORY : owns
     CUSTOMER ||--o{ PENDING_MEMORY_CANDIDATE : owns

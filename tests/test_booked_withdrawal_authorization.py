@@ -33,11 +33,9 @@ def store(request, tmp_path):
 def _table(store, hour: int, *, booked=True, duration_hours=4):
     """已有独立桌主。是否已占席由正式报名事务区别。"""
     organizer = f"host-{hour}"
-    game, _ = store.create_game(conversation_id=f"host-private-{hour}", organizer_id=organizer, organizer_name="桌主",
-        requirement={"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "scheduled",
+    game, _ = store.create_game(conversation_id=f"host-private-{hour}", requirement={"game_type": "hangzhou_mahjong", "stake": 1, "start_time_kind": "scheduled",
                      "planned_start_at": AT.replace(hour=hour, minute=0, second=0).isoformat(),
-                     "duration_hours": duration_hours},
-        known_players=[], trace_id="fixture")
+                     "duration_hours": duration_hours}, trace_id="fixture", known_players=[{"customer_id": organizer, "display_name": "桌主"}], registered_by_customer_id=organizer)
     if booked:
         store.join_game(game_id=game.game_id, customer_id="guest", display_name="顾客", trace_id="booked")
     return store.require_game(game.game_id)

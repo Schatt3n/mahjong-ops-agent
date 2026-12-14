@@ -12,14 +12,7 @@ from mahjong_agent_runtime import SQLiteAgentStore, ToolCall, ToolGateway
 def test_create_and_join_use_normalized_participant_table(tmp_path) -> None:
     db_path = tmp_path / "normalized_participants.sqlite3"
     store = SQLiteAgentStore(db_path)
-    game, _ = store.create_game(
-        conversation_id="conversation_owner",
-        organizer_id="owner",
-        organizer_name="发起人",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5"},
-        known_players=[{"customer_id": "owner", "display_name": "发起人", "seat_count": 2}],
-        trace_id="trace_create",
-    )
+    game, _ = store.create_game(conversation_id="conversation_owner", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5"}, trace_id="trace_create", known_players=[{"customer_id": "owner", "display_name": "发起人", "seat_count": 2}], registered_by_customer_id="owner")
 
     with store._lock:
         payload_row = store._connection.execute(

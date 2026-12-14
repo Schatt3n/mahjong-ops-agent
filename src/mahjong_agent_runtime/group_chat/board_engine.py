@@ -14,7 +14,7 @@ from typing import Any
 from ..domains.game_domain import START_KIND_ASAP_WHEN_FULL, canonical_game_type
 from ..domains.room_assignment import effective_room_availability_for_window, game_room_window
 from ..domains.stake_values import format_number, parse_number, parse_stake_range
-from ..domains.value_utils import first_present_value
+from ..domains.value_utils import first_present_value, smoke_value_set
 from ..knowledge import default_terminology_repository
 from ..models import Game, GameStatus, MessageReference, ToolCall, new_id, now
 from ..stores import AgentStore
@@ -100,10 +100,9 @@ class BoardEngine:
         game_conversation_id = f"{msg.conversation_id}:post:{msg.message_id}"
         game, _ = self.store.create_game(
             conversation_id=game_conversation_id,
-            organizer_id=customer_id,
-            organizer_name=public_name,
             requirement=parsed,
-            known_players=[],
+            known_players=[{"customer_id": customer_id, "display_name": public_name}],
+            registered_by_customer_id=customer_id,
             trace_id=trace_id,
         )
         self.store.link_game_conversation(
@@ -180,7 +179,6 @@ class BoardEngine:
         if requirement is None:
             return None
         call = ToolCall(name="create_game", reason="按已登记自招来源静默保存本群待组局", arguments={
-            "organizer_id": identity.customer_id, "organizer_name": name,
             "requirement": requirement,
             "requesting_party": {
                 "contact_id": identity.customer_id, "contact_name": name, "seat_count": party_size,
@@ -193,7 +191,7 @@ class BoardEngine:
         # 新来源不能自行覆盖或再开本人已存在的方案；同来源交给网关复用原结果。
         # 已关闭局的旧结果也只能读取当前状态，不能重建或重新安排发布。
         if previous is None and any(
-            game.conversation_id == conversation_id and game.organizer_id == identity.customer_id
+            game.conversation_id == conversation_id and game.has_active_participant(identity.customer_id)
             and game.status in {GameStatus.FORMING, GameStatus.INVITING, GameStatus.READY}
             for game in self.store.games.values()
         ):
@@ -227,7 +225,7 @@ class BoardEngine:
         matches = []
         for game_id in bound & linked:
             game = games.get(game_id)
-            if (game and game.organizer_id == customer_id and game.conversation_id == conversation_id
+            if (game and game.has_active_participant(customer_id) and game.conversation_id == conversation_id
                     and game.requirement.get("recruitment_mode") == "board_only"
                     and game.status in {GameStatus.FORMING, GameStatus.INVITING} and game.remaining_seats() > 0
                     and (game.expires_at is None or game.expires_at > stamp)):
@@ -527,11 +525,13 @@ class BoardEngine:
         """渲染公开条件、空席和当前报名门槛；原定钟点不能证明已经开打。"""
         requirement = game.requirement
         start = public_game_start_display(game)
+        # 画像可能给出中文或别名。只展示能唯一确定的烟况，缺项不能被默认为烟都可。
+        smoke_values = smoke_value_set(requirement.get("smoke_preference"))
         smoke = {
             "no_smoking": "无烟",
             "smoking": "有烟",
             "any": "烟都可",
-        }.get(str(requirement.get("smoke_preference") or ""), "烟况待定")
+        }.get(next(iter(smoke_values)) if len(smoke_values) == 1 else None, "烟况待定")
         remaining = game.remaining_seats()
         claimed = max(0, game.seats_total - remaining)
         seat_code = f"{claimed}7{remaining}"

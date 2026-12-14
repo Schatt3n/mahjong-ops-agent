@@ -13,7 +13,7 @@ from mahjong_agent_runtime.task_context import TaskContextManager
 def test_query_scope_blocks_create_before_claim_or_state_write(tmp_path,backend):
     store=InMemoryAgentStore() if backend=='memory' else SQLiteAgentStore(tmp_path/'scope.db')
     gateway=ToolGateway(store)
-    call=ToolCall(name='create_game',arguments={'organizer_id':'a','organizer_name':'A','requirement':{'requested_game':'hangzhou_mahjong','stake':'0.5','known_player_count':2},'known_players':[]})
+    call=ToolCall(name='create_game',arguments={'requirement': {'requested_game':'hangzhou_mahjong','stake':'0.5','known_player_count':2}, "known_players": [{"customer_id": 'a', "display_name": 'A'}]})
     result=gateway.execute(call,trace_id='query',conversation_id='c',sender_id='a',sender_name='A',step_index=1,execution_scope='query_only')
     assert not result.called and not result.allowed
     assert '只读询局' in result.error
@@ -47,9 +47,7 @@ def test_full_table_notice_trigger_rejects_business_writes(tmp_path, backend):
     gateway = ToolGateway(store, trace_recorder=trace)
     args = dict(trace_id="notice", conversation_id=message.conversation_id, sender_id=message.sender_id,
                 sender_name=message.sender_name, step_index=1, execution_scope=scope)
-    create = gateway.execute(ToolCall("create_game", {
-        "organizer_id": "a", "organizer_name": "顾客", "requirement": {"game_type": "hangzhou_mahjong"},
-    }), **args)
+    create = gateway.execute(ToolCall("create_game", {"requirement": {"game_type": "hangzhou_mahjong"}, "known_players": [{"customer_id": "a", "display_name": "顾客"}]}), **args)
     assert not create.called and not create.allowed and create.error
     assert any(event.step == "tool_permission_checked"
                and event.content.get("rule_id") == "FULL_TABLE_NOTICE_NO_BUSINESS_WRITE"
@@ -81,8 +79,7 @@ def test_unresolved_target_is_read_only_and_never_falls_into_previous_task(tmp_p
     prepared=TaskContextManager(store).prepare(message,trace_id='clarify')
     assert prepared.context.task_context_id!=previous.task_context_id
     assert prepared.reason=='unresolved_group_topic_target'
-    call=ToolCall(name='create_game',arguments={'organizer_id':'a','organizer_name':'A',
-        'requirement':{'requested_game':'hangzhou_mahjong','known_player_count':2},'known_players':[]})
+    call=ToolCall(name='create_game',arguments={'requirement': {'requested_game':'hangzhou_mahjong','known_player_count':2}, "known_players": [{"customer_id": 'a', "display_name": 'A'}]})
     blocked=ToolGateway(store).execute(call,trace_id='blocked',conversation_id=conversation,sender_id='a',sender_name='A',
         step_index=1,execution_scope=tool_execution_scope(store,message))
     assert not blocked.called and not store.games
@@ -150,7 +147,7 @@ def test_unresolved_no_topic_receive_execute_and_replay_keep_one_task(tmp_path,b
 def test_query_scope_records_standard_permission_rejection_before_idempotency_claim():
     from mahjong_agent_runtime.tracing import InMemoryTraceRecorder
     store=InMemoryAgentStore();recorder=InMemoryTraceRecorder();gateway=ToolGateway(store,trace_recorder=recorder)
-    call=ToolCall(name='create_game',arguments={'organizer_id':'a','organizer_name':'A','requirement':{}})
+    call=ToolCall(name='create_game',arguments={'requirement': {}, "known_players": [{"customer_id": 'a', "display_name": 'A'}]})
     result=gateway.execute(call,trace_id='scope-audit',conversation_id='c',sender_id='a',sender_name='A',step_index=1,execution_scope='query_only')
     events=recorder.get_trace('scope-audit')
     assert not result.called and not result.allowed

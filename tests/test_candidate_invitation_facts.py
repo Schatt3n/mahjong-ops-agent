@@ -17,11 +17,7 @@ from mahjong_agent_runtime.services.visible_action_service import _tool_visible_
 
 
 def _game(store, requirement):
-    return store.create_game(
-        conversation_id="organizer-dm", organizer_id="organizer", organizer_name="顾客1",
-        requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full", **requirement},
-        known_players=[{"customer_id": "organizer", "display_name": "顾客1"}], trace_id="setup",
-    )[0]
+    return store.create_game(conversation_id="organizer-dm", requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full", **requirement}, trace_id="setup", known_players=[{"customer_id": "organizer", "display_name": "顾客1"}], registered_by_customer_id="organizer")[0]
 
 
 def _invite(game_id, text):
@@ -41,8 +37,8 @@ def _review(items, **kwargs):
 def test_known_invite_duration_is_available_for_generation_and_required_before_write_or_send(backend, tmp_path):
     store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "invitations.sqlite3")
     game = _game(store, {"duration_hours": 3})
-    message = UserMessage(conversation_id=game.conversation_id, sender_id=game.organizer_id,
-                          sender_name=game.organizer_name, text="帮我再问一位")
+    message = UserMessage(conversation_id=game.conversation_id, sender_id=game.primary_participant().customer_id,
+                          sender_name=game.primary_participant().display_name, text="帮我再问一位")
     omitted = _invite(game.game_id, "今晚杭麻一块，无烟，来吗？")
     action = AgentAction(goal="补一位", objective_status="needs_tool", reasoning_summary="", tool_calls=[omitted])
     items = _tool_visible_items(store, action, message)
@@ -51,8 +47,8 @@ def test_known_invite_duration_is_available_for_generation_and_required_before_w
     assert _review(items)[0]["violations"] == [f"customer_visible_contract:{INVITE_AGREED_DURATION_REQUIRED}"]
 
     gateway = ToolGateway(store)
-    blocked = gateway.execute(omitted, conversation_id=game.conversation_id, sender_id=game.organizer_id,
-                              sender_name=game.organizer_name, trace_id="no-duration", step_index=1)
+    blocked = gateway.execute(omitted, conversation_id=game.conversation_id, sender_id=game.primary_participant().customer_id,
+                              sender_name=game.primary_participant().display_name, trace_id="no-duration", step_index=1)
     assert not blocked.called and blocked.result["validation_error"]["code"] == INVITE_AGREED_DURATION_REQUIRED
     assert not store.invite_drafts
 
@@ -66,8 +62,8 @@ def test_known_invite_duration_is_available_for_generation_and_required_before_w
     assert store.invite_drafts[stale.draft_id].status.value == "pending_approval"
 
     proper = _invite(game.game_id, "今晚杭麻一块，无烟，打三个小时，来吗？")
-    created = gateway.execute(proper, conversation_id=game.conversation_id, sender_id=game.organizer_id,
-                              sender_name=game.organizer_name, trace_id="duration-restored", step_index=1)
+    created = gateway.execute(proper, conversation_id=game.conversation_id, sender_id=game.primary_participant().customer_id,
+                              sender_name=game.primary_participant().display_name, trace_id="duration-restored", step_index=1)
     assert created.called and created.allowed
     assert created.result["drafts"][0]["message_text"] == proper.arguments["invitations"][0]["message_text"]
     assert created.result["drafts"][0]["status"] == "pending_approval"
@@ -79,16 +75,13 @@ def test_known_invite_duration_is_available_for_generation_and_required_before_w
 def test_duration_cap_or_other_conversation_is_not_projected_as_fixed_invite_duration():
     store = InMemoryAgentStore()
     cap_only = _game(store, {"max_duration_hours": 3})
-    fixed_other = store.create_game(
-        conversation_id="other-owner", organizer_id="someone-else", organizer_name="其他顾客",
-        requirement={"duration_hours": 4}, known_players=[], trace_id="other-game",
-    )[0]
+    fixed_other = store.create_game(conversation_id="other-owner", requirement={"duration_hours": 4}, trace_id="other-game", known_players=[{"customer_id": "someone-else", "display_name": "其他顾客"}], registered_by_customer_id="someone-else")[0]
     action = AgentAction(goal="核对", objective_status="needs_tool", reasoning_summary="", tool_calls=[
         _invite(cap_only.game_id, "今晚杭麻，打吗？"),
         _invite(fixed_other.game_id, "今晚有桌，打吗？"),
     ])
-    message = UserMessage(conversation_id=cap_only.conversation_id, sender_id=cap_only.organizer_id,
-                          sender_name=cap_only.organizer_name, text="帮我问下人")
+    message = UserMessage(conversation_id=cap_only.conversation_id, sender_id=cap_only.primary_participant().customer_id,
+                          sender_name=cap_only.primary_participant().display_name, text="帮我问下人")
     assert all("invite_agreed_duration_hours" not in item for item in _tool_visible_items(store, action, message))
 
 
@@ -96,12 +89,9 @@ def test_draft_review_keeps_per_recipient_facts_and_omits_organizer_context():
     """多收件人同批审查只读取对应桌况，其他会话和发起人的私聊不进入请求。"""
     store = InMemoryAgentStore()
     owned = _game(store, {"duration_hours": 3, "user_visible_summary": "不应传送的内部摘要"})
-    foreign = store.create_game(
-        conversation_id="foreign", organizer_id="someone-else", organizer_name="其他牌友",
-        requirement={"duration_hours": 4}, known_players=[], trace_id="other-game",
-    )[0]
-    message = UserMessage(conversation_id=owned.conversation_id, sender_id=owned.organizer_id,
-                          sender_name=owned.organizer_name, text="不要转达的发起人原话")
+    foreign = store.create_game(conversation_id="foreign", requirement={"duration_hours": 4}, trace_id="other-game", known_players=[{"customer_id": "someone-else", "display_name": "其他牌友"}], registered_by_customer_id="someone-else")[0]
+    message = UserMessage(conversation_id=owned.conversation_id, sender_id=owned.primary_participant().customer_id,
+                          sender_name=owned.primary_participant().display_name, text="不要转达的发起人原话")
     first = _invite(owned.game_id, "今晚杭麻，打三小时，来吗？")
     second = _invite(foreign.game_id, "今晚有局，想打吗？")
     second.arguments["invitations"][0]["customer_id"] = "other-candidate"

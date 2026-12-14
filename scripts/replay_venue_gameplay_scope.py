@@ -65,13 +65,8 @@ def _seed_store(store, channel, source) -> str:
             ("other-host", {key: source.initial_game[key] for key in ("game_type", "stake")}),
             ("matching-host", {"game_type": "hangzhou_mahjong", "stake": "0.5"}),
         ):
-            game, _ = store.create_game(
-                conversation_id=channel.private_conversation_id(host), organizer_id=host,
-                organizer_name=source.identities[host], trace_id=f"gameplay-scope:{host}",
-                requirement={**terms, "smoke_preference": "no_smoking", "start_time_kind": "scheduled",
-                             "planned_start_at": opening.isoformat(), "duration_kind": "fixed", "duration_hours": 2},
-                known_players=[{"customer_id": host, "status": "confirmed", "seat_count": 1}],
-            )
+            game, _ = store.create_game(conversation_id=channel.private_conversation_id(host), trace_id=f"gameplay-scope:{host}", requirement={**terms, "smoke_preference": "no_smoking", "start_time_kind": "scheduled",
+                             "planned_start_at": opening.isoformat(), "duration_kind": "fixed", "duration_hours": 2}, known_players=[{"display_name": source.identities[host], "customer_id": host, "status": "confirmed", "seat_count": 1}], registered_by_customer_id=host)
             games[host] = game.game_id
     return games["matching-host"]
 

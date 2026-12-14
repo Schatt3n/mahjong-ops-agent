@@ -27,9 +27,7 @@ def store(request, tmp_path):
 @pytest.mark.parametrize('populated',[False,True])
 def test_unfiltered_inventory_does_not_establish_personal_suitability(store, populated):
     if populated:
-        store.create_game(conversation_id='other',organizer_id='owner',organizer_name='发起人',
-            requirement={'game_type':'national_standard_mahjong','stake':'1','start_time_kind':'asap_when_full'},
-            known_players=[{'customer_id':'owner','display_name':'发起人','seat_count':3}],trace_id='setup')
+        store.create_game(conversation_id='other', requirement={'game_type':'national_standard_mahjong','stake':'1','start_time_kind':'asap_when_full'}, trace_id='setup', known_players=[{'customer_id':'owner','display_name':'发起人','seat_count':3}], registered_by_customer_id='owner')
     result = search_current_games(store,ToolCall(name='search_current_games',arguments={'requirement':{}}),
                                   'query','customer-chat','customer','客户')
     contract = result.result['customer_reply_contract']
@@ -55,9 +53,7 @@ def test_filtered_search_reports_only_submitted_scope_not_criteria_completeness(
 
 
 def test_non_scoring_query_argument_cannot_hide_open_games_or_claim_filter_was_applied(store):
-    store.create_game(conversation_id='other',organizer_id='owner',organizer_name='发起人',
-        requirement={'game_type':'national_standard_mahjong','stake':'1','start_time_kind':'asap_when_full'},
-        known_players=[{'customer_id':'owner','display_name':'发起人','seat_count':3}],trace_id='setup')
+    store.create_game(conversation_id='other', requirement={'game_type':'national_standard_mahjong','stake':'1','start_time_kind':'asap_when_full'}, trace_id='setup', known_players=[{'customer_id':'owner','display_name':'发起人','seat_count':3}], registered_by_customer_id='owner')
     result=search_current_games(store,ToolCall(name='search_current_games',arguments={'requirement':{'time_preference':'现在'}}),
                                 'query','customer-chat','customer','客户')
     assert len(result.result['matches'])==1
@@ -68,9 +64,7 @@ def test_non_scoring_query_argument_cannot_hide_open_games_or_claim_filter_was_a
 
 def test_empty_superset_query_establishes_only_queried_registered_scope(store):
     """可报告本次没有返回，但非空局池下不能把评分结果当成任意子范围的缺失证明。"""
-    store.create_game(conversation_id='other', organizer_id='owner', organizer_name='发起人',
-        requirement={'game_type':'red_center_mahjong','stake':'5','start_time_kind':'asap_when_full'},
-        known_players=[{'customer_id':'owner','display_name':'发起人','seat_count':3}],trace_id='setup')
+    store.create_game(conversation_id='other', requirement={'game_type':'red_center_mahjong','stake':'5','start_time_kind':'asap_when_full'}, trace_id='setup', known_players=[{'customer_id':'owner','display_name':'发起人','seat_count':3}], registered_by_customer_id='owner')
     result=search_current_games(store,ToolCall(name='search_current_games',arguments={'requirement':{
         'game_type':'red_center_mahjong','stake_range':{'min':1,'max':3}}}),
         'query','customer-chat','customer','客户')
@@ -92,9 +86,7 @@ def test_empty_superset_query_establishes_only_queried_registered_scope(store):
 def test_limited_nonempty_result_never_establishes_empty_subscope(store):
     """limit 后的非空结果不能证明未返回的时段没有局，避免把一条概况外推成完整空集。"""
     for index in range(2):
-        store.create_game(conversation_id=f'other-{index}',organizer_id=f'owner-{index}',organizer_name='发起人',
-            requirement={'game_type':'red_center_mahjong','stake':str(index+1),'start_time_kind':'asap_when_full'},
-            known_players=[{'customer_id':f'owner-{index}','display_name':'发起人','seat_count':3}],trace_id='setup')
+        store.create_game(conversation_id=f'other-{index}', requirement={'game_type':'red_center_mahjong','stake':str(index+1),'start_time_kind':'asap_when_full'}, trace_id='setup', known_players=[{'customer_id':f'owner-{index}','display_name':'发起人','seat_count':3}], registered_by_customer_id=f'owner-{index}')
     result=search_current_games(store,ToolCall(name='search_current_games',arguments={
         'requirement':{'game_type':'red_center_mahjong'},'limit':1}),
         'query','customer-chat','customer','客户')
@@ -116,10 +108,8 @@ def test_contract_factory_without_backend_pool_evidence_never_infers_narrower_ab
 
 def test_cap_unknown_empty_query_can_revive_after_adding_game_filter(store):
     """真实双实现复现新增条件提高总分，保留原匹配资格但不再给出错误空子集证明。"""
-    game, _ = store.create_game(conversation_id='other',organizer_id='owner',organizer_name='PRIVATE_OWNER',
-        requirement={'game_type':'red_center_mahjong','stake':'1','start_time_kind':'asap_when_full',
-                     'user_visible_summary':'PRIVATE_AUXILIARY_SUMMARY'},
-        known_players=[{'customer_id':'owner','display_name':'PRIVATE_OWNER','seat_count':3}],trace_id='setup')
+    game, _ = store.create_game(conversation_id='other', requirement={'game_type':'red_center_mahjong','stake':'1','start_time_kind':'asap_when_full',
+                     'user_visible_summary':'PRIVATE_AUXILIARY_SUMMARY'}, trace_id='setup', known_players=[{'customer_id':'owner','display_name':'PRIVATE_OWNER','seat_count':3}], registered_by_customer_id='owner')
     before = [item.to_dict() for item in store.games.values()]
     broad = search_current_games(store,ToolCall(name='search_current_games',arguments={
         'requirement':{'cap_score':16}}),'query','customer-chat','customer','客户').result
@@ -204,9 +194,7 @@ def test_empty_query_offer_review_receives_contextual_reporting_without_fixed_re
 
 def test_auxiliary_pool_check_keeps_requester_and_conversation_relationship_scope(store):
     """空池证明保留当前任务关系约束，不跨会话套用，也不返回受约束牌局或私有理由。"""
-    game, _=store.create_game(conversation_id='owner-chat',organizer_id='owner',organizer_name='PRIVATE_OWNER',
-        requirement={'game_type':'red_center_mahjong','stake':'1','start_time_kind':'asap_when_full'},
-        known_players=[{'customer_id':'owner','display_name':'PRIVATE_OWNER','seat_count':3}],trace_id='setup')
+    game, _=store.create_game(conversation_id='owner-chat', requirement={'game_type':'red_center_mahjong','stake':'1','start_time_kind':'asap_when_full'}, trace_id='setup', known_players=[{'customer_id':'owner','display_name':'PRIVATE_OWNER','seat_count':3}], registered_by_customer_id='owner')
     store.record_task_memory(conversation_id='customer-chat',customer_id='customer',memory_type='relationship',
         field='avoid_playing',value=True,target_customer_id='owner',evidence='PRIVATE_RELATION_REASON',
         confidence=1,trace_id='relationship')
@@ -229,9 +217,7 @@ def test_auxiliary_pool_check_keeps_requester_and_conversation_relationship_scop
 def test_unfiltered_query_reuses_its_own_pool_evidence_without_another_read(store, monkeypatch, populated):
     """未过滤读取本身足以判断可用局池有无，不重复查库或新增模型工具调用。"""
     if populated:
-        store.create_game(conversation_id='other',organizer_id='owner',organizer_name='发起人',
-            requirement={'game_type':'red_center_mahjong','stake':'1','start_time_kind':'asap_when_full'},
-            known_players=[{'customer_id':'owner','display_name':'发起人','seat_count':3}],trace_id='setup')
+        store.create_game(conversation_id='other', requirement={'game_type':'red_center_mahjong','stake':'1','start_time_kind':'asap_when_full'}, trace_id='setup', known_players=[{'customer_id':'owner','display_name':'发起人','seat_count':3}], registered_by_customer_id='owner')
     calls=[]
     original_search=type(store).search_current_games
     def tracked_search(self, requirement, **kwargs):

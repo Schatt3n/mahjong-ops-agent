@@ -26,11 +26,7 @@ def store(request, tmp_path):
 
 
 def create_game(store, requirement, *, owner="owner"):
-    return store.create_game(
-        conversation_id=f"chat-{owner}", organizer_id=owner, organizer_name="发起人",
-        requirement={"game_type": "red_center_mahjong", "start_time_kind": "asap_when_full", **requirement},
-        known_players=[{"customer_id": owner, "display_name": "发起人"}], trace_id=f"setup-{owner}",
-    )[0]
+    return store.create_game(conversation_id=f"chat-{owner}", requirement={"game_type": "red_center_mahjong", "start_time_kind": "asap_when_full", **requirement}, trace_id=f"setup-{owner}", known_players=[{"customer_id": owner, "display_name": "发起人"}], registered_by_customer_id=owner)[0]
 
 
 def test_accepted_range_is_not_a_fixed_stake_or_cap():

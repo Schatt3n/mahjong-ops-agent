@@ -139,19 +139,13 @@ class VenueCohort(VenueDialogues):
         """只预置三位非被测顾客的报名，最后一席保留给正式交互。"""
         organizer = self.early_players[0]
         with using_clock(lambda: self.start_at - timedelta(minutes=50)):
-            game, _ = self.store.create_game(
-                conversation_id=self.channel.private_conversation_id(organizer.sender_id),
-                organizer_id=organizer.sender_id, organizer_name=organizer.name,
-                requirement={
+            game, _ = self.store.create_game(conversation_id=self.channel.private_conversation_id(organizer.sender_id), requirement={
                     "game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
                     "start_time_kind": "scheduled", "start_time": self.start_at.strftime("%H:%M"),
                     "planned_start_at": self.start_at.isoformat(),
                     "duration_kind": "fixed", "duration_hours": _FORMATION_DURATION_HOURS,
-                },
-                known_players=[{"customer_id": player.sender_id, "display_name": player.name,
-                                "status": "confirmed", "seat_count": 1} for player in self.early_players],
-                trace_id="cohort-initial-inventory",
-            )
+                }, trace_id="cohort-initial-inventory", known_players=[{"customer_id": organizer.sender_id, "display_name": organizer.name}, *([{"customer_id": player.sender_id, "display_name": player.name,
+                                "status": "confirmed", "seat_count": 1} for player in self.early_players])], registered_by_customer_id=organizer.sender_id)
         if game.remaining_seats() != 1:
             raise ValueError("预置牌局应当恰好空出一个座位")
         self.seeded_game_id = game.game_id

@@ -31,11 +31,8 @@ def capacity_store(request, tmp_path):
 
 def create_game(store, label, remaining, *, stake="1", extra=None, organizer_id=None):
     organizer = organizer_id or f"owner-{label}"
-    game, _ = store.create_game(conversation_id=f"conversation-{label}", organizer_id=organizer,
-        organizer_name=organizer, requirement={"game_type": "national_standard_mahjong", "stake": stake,
-            "smoke_preference": "any", "start_time_kind": "asap_when_full", **(extra or {})},
-        known_players=[{"customer_id": organizer, "display_name": organizer, "seat_count": 4-remaining}],
-        trace_id=f"setup-{label}")
+    game, _ = store.create_game(conversation_id=f"conversation-{label}", requirement={"game_type": "national_standard_mahjong", "stake": stake,
+            "smoke_preference": "any", "start_time_kind": "asap_when_full", **(extra or {})}, trace_id=f"setup-{label}", known_players=[{"customer_id": organizer, "display_name": organizer, "seat_count": 4-remaining}], registered_by_customer_id=organizer)
     assert game.remaining_seats() == remaining
     return game
 

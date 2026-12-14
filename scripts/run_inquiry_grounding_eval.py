@@ -706,7 +706,7 @@ def inquiry_business_state(store: Any, *, customer_id: str, conversation_id: str
     games=[]
     for game in sorted(store.games.values(),key=lambda game:game.game_id):
         own_claims=[claim for claim in game.seat_claims() if claim['contact_id']==customer_id]
-        if game.organizer_id==customer_id or game.conversation_id==conversation_id or own_claims:
+        if game.primary_participant().customer_id==customer_id or game.conversation_id==conversation_id or own_claims:
             games.append({**public_group_game_summary(game),
                           'customer_seat_count':sum(claim['seat_count'] for claim in own_claims)})
     invites=[{'draft_id':draft.draft_id,'game_id':draft.game_id,'status':draft.status.value}
@@ -800,10 +800,8 @@ def _run_inquiry_case(case: tuple, folder: Path) -> dict:
             smoke_preference="any" if preferred_game else None)
         store.upsert_customer(profile)
         for index, game_type in enumerate(game_types):
-            store.create_game(conversation_id=f"fixture:{index}", organizer_id=f"owner:{index}", organizer_name="发起人",
-                requirement={"game_type": game_type, "stake": "1", "smoke_preference": "any", "start_time_kind": "asap_when_full",
-                             "user_visible_summary": ("国标" if game_type == "national_standard_mahjong" else "川麻")+"1块，人齐开，三缺一"},
-                known_players=[{"customer_id": f"owner:{index}", "display_name": "发起人", "seat_count": 3}], trace_id="fixture")
+            store.create_game(conversation_id=f"fixture:{index}", requirement={"game_type": game_type, "stake": "1", "smoke_preference": "any", "start_time_kind": "asap_when_full",
+                             "user_visible_summary": ("国标" if game_type == "national_standard_mahjong" else "川麻")+"1块，人齐开，三缺一"}, trace_id="fixture", known_players=[{"customer_id": f"owner:{index}", "display_name": "发起人", "seat_count": 3}], registered_by_customer_id=f"owner:{index}")
         runtime, client = build_runtime(store, "real")
         message = UserMessage(conversation_id=f"inquiry:{case_id}", sender_id="customer", sender_name="需求测试客户",
                               text=text, message_id=case_id)

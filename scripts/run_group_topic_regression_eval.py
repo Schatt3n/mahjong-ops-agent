@@ -324,8 +324,7 @@ def seed_games(store, profiles: dict, setup: dict, *, run_id: str) -> list[dict]
         players = [{'customer_id': profiles[p['actor_id']].customer_id,
                     'display_name': profiles[p['actor_id']].display_name, 'seat_count': p['seat_count']}
                    for p in seed['known_players']]
-        created = gateway.execute(ToolCall(name='create_game', arguments={'organizer_id': host.customer_id,
-            'organizer_name': host.display_name, 'requirement': seed['requirement'], 'known_players': players}),
+        created = gateway.execute(ToolCall(name='create_game', arguments={'requirement': seed['requirement'], "known_players": [{"customer_id": host.customer_id, "display_name": host.display_name}, *(players)]}),
             trace_id=f'seed:{index}', conversation_id=conversation, sender_id=host.customer_id,
             sender_name=host.display_name, source_message_id=message.message_id, step_index=1)
         if not successful(created.to_dict()):

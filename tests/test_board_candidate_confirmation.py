@@ -28,8 +28,7 @@ def known_board(store, *, hard_gender=False):
                     'recruitment_mode': 'board_only', 'party_size': 3, 'preferred_gender': '女'}
     if hard_gender:
         requirements['required_gender'] = '女'
-    game, _ = store.create_game(conversation_id='group:room:customer:organizer', organizer_id='organizer',
-        organizer_name='客户A', requirement=requirements, known_players=[], trace_id='board')
+    game, _ = store.create_game(conversation_id='group:room:customer:organizer', requirement=requirements, trace_id='board', known_players=[{"customer_id": 'organizer', "display_name": '客户A'}], registered_by_customer_id='organizer')
     return game
 
 

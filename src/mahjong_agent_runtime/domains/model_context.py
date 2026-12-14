@@ -36,7 +36,6 @@ def game_for_model_context(game: Game, customers: dict[str, CustomerProfile]) ->
     payload = game.to_dict()
     payload.pop("actual_attendee_ids", None)
     payload.pop("play_reservation_id", None)
-    payload["organizer_name"] = customer_visible_name(customers, game.organizer_id, game.organizer_name)
     _rewrite_contact_names(payload, customers)
     return payload
 

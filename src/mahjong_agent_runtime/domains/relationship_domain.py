@@ -20,6 +20,7 @@ def relationship_pair_key(customer_id: str, other_customer_id: str) -> str:
     return "::".join(sorted([left, right]))
 
 def relationship_anchor_ids(requirement: dict[str, Any], excluded_customer_ids: set[str] | list[str] | None = None) -> list[str]:
+    """从已知对局成员和当前请求身份取避嫌依据，忽略已废弃的建局字段。"""
     anchors: list[str] = []
     for key in (
         "existing_player_ids",
@@ -33,7 +34,7 @@ def relationship_anchor_ids(requirement: dict[str, Any], excluded_customer_ids: 
             anchors.extend(str(item) for item in value if not is_blank_value(item))
         elif not is_blank_value(value):
             anchors.append(str(value))
-    for key in ("organizer_id", "requester_id", "sender_id"):
+    for key in ("requester_id", "sender_id"):
         value = requirement.get(key)
         if not is_blank_value(value):
             anchors.append(str(value))
@@ -86,8 +87,6 @@ def game_contains_customer(game: Game, customer_id: str) -> bool:
     target = str(customer_id or "").strip()
     if not target:
         return False
-    if str(game.organizer_id or "").strip() == target:
-        return True
     for participant in game.participants:
         if str(participant.customer_id or "").strip() == target:
             return True
@@ -131,11 +130,7 @@ def relationship_context_for_sender(
     context: list[dict[str, Any]] = []
     seen: set[str] = set()
     for game in games:
-        participants = [
-            GameParticipant(customer_id=game.organizer_id, display_name=game.organizer_name, status="organizer", source="organizer"),
-            *game.participants,
-        ]
-        for participant in participants:
+        for participant in game.active_participants():
             target_id = str(participant.customer_id or "")
             if not target_id or target_id == sender_id or target_id in seen:
                 continue
@@ -193,17 +188,17 @@ def relationship_avoid_initiated_by(
 
 
 def game_participant_customer_ids(game: Game) -> list[str]:
-    """收集牌局内全部已知参与者的客户 ID（去重保序），供关系冲突与避嫌检查复用。"""
+    """收集牌局内全部已知在席参与者的客户 ID（去重保序），供关系冲突与避嫌检查复用。"""
     ids: list[str] = []
-    if str(game.organizer_id or "").strip():
-        ids.append(str(game.organizer_id).strip())
-    for participant in game.participants:
+    for participant in game.active_participants():
         if str(participant.customer_id or "").strip():
             ids.append(str(participant.customer_id).strip())
         for member_id in participant.known_member_ids or []:
             if str(member_id or "").strip():
                 ids.append(str(member_id).strip())
     for party in game.parties:
+        if party.status not in {"joined", "confirmed"}:
+            continue
         if str(party.contact_id or "").strip():
             ids.append(str(party.contact_id).strip())
         for member_id in party.known_member_ids or []:
@@ -232,8 +227,6 @@ def self_avoided_public_names_in_game(
         return []
     task_avoid = {str(item).strip() for item in (self_task_memory_avoid_ids or []) if str(item or "").strip()}
     participant_fallback_names: dict[str, str] = {}
-    if str(game.organizer_id or "").strip():
-        participant_fallback_names[str(game.organizer_id).strip()] = str(game.organizer_name or "")
     for participant in game.participants:
         pid = str(participant.customer_id or "").strip()
         if pid and pid not in participant_fallback_names:

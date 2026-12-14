@@ -629,7 +629,7 @@ class GameParticipant:
     customer_id: str
     display_name: str
     status: str = "joined"
-    source: str = "organizer"
+    source: str = "participant"
     seat_count: int = 1
     party_id: str | None = None
     known_member_ids: list[str] = field(default_factory=list)
@@ -665,12 +665,14 @@ class Party:
 
 @dataclass(slots=True)
 class Game:
-    """组局聚合根，维护需求、参与者、生命周期和招募窗口。"""
+    """组局聚合根，维护需求、参与者、生命周期和招募窗口。
+
+    麻将馆场景中组织者始终是门店（老板），所有顾客均以 ``participants`` 表示，
+    不设顾客侧 ``organizer_id``；席位、避嫌、通知与散局权限统一按在席参与者判定。
+    """
 
     game_id: str
     conversation_id: str
-    organizer_id: str
-    organizer_name: str
     requirement: dict[str, Any]
     status: GameStatus = GameStatus.FORMING
     participants: list[GameParticipant] = field(default_factory=list)
@@ -691,6 +693,8 @@ class Game:
     actual_ended_at: datetime | None = None
     actual_attendee_ids: tuple[str, ...] = ()
     play_reservation_id: str | None = None
+    # 仅供后端核对建局时的委托任务，随牌局持久化，不授予席位权限或进入工具投影。
+    creation_task_context_id: str | None = None
 
     @property
     def is_playing(self) -> bool:
@@ -701,6 +705,33 @@ class Game:
         """完成数据类初始化后的依赖组装和不变量校验。"""
         if not self.parties:
             self.parties = parties_from_participants(self.participants)
+
+    def active_participants(self) -> list[GameParticipant]:
+        """返回当前仍在席（joined/confirmed）的参与者列表。"""
+        return [item for item in self.participants if item.status in {"joined", "confirmed"}]
+
+    def active_participant_ids(self) -> set[str]:
+        """返回当前仍在席的所有已知客户 ID（含同行已知成员）。"""
+        ids: set[str] = set()
+        for item in self.active_participants():
+            if str(item.customer_id or "").strip():
+                ids.add(str(item.customer_id).strip())
+            for member_id in item.known_member_ids or []:
+                if str(member_id or "").strip():
+                    ids.add(str(member_id).strip())
+        return ids
+
+    def has_active_participant(self, customer_id: str) -> bool:
+        """判断指定客户当前是否为本局在席参与者。"""
+        target = str(customer_id or "").strip()
+        return bool(target) and target in self.active_participant_ids()
+
+    def primary_participant(self) -> GameParticipant | None:
+        """返回首位在席参与者；若当前无在席者则回退首位历史参与者，空桌返回 None。"""
+        active = self.active_participants()
+        if active:
+            return active[0]
+        return self.participants[0] if self.participants else None
 
     def remaining_seats(self) -> int:
         confirmed = sum(
@@ -744,8 +775,6 @@ class Game:
             "game_id": self.game_id,
             "option_root_game_id": self.option_root_game_id,
             "conversation_id": self.conversation_id,
-            "organizer_id": self.organizer_id,
-            "organizer_name": self.organizer_name,
             "requirement": dict(self.requirement),
             "status": self.status.value,
             "participants": [item.to_dict() for item in self.participants],

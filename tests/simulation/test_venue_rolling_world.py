@@ -26,10 +26,8 @@ def _fixture(tmp_path, *, attendees=_ATTENDEES, duration_kind="fixed", smoke="no
         store.reserve_room(conversation_id="maintenance", game_id=None, room_id="东一包间",
                            start_at=_PLANNED - timedelta(minutes=30), end_at=_PLANNED + timedelta(hours=1),
                            trace_id="known-maintenance")
-        game, _ = store.create_game(conversation_id="organizer-private", organizer_id=attendees[0],
-            organizer_name="发起人", known_players=[], trace_id="fixture-creation",
-            requirement={"start_time_kind": "scheduled", "planned_start_at": _PLANNED.isoformat(),
-                         "smoke_preference": smoke, "duration_kind": duration_kind, "duration_hours": 4})
+        game, _ = store.create_game(conversation_id="organizer-private", trace_id="fixture-creation", requirement={"start_time_kind": "scheduled", "planned_start_at": _PLANNED.isoformat(),
+                         "smoke_preference": smoke, "duration_kind": duration_kind, "duration_hours": 4}, known_players=[{"customer_id": attendees[0], "display_name": "发起人"}], registered_by_customer_id=attendees[0])
         for actor_id in attendees[1:]:
             game, _ = store.join_game(game_id=game.game_id, customer_id=actor_id, display_name=actor_id,
                                       trace_id="fixture-commitment")

@@ -28,12 +28,7 @@ def capacity_store(request, tmp_path):
 def _seed_open_game(store, label, remaining):
     """按真实参与者占座建立局池，避免直接改数据库人数伪造容量。"""
     owner = f"owner-{label}"
-    game, _ = store.create_game(
-        conversation_id=f"owner-chat-{label}", organizer_id=owner, organizer_name="牌友",
-        requirement={"game_type": "national_standard_mahjong", "stake": "1", "start_time_kind": "asap_when_full"},
-        known_players=[{"customer_id": owner, "display_name": "牌友", "seat_count": 4 - remaining}],
-        trace_id=f"seed-{label}",
-    )
+    game, _ = store.create_game(conversation_id=f"owner-chat-{label}", requirement={"game_type": "national_standard_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}, trace_id=f"seed-{label}", known_players=[{"customer_id": owner, "display_name": "牌友", "seat_count": 4 - remaining}], registered_by_customer_id=owner)
     return game
 
 
@@ -122,10 +117,9 @@ def test_review_keeps_successful_filtered_empty_query_distinct_from_earlier_tabl
 
     with using_clock(lambda: at):
         store.configure_rooms(["东一包间"])
-        early, _ = store.create_game(conversation_id="host", organizer_id="host", organizer_name="牌友",
-            requirement={"game_type": "hangzhou_mahjong", "stake": 2, "smoke_preference": "no_smoking",
+        early, _ = store.create_game(conversation_id="host", requirement={"game_type": "hangzhou_mahjong", "stake": 2, "smoke_preference": "no_smoking",
                          "start_time_kind": "scheduled", "planned_start_at": at.replace(minute=15).isoformat(),
-                         "duration_hours": 3}, known_players=[], trace_id="seed-early-existing")
+                         "duration_hours": 3}, trace_id="seed-early-existing", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         scoped = execute("search_current_games", {"lookup_scope": "personal",
             "requirement": matching | {"start_time_range": window}}, "scoped")
         room = execute("check_room_availability", window, "room")

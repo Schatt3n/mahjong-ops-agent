@@ -47,31 +47,34 @@ class SQLiteGameMutationsStoreMixin:
         self,
         *,
         conversation_id: str,
-        organizer_id: str,
-        organizer_name: str,
         requirement: dict[str, Any],
         known_players: list[dict[str, Any]],
         trace_id: str,
+        registered_by_customer_id: str | None = None,
         alternative_to_game_id: str | None = None,
     ) -> tuple[Game, StateTransition]:
-        """原子保存局及看板责任；显式备选继承同需求根关联，不放宽普通去重和已成局冲突。"""
+        """原子保存局及看板责任；组织者始终为门店，仅依据 known_players 写入参与者席位。"""
         with self._write_transaction():
             from ...models import new_id
 
             normalized_requirement = normalize_requirement(requirement)
-            option_root = creation_option_root(
-                list(self.games.values()), conversation_id=conversation_id, organizer_id=organizer_id,
-                requirement=normalized_requirement, alternative_to_game_id=alternative_to_game_id,
-            )
             default_requester_seat_count = seat_count_from_payload(normalized_requirement, default=1)
             participants = normalize_game_participants(
-                organizer_id=organizer_id,
-                organizer_name=organizer_name,
                 known_players=known_players,
                 default_requester_seat_count=default_requester_seat_count,
+                primary_customer_id=registered_by_customer_id,
             )
-            for participant in participants:
-                participant.registered_by_customer_id = organizer_id
+            registrar = str(registered_by_customer_id or "").strip() or None
+            if registrar:
+                for participant in participants:
+                    participant.registered_by_customer_id = registrar
+            option_root = creation_option_root(
+                self,
+                conversation_id=conversation_id,
+                requirement=normalized_requirement,
+                alternative_to_game_id=alternative_to_game_id,
+                participants=participants, actor_customer_id=registrar,
+            )
             parties = normalize_game_parties(participants)
             claimed_seats = sum(
                 max(1, int(item.seat_count))
@@ -81,11 +84,12 @@ class SQLiteGameMutationsStoreMixin:
             if claimed_seats > 4:
                 raise ValueError(f"initial participants exceed table capacity: {claimed_seats}>4")
 
+            # 在建局事务中固定原委托任务，后续退席、接管席位及切换目标都不改变它。
+            creation_task = self.current_task_context(conversation_id, registrar) if registrar else None
             game = Game(
                 game_id=new_id("game"),
                 conversation_id=conversation_id,
-                organizer_id=organizer_id,
-                organizer_name=organizer_name,
+                creation_task_context_id=creation_task.task_context_id if creation_task else None,
                 option_root_game_id=option_root,
                 requirement=normalize_requirement_with_party(normalized_requirement, parties),
                 participants=participants,
@@ -266,13 +270,32 @@ class SQLiteGameMutationsStoreMixin:
             expected_participation_terms=expected_participation_terms,
         )
 
-    def update_game_status(self, *, game_id: str, status: str, reason: str, trace_id: str) -> tuple[Game, StateTransition]:
-        """更新牌局状态，同时维护相关状态不变量。"""
+    def update_game_status(
+        self,
+        *,
+        game_id: str,
+        status: str,
+        reason: str,
+        trace_id: str,
+        actor_customer_id: str | None = None,
+    ) -> tuple[Game, StateTransition]:
+        """更新牌局状态，同时维护相关状态不变量；桌上仍有其他在席牌友时禁止整桌取消。"""
         with self._write_transaction():
             game = self.require_game(game_id)
             if game.actual_started_at is not None:
                 raise ValueError("actual game play is managed by trusted shop events")
             target = GameStatus(status)
+            actor = str(actor_customer_id or "").strip()
+            if target == GameStatus.CANCELLED and actor:
+                other_active = [
+                    item for item in game.active_participants()
+                    if item.customer_id != actor
+                ]
+                if other_active:
+                    raise ValueError(
+                        "cannot cancel whole game while other confirmed participants remain; "
+                        "withdraw the leaving participant instead"
+                    )
             old = game.status.value
             allowed = ALLOWED_GAME_TRANSITIONS.get(old, set())
             if target.value != old and target.value not in allowed:

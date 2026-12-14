@@ -285,7 +285,7 @@
       row.append(together("row",node("strong",person.name || "未记录昵称"),tag(...status)));
       const time = person.registered_at?.slice(0,16).replace("T"," ");
       const facts = [
-        person.organizer ? "发起人" : "登记联系人",
+        person.organizer ? "首位在席联系人" : "登记联系人",
         person.seats ? "本组占 "+person.seats+" 席" : "当前不占位",
         person.registered_by_other ? "由他人代登记" : "",
         time ? "登记于 "+time : "",
@@ -340,8 +340,8 @@
       row.append(together("row",node("h3",type,"game-time"),tag(status,tones[game.status] || "neutral")),
         node("p",game.start_display,"small"),
         together("game-meta",node("strong",`已占 ${game.claimed_seats}/${game.seats_total} 席`),
-          node("span",game.remaining_seats ? `还缺 ${game.remaining_seats} 席` : "已满员","small")),
-        node("p","发起人　"+(roster.organizer.name || "未记录昵称")+(roster.organizer.is_seated ? "" : " · 当前未占位"),"small"));
+          node("span",game.remaining_seats ? `还缺 ${game.remaining_seats} 席` : "已满员","small")));
+      if (roster.organizer.is_seated) row.append(node("p","首位在席联系人　"+(roster.organizer.name || "未记录昵称"),"small"));
       const opens = game.recruitment_opens_at?.slice(0,16).replace("T"," ");
       const conditions = [game.source,...gameConditions(req),game.recruitment_status === "scheduled" ?
         (opens ? opens+" 开始招募" : "尚未开放招募") : ""].filter(Boolean);

@@ -56,13 +56,12 @@ def test_ordinary_private_board_has_public_game_stake_and_seats_without_identity
     store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "public-name.sqlite3")
     try:
         store.upsert_group_room_policy(GroupRoomPolicy(room_id="board", outbound_enabled=True))
-        game, _ = store.create_game(conversation_id="private-customer", organizer_id="PRIVATE_PARTICIPANT_ID",
-            organizer_name="PRIVATE_PARTICIPANT_NAME", requirement={
+        game, _ = store.create_game(conversation_id="private-customer", requirement={
                 "game_type": raw_type, "stake": "1", "cap_score": 256,
                 "start_time_kind": "asap_when_full", "smoke_preference": "any",
                 "internal_note": "PRIVATE_NOTE",
-            }, known_players=[{"customer_id": "PRIVATE_PARTICIPANT_ID", "display_name": "PRIVATE_PARTICIPANT_NAME",
-                               "seat_count": 1}], trace_id="trace-create")
+            }, trace_id="trace-create", known_players=[{"customer_id": "PRIVATE_PARTICIPANT_ID", "display_name": "PRIVATE_PARTICIPANT_NAME",
+                               "seat_count": 1}], registered_by_customer_id="PRIVATE_PARTICIPANT_ID")
         assert store.require_game(game.game_id).requirement["game_type"] == expected_type
         previous = replace(game, requirement={**game.requirement, "game_type": raw_type})
         assert public_group_game_summary(previous)["public_requirement"]["game_type"] == expected_type

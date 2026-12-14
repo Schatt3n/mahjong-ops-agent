@@ -65,19 +65,19 @@ def _full_table_notice_contact(
 
 
 def full_table_notice_creation_receipt(
-    store, game_id: str, *, conversation_id: str, organizer_id: str, at: datetime,
+    store, game_id: str, *, conversation_id: str, customer_id: str, at: datetime,
 ) -> dict[str, str | bool] | None:
     """从已提交的局况核对本人组局中的提醒状态和当前私聊路线，读取不创建任务或通知责任。"""
     try:
         game = store.require_game(game_id)
     except ValueError:
         return None
-    if (game.conversation_id != conversation_id or game.organizer_id != organizer_id
+    if (game.conversation_id != conversation_id or not game.has_active_participant(customer_id)
             or game.status != GameStatus.FORMING or game.remaining_seats() == 0 or game.actual_started_at is not None
             or game.expires_at is not None and game.expires_at <= at):
         return None
     rooms = sorted({link.room_id for link in store.game_conversation_links(game_id=game.game_id)})
-    contact = _full_table_notice_contact(store, game, room_ids=rooms, customer_id=organizer_id)
+    contact = _full_table_notice_contact(store, game, room_ids=rooms, customer_id=customer_id)
     return {
         "status": "not_triggered",
         "same_conversation_private_route_verified": (
@@ -103,7 +103,7 @@ def full_table_join_reply_evidence(
         return None
     return {
         "status": "ready",
-        "reply_instruction": "本人报名让这桌刚好人齐；在同一句简短报名确认中自然告知留好位并已人齐即可，不必重复客套。"
+        "reply_instruction": "本人报名让这桌刚好人齐；简短确认加上你刚好人齐即可（如「okk，齐了」），不必说“留好位”或重复客套。"
         "未实际开打就别说已经开打或保证准点。",
     }
 

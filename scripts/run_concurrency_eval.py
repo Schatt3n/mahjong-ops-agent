@@ -370,20 +370,13 @@ def scenario_parallel_conversations(work_dir: pathlib.Path, operations: int, wor
 def create_setup_game(path: pathlib.Path, *, seats: int = 1) -> str:
     """创建setup牌局，并返回持久化后的权威结果。"""
     store = SQLiteAgentStore(path)
-    game, _ = store.create_game(
-        conversation_id="shared_game_conversation",
-        organizer_id="shared_organizer",
-        organizer_name="",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "known_player_count": seats},
-        known_players=[
+    game, _ = store.create_game(conversation_id="shared_game_conversation", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "known_player_count": seats}, trace_id="trace_concurrency_setup", known_players=[
             {
                 "customer_id": "shared_organizer",
                 "display_name": "",
                 "seat_count": seats,
             }
-        ],
-        trace_id="trace_concurrency_setup",
-    )
+        ], registered_by_customer_id="shared_organizer")
     return game.game_id
 
 
@@ -446,11 +439,7 @@ def scenario_shared_participant_first_ready_wins(
     )
     game_ids: list[str] = []
     for index in range(operations):
-        game, _ = setup.create_game(
-            conversation_id=f"shared_option_conversation_{index}",
-            organizer_id=f"organizer_{index}",
-            organizer_name="",
-            requirement={
+        game, _ = setup.create_game(conversation_id=f"shared_option_conversation_{index}", requirement={
                 "game_type": "hangzhou_mahjong",
                 "stake": "0.5",
                 "smoke_preference": "no_smoking",
@@ -459,13 +448,10 @@ def scenario_shared_participant_first_ready_wins(
                 "duration_hours": 4,
                 "known_player_count": 2,
                 "needed_seats": 2,
-            },
-            known_players=[
+            }, trace_id=f"trace_shared_option_setup_{index}", known_players=[
                 {"customer_id": f"organizer_{index}", "display_name": "", "seat_count": 1},
                 {"customer_id": "shared_customer", "display_name": "", "seat_count": 1},
-            ],
-            trace_id=f"trace_shared_option_setup_{index}",
-        )
+            ], registered_by_customer_id=f"organizer_{index}")
         setup.record_candidate_reply(
             game_id=game.game_id,
             customer_id=f"prefilled_candidate_{index}",
@@ -643,14 +629,7 @@ def scenario_duplicate_game(work_dir: pathlib.Path, operations: int, workers: in
 
     def create(index: int) -> str:
         try:
-            stores[index % len(stores)].create_game(
-                conversation_id="duplicate_game_conversation",
-                organizer_id="duplicate_game_customer",
-                organizer_name="",
-                requirement={"game_type": "hangzhou_mahjong", "stake": "0.5"},
-                known_players=[{"customer_id": "duplicate_game_customer", "display_name": ""}],
-                trace_id=f"trace_duplicate_game_{index}",
-            )
+            stores[index % len(stores)].create_game(conversation_id="duplicate_game_conversation", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5"}, trace_id=f"trace_duplicate_game_{index}", known_players=[{"customer_id": "duplicate_game_customer", "display_name": ""}], registered_by_customer_id="duplicate_game_customer")
             return "created"
         except ValueError as exc:
             if "active game already exists" not in str(exc):
@@ -1015,9 +994,8 @@ def run_live_active_input_revision(client: Any, args: Any, work_dir: pathlib.Pat
             smoke_preference=setup["smoke_preference"]))
         target = dict(setup["existing_game"])
         target.update(start_time_kind="scheduled", start_time=owner_eval.future_planned_start_at(target["start_time"]), smoke_preference="any")
-        store.create_game(conversation_id="fixture_existing_game", organizer_id="fixture_host", organizer_name="牌友",
-            requirement=target, known_players=[{"customer_id": name, "display_name": "牌友", "seat_count": 1}
-                for name in ("fixture_host", "fixture_peer_a", "fixture_peer_b")], trace_id="revision_fixture")
+        store.create_game(conversation_id="fixture_existing_game", requirement=target, trace_id="revision_fixture", known_players=[{"customer_id": "fixture_host", "display_name": "牌友"}, *([{"customer_id": name, "display_name": "牌友", "seat_count": 1}
+                for name in ("fixture_host", "fixture_peer_a", "fixture_peer_b")])], registered_by_customer_id="fixture_host")
         baseline = [game.to_dict() for game in store.games.values()]
         scheduled_count = len(store.scheduled_tasks)
         runtime = owner_eval.build_runtime(FirstCallGate(), store, trace, args)
@@ -1290,9 +1268,7 @@ def run_live_customer_visible_review_contract(
             elif fixture == "empty_inventory":
                 query = execute("search_current_games", {"requirement": dict(case["requirement"]), "limit": 8})
             else:
-                created = execute("create_game", {"organizer_id": message.sender_id, "organizer_name": message.sender_name,
-                    "requirement": dict(case["requirement"]),
-                    "known_players": [{"customer_id": message.sender_id, "display_name": message.sender_name, "seat_count": 1}]})
+                created = execute("create_game", {"requirement": dict(case["requirement"]), "known_players": [{"customer_id": message.sender_id, "display_name": message.sender_name, "seat_count": 1}]})
                 query = execute("search_customers", {"game_id": created.result["game"]["game_id"],
                     "requirement": dict(case["requirement"]), "exclude_customer_ids": [message.sender_id], "limit": 8})
                 if fixture in {"open_game_follow_up", "open_game_cancelled_follow_up"}:

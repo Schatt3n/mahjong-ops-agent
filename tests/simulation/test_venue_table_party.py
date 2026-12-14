@@ -38,11 +38,7 @@ def _open(tmp_path):
     store.configure_rooms(["东二"])
     channel = _channel(store, tmp_path)
     with using_clock(lambda: _AT - timedelta(minutes=1)):
-        game, _ = store.create_game(
-            conversation_id=channel.private_conversation_id("host"), organizer_id="host", organizer_name="host",
-            known_players=[{"customer_id": "host", "seat_count": 2, "anonymous_seat_count": 1}], trace_id="fixture-host",
-            requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full", "duration_hours": 4},
-        )
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("host"), trace_id="fixture-host", requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full", "duration_hours": 4}, known_players=[{"display_name": "host", "customer_id": "host", "seat_count": 2, "anonymous_seat_count": 1}], registered_by_customer_id="host")
         for player in ("b", "c"):
             game, _ = store.join_game(game_id=game.game_id, customer_id=player, display_name=player, trace_id=f"fixture:{player}")
     assert game.status == GameStatus.READY and game.seat_summary()["anonymous_seat_count"] == 1
@@ -127,9 +123,7 @@ def test_binding_rejects_overlapping_known_commitment(tmp_path, companion_as_kno
     host = "rival" if companion_as_known_member else "companion"
     party_payload = [{"customer_id": host, "seat_count": 2, "known_member_ids": [host, "companion"]}]
     with using_clock(lambda: _INVITED):
-        other, _ = store.create_game(conversation_id=channel.private_conversation_id(host), organizer_id=host,
-            organizer_name=host, known_players=party_payload if companion_as_known_member else [], trace_id="other-host",
-            requirement={"game_type": "hongzhong_mahjong", "start_time_kind": "scheduled", "planned_start_at": _START.isoformat()})
+        other, _ = store.create_game(conversation_id=channel.private_conversation_id(host), trace_id="other-host", requirement={"game_type": "hongzhong_mahjong", "start_time_kind": "scheduled", "planned_start_at": _START.isoformat()}, known_players=[{"customer_id": host, "display_name": host}, *(party_payload if companion_as_known_member else [])], registered_by_customer_id=host)
         for name in ("f", "g") if companion_as_known_member else ("f", "g", "h"):
             other, _ = store.join_game(game_id=other.game_id, customer_id=name, display_name=name, trace_id=f"other:{name}")
     assert other.status == GameStatus.READY

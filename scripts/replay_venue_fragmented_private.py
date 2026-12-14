@@ -57,13 +57,8 @@ def _seed_tables(store, channel, source) -> str:
             ("host-time", 19, 0, "no_smoking"),
         ):
             start = at.replace(hour=hour, minute=minute)
-            game, _ = store.create_game(
-                conversation_id=channel.private_conversation_id(host), organizer_id=host,
-                organizer_name=source.identities[host], trace_id=f"{_KIND}:{host}",
-                requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled",
-                             "planned_start_at": start.isoformat(), "smoke_preference": smoke},
-                known_players=[{"customer_id": host, "status": "confirmed", "seat_count": 1}],
-            )
+            game, _ = store.create_game(conversation_id=channel.private_conversation_id(host), trace_id=f"{_KIND}:{host}", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled",
+                             "planned_start_at": start.isoformat(), "smoke_preference": smoke}, known_players=[{"display_name": source.identities[host], "customer_id": host, "status": "confirmed", "seat_count": 1}], registered_by_customer_id=host)
             ids[host] = game.game_id
     return ids["host-match"]
 

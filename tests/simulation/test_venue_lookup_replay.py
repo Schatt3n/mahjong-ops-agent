@@ -80,7 +80,12 @@ def test_replay_checks_the_persisted_two_hour_interval_when_duration_kind_is_mis
     assert not _control_terms_match({**requirement, "planned_end_at": "2026-11-25T23:00:00+08:00"}, control, game_type)
     assert not _control_terms_match({**requirement, "duration_kind": "flexible"}, control, game_type)
     assert not _control_terms_match({**requirement, "planned_end_at": None}, control, game_type)
-    game = {"game_id": "created", "status": "inviting", "organizer_id": control.sender_id, "requirement": requirement}
+    seat = {"customer_id": control.sender_id, "registered_by_customer_id": control.sender_id,
+            "status": "joined", "seat_count": 1}
+    game = {"game_id": "created", "status": "inviting", "participants": [seat], "requirement": requirement}
     create = {"result": {"game": {"game_id": "created", "status": "forming"}}}
     assert _control_game_created(game, [create], control, game_type)
     assert not _control_game_created({**game, "status": "ready"}, [create], control, game_type)
+    for change in ({"registered_by_customer_id": "other"}, {"customer_id": "other"},
+                   {"status": "declined"}, {"seat_count": 2}):
+        assert not _control_game_created({**game, "participants": [seat | change]}, [create], control, game_type)

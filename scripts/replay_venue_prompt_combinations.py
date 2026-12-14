@@ -66,14 +66,9 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def _game(store, channel, *, organizer, start, duration, smoke, members=()):
     """从可信门店预置真实排期和已占席，后续变动只走正常入站。"""
-    game, _ = store.create_game(
-        conversation_id=channel.private_conversation_id(organizer),
-        organizer_id=organizer, organizer_name=PEOPLE[organizer], known_players=[],
-        trace_id="combination:setup-table",
-        requirement={"game_type": "red_center_mahjong", "stake": "2", "smoke_preference": smoke,
+    game, _ = store.create_game(conversation_id=channel.private_conversation_id(organizer), trace_id="combination:setup-table", requirement={"game_type": "red_center_mahjong", "stake": "2", "smoke_preference": smoke,
                      "start_time_kind": "scheduled", "planned_start_at": start.isoformat(),
-                     "duration_kind": "fixed", "duration_hours": duration},
-    )
+                     "duration_kind": "fixed", "duration_hours": duration}, known_players=[{"customer_id": organizer, "display_name": PEOPLE[organizer]}], registered_by_customer_id=organizer)
     for person in members:
         store.join_game(game_id=game.game_id, customer_id=person, display_name=PEOPLE[person],
                         trace_id="combination:setup-seat")

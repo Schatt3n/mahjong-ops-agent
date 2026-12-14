@@ -1000,17 +1000,8 @@ def test_private_input_gate_and_casual_context_exclude_other_customer_details() 
     store = runtime.store
     conversation_id = "wechaty:contact:sender"
     account = "sender"
-    own, _ = store.create_game(
-        conversation_id=conversation_id, organizer_id=account, organizer_name="顾客",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "user_visible_summary": "UNSCOPED_SUMMARY"},
-        known_players=[{"customer_id": "PRIVATE_SAME_TABLE_MEMBER", "display_name": "同桌"}],
-        trace_id="own-game",
-    )
-    other, _ = store.create_game(
-        conversation_id="wechaty:contact:PRIVATE_FOREIGN_CONVERSATION", organizer_id="PRIVATE_FOREIGN_ORGANIZER",
-        organizer_name="PRIVATE_FOREIGN_NAME", requirement={"game_type": "sichuan_mahjong", "stake": "2"},
-        known_players=[], trace_id="foreign-game",
-    )
+    own, _ = store.create_game(conversation_id=conversation_id, requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "user_visible_summary": "UNSCOPED_SUMMARY"}, trace_id="own-game", known_players=[{"customer_id": account, "display_name": "顾客"}, *([{"customer_id": "PRIVATE_SAME_TABLE_MEMBER", "display_name": "同桌"}])], registered_by_customer_id=account)
+    other, _ = store.create_game(conversation_id="wechaty:contact:PRIVATE_FOREIGN_CONVERSATION", requirement={"game_type": "sichuan_mahjong", "stake": "2"}, trace_id="foreign-game", known_players=[{"customer_id": "PRIVATE_FOREIGN_ORGANIZER", "display_name": "PRIVATE_FOREIGN_NAME"}], registered_by_customer_id="PRIVATE_FOREIGN_ORGANIZER")
     store.upsert_customer(CustomerProfile(account, "顾客", preferred_games=["hangzhou_mahjong"],
                                           private_remark="PRIVATE_OPERATOR_REMARK", notes="PRIVATE_OPERATOR_NOTE"))
     store.append_user_turn(UserMessage(conversation_id, account, "顾客", "今晚有杭麻吗？"), "prior")
@@ -1402,11 +1393,7 @@ def test_quoted_casual_chat_reply_does_not_enter_operational_runtime(monkeypatch
         ]
     )
     runtime = AgentRuntime(llm_client=client, reply_self_review_enabled=True)
-    runtime.store.create_game(
-        conversation_id="wechaty:contact:friend",
-        organizer_id="friend",
-        organizer_name="朋友",
-        requirement={
+    runtime.store.create_game(conversation_id="wechaty:contact:friend", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoke",
@@ -1414,10 +1401,7 @@ def test_quoted_casual_chat_reply_does_not_enter_operational_runtime(monkeypatch
             "start_time": "19:00",
             "planned_start_at": future_planned_start_at("19:00"),
             "needed_seats": 2,
-        },
-        known_players=[{"customer_id": "friend", "display_name": "朋友"}],
-        trace_id="trace_quote_casual_seed",
-    )
+        }, trace_id="trace_quote_casual_seed", known_players=[{"customer_id": "friend", "display_name": "朋友"}], registered_by_customer_id="friend")
     previous_runtime = app.RUNTIME
     app.RUNTIME = runtime
     try:

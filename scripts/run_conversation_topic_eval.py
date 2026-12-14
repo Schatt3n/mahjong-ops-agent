@@ -285,9 +285,7 @@ def run_case(case: dict, client, args, folder: Path, *, semantic_assessor=assess
         store.upsert_customer(CustomerProfile(customer_id=organizer, display_name='发起人'))
         requirement = {'game_type': 'hangzhou_mahjong', 'stake': '1', 'smoke_preference': 'no_smoke', 'start_time_kind': 'asap_when_full'}
         if duration is not None: requirement['duration_hours'] = duration
-        result = runtime.tool_gateway.execute(ToolCall(name='create_game', arguments={'organizer_id': organizer,
-            'organizer_name': '发起人', 'requirement': requirement,
-            'known_players': [{'customer_id': organizer, 'display_name': '发起人', 'seat_count': 3}]}),
+        result = runtime.tool_gateway.execute(ToolCall(name='create_game', arguments={'requirement': requirement, "known_players": [{'customer_id': organizer, 'display_name': '发起人', 'seat_count': 3}]}),
             trace_id=f'inventory:{index}', conversation_id=f'inventory:{index}', sender_id=organizer,
             sender_name='发起人', source_message_id=f'inventory:{index}', step_index=1)
         if not result.called or result.error: raise ValueError('duration inventory fixture failed')
@@ -471,7 +469,7 @@ def validate_scope(payload: dict, report_path: Path) -> None:
                 original, changed = prior['games'][0], before['games'][0]
                 derived_seats = {'known_player_count', 'needed_seats', 'seat_claims', 'seat_format'}
                 if ([participant for participant in changed['participants'] if participant['customer_id'] != 'topic_guest'] != original['participants']
-                        or any(original.get(key) != changed.get(key) for key in ('game_id', 'conversation_id', 'organizer_id'))
+                        or any(original.get(key) != changed.get(key) for key in ('game_id', 'conversation_id'))
                         or {key: value for key, value in original['requirement'].items() if key not in derived_seats}
                             != {key: value for key, value in changed['requirement'].items() if key not in derived_seats}
                         or changed['seat_summary']['claimed_seats'] != original['seat_summary']['claimed_seats'] + 1

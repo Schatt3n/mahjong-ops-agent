@@ -121,8 +121,7 @@ def _seed(store, channel, source):
     initial = source.initial_game
     with using_clock(lambda: datetime.fromisoformat(initial["created_at"])):
         store.configure_rooms([room["id"] for room in source.venue["rooms"]])
-        game, _ = store.create_game(conversation_id=channel.private_conversation_id(HOST), organizer_id=HOST,
-            organizer_name=source.identities[HOST], requirement=initial["requirement"], known_players=[], trace_id="source-table")
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id(HOST), requirement=initial["requirement"], trace_id="source-table", known_players=[{"customer_id": HOST, "display_name": source.identities[HOST]}], registered_by_customer_id=HOST)
         store.update_game_status(game_id=game.game_id, status=initial["status"], reason="恢复原桌招募状态", trace_id="source-table")
         store.ensure_game_board_arrangement(game.game_id, trace_id="source-table")
     for historical in source.turns[:-2]:

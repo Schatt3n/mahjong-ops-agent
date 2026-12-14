@@ -25,10 +25,8 @@ def mixed_query_gateway(request, tmp_path):
         ("no_smoke_overnight", "no_smoke", 256, "overnight"),
         ("no_smoke_other_cap", "no_smoke", 128, "fixed"),
     ]:
-        game, _ = store.create_game(conversation_id=f"pool-{name}", organizer_id=f"owner-{name}", organizer_name="牌友",
-            requirement={"game_type": "club_custom_mahjong", "stake": "1", "smoke_preference": smoke,
-                "cap_score": cap, "start_time_kind": "asap_when_full", "duration_kind": duration},
-            known_players=[{"customer_id": f"owner-{name}", "display_name": "牌友", "seat_count": 1}], trace_id=f"seed-{name}")
+        game, _ = store.create_game(conversation_id=f"pool-{name}", requirement={"game_type": "club_custom_mahjong", "stake": "1", "smoke_preference": smoke,
+                "cap_score": cap, "start_time_kind": "asap_when_full", "duration_kind": duration}, trace_id=f"seed-{name}", known_players=[{"customer_id": f"owner-{name}", "display_name": "牌友", "seat_count": 1}], registered_by_customer_id=f"owner-{name}")
         ids[name] = game.game_id
     if request.param == "sqlite_reopened":
         store._connection.close()

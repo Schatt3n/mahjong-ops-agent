@@ -62,14 +62,9 @@ class VenueFixtureAgent(StaticAgentLLMClient):
                     return _reply("我查了一下，这个玩法暂时没有合适的牌局。")
                 return _reply("这个玩法暂时没有合适的牌局。时间能商量吗？", status="waiting_user")
         if phase == "need" and not previous:
-            return _call("create_game", {
-                "requirement": details["requirement"],
-                "organizer_id": message["sender_id"],
-                "organizer_name": message["sender_name"],
-                "requesting_party": {
+            return _call("create_game", {"requirement": details["requirement"], "requesting_party": {
                     "contact_id": message["sender_id"], "contact_name": message["sender_name"], "seat_count": 1,
-                },
-            })
+                }})
         if phase == "need" and previous[-1]["name"] == "create_game":
             game = (previous[-1].get("result") or {}).get("game") or {}
             if game.get("game_id"):

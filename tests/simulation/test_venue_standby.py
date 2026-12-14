@@ -39,13 +39,10 @@ def _reopen(path, game_id):
 def standby(tmp_path):
     store, channel = _reopen(tmp_path, None)
     with using_clock(lambda: _AT):
-        game, _ = store.create_game(
-            conversation_id=channel.private_conversation_id("a"), organizer_id="a", organizer_name=_PEOPLE["a"],
-            known_players=[], trace_id="setup-game", requirement={
+        game, _ = store.create_game(conversation_id=channel.private_conversation_id("a"), trace_id="setup-game", requirement={
                 "game_type": "hangzhou_mahjong", "stake": "1", "start_time_kind": "scheduled",
                 "planned_start_at": _START.isoformat(), "duration_kind": "fixed", "duration_hours": 4,
-            },
-        )
+            }, known_players=[{"customer_id": "a", "display_name": _PEOPLE["a"]}], registered_by_customer_id="a")
         for actor in ("b", "c", "d"):
             store.join_game(game_id=game.game_id, customer_id=actor, display_name=_PEOPLE[actor], trace_id=f"setup-{actor}")
     return VenueStandby(channel, tmp_path, game_id=game.game_id, incumbent="d", candidate="e")

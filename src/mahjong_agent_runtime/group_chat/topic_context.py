@@ -301,7 +301,7 @@ def topic_context_projection(store, message):
         games = store.games
         registered_ids = [game_id for b in bindings
             if b['conversation_id'] == message.conversation_id for game_id in b['game_ids']
-            if game_id in games and games[game_id].organizer_id == record['customer_id']]
+            if game_id in games and games[game_id].has_active_participant(record['customer_id'])]
         game_ids = list(dict.fromkeys(game_ids + registered_ids))
     facts = [{'source_message_id': row['message_id'], 'sent_at': row['sent_at'], 'constraints': _own_constraints(row)}
              for row in rows]

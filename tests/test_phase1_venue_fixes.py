@@ -76,14 +76,7 @@ def test_declined_without_existing_seat_marks_no_seat_release_and_blocks_fake_wi
     """从未报名也未受邀的顾客主动说不跟，不得声称“给你退掉了”；真正退席的相邻反例不受误伤。"""
     store = InMemoryAgentStore() if backend == "memory" else SQLiteAgentStore(tmp_path / "decline.sqlite3")
     try:
-        game, _ = store.create_game(
-            conversation_id="dm-org",
-            organizer_id="org-1",
-            organizer_name="发起人",
-            requirement={"game_type": "hangzhou_mahjong", "stake": "2", "smoke_preference": "no_smoking"},
-            known_players=[{"customer_id": "org-1", "display_name": "发起人", "seat_count": 1}],
-            trace_id="t-create",
-        )
+        game, _ = store.create_game(conversation_id="dm-org", requirement={"game_type": "hangzhou_mahjong", "stake": "2", "smoke_preference": "no_smoking"}, trace_id="t-create", known_players=[{"customer_id": "org-1", "display_name": "发起人", "seat_count": 1}], registered_by_customer_id="org-1")
         # 场景 1：从未报名也未受邀的旁观客户主动表示不跟
         call = ToolCall(
             name="record_candidate_reply",
@@ -202,10 +195,7 @@ def test_smoking_query_matches_any_smoke_table_while_no_smoking_stays_strict() -
 
     # 候补匹配同样满足：smoking 兼容 any，no_smoking 严格拒绝 any
     stamp = now()
-    game_any = Game(
-        game_id="g-any", conversation_id="c1", organizer_id="o1", organizer_name="发起人",
-        requirement=any_table, seats_total=4,
-    )
+    game_any = Game(game_id="g-any", conversation_id="c1", requirement=any_table, seats_total=4)
     demand_smoking = WaitingDemand(
         demand_id="d1", conversation_id="c2", sender_id="u2", sender_name="老周",
         demand={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "smoking"},
@@ -246,12 +236,7 @@ def test_board_45min_interval_and_skip_published_game_updates(tmp_path, backend:
                 board_min_publish_interval_seconds=2700,
                 board_skip_published_game_updates=True,
             ))
-            g1, _ = store.create_game(
-                conversation_id="dm-1", organizer_id="u1", organizer_name="老张",
-                requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking"},
-                known_players=[{"customer_id": "u1", "display_name": "老张", "seat_count": 1}],
-                trace_id="t-g1",
-            )
+            g1, _ = store.create_game(conversation_id="dm-1", requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking"}, trace_id="t-g1", known_players=[{"customer_id": "u1", "display_name": "老张", "seat_count": 1}], registered_by_customer_id="u1")
             store.ensure_game_board_arrangement(g1.game_id, trace_id="t-arr-1", at=t0, refresh=True)
             messenger = _FakeMessenger()
             engine = BoardEngine(store=store, messenger=messenger, clock=lambda: t0)
@@ -282,12 +267,7 @@ def test_board_45min_interval_and_skip_published_game_updates(tmp_path, backend:
         # 10 分钟后：来了未上榜的新局 g2，应合并顺延到 t0 + 45 分钟（19:45）而非立刻 19:10:30 刷屏
         t2 = t0 + timedelta(minutes=10)
         with using_clock(lambda: t2):
-            g2, _ = store.create_game(
-                conversation_id="dm-2", organizer_id="u3", organizer_name="老王",
-                requirement={"game_type": "sichuan_mahjong", "stake": "2", "smoke_preference": "any"},
-                known_players=[{"customer_id": "u3", "display_name": "老王", "seat_count": 1}],
-                trace_id="t-g2",
-            )
+            g2, _ = store.create_game(conversation_id="dm-2", requirement={"game_type": "sichuan_mahjong", "stake": "2", "smoke_preference": "any"}, trace_id="t-g2", known_players=[{"customer_id": "u3", "display_name": "老王", "seat_count": 1}], registered_by_customer_id="u3")
             store.ensure_game_board_arrangement(g2.game_id, trace_id="t-arr-g2", at=t2, urgent=False, refresh=True)
         pending_after_new = [
             task for task in store.scheduled_tasks.values()
@@ -622,15 +602,10 @@ def test_board_past_start_game_gets_60min_fallback_cleanup_schedule(tmp_path, ba
                 board_max_publish_interval_seconds=3600,
                 board_skip_published_game_updates=True,
             ))
-            g1, _ = store.create_game(
-                conversation_id="dm-sweep", organizer_id="u1", organizer_name="老张",
-                requirement={
+            g1, _ = store.create_game(conversation_id="dm-sweep", requirement={
                     "game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
                     "start_time_kind": "scheduled", "planned_start_at": (t0 + timedelta(minutes=15)).isoformat(),
-                },
-                known_players=[{"customer_id": "u1", "display_name": "老张", "seat_count": 1}],
-                trace_id="t-sweep-g1",
-            )
+                }, trace_id="t-sweep-g1", known_players=[{"customer_id": "u1", "display_name": "老张", "seat_count": 1}], registered_by_customer_id="u1")
             store.ensure_game_board_arrangement(g1.game_id, trace_id="t-sweep-arr", at=t0, refresh=True)
             engine = BoardEngine(store=store, messenger=_FakeMessenger(), clock=lambda: t0)
             snap = engine.publish("room-sweep", trace_id="t-sweep-pub", publication_id="pub-sweep-1")

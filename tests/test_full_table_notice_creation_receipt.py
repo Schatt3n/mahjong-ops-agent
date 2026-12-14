@@ -38,12 +38,7 @@ def test_private_creation_receipt_verifies_the_existing_notice_route(backend, ro
     trace = InMemoryTraceRecorder()
     service = ToolExecutionService(store, ToolGateway(store), trace)
     action = AgentAction(goal="发起红中桌", objective_status="needs_tool", reasoning_summary="顾客已同意组局",
-        tool_calls=[ToolCall("create_game", {
-            "organizer_id": organizer_id,
-            "organizer_name": "发起人",
-            "requirement": {"game_type": "red_center_mahjong", "stake": "1", "start_time_kind": "asap_when_full"},
-            "known_players": [{"customer_id": organizer_id, "display_name": "发起人"}],
-        })])
+        tool_calls=[ToolCall("create_game", {"requirement": {"game_type": "red_center_mahjong", "stake": "1", "start_time_kind": "asap_when_full"}, "known_players": [{"customer_id": organizer_id, "display_name": "发起人"}]})])
 
     with using_clock(lambda: at):
         store.upsert_customer(CustomerProfile(customer_id=organizer_id, display_name="发起人",
@@ -86,9 +81,9 @@ def test_private_creation_receipt_verifies_the_existing_notice_route(backend, ro
                                        "arrangement_ref": f"full_table_notice:{game_id}"}]}], review_items,
             follow_up_evidence=evidence) is verified
         assert full_table_notice_creation_receipt(store, game_id, conversation_id=conversation_id,
-                                                  organizer_id="other", at=at) is None
+                                                  customer_id="other", at=at) is None
         assert full_table_notice_creation_receipt(store, game_id, conversation_id="other-thread",
-                                                  organizer_id=organizer_id, at=at) is None
+                                                  customer_id=organizer_id, at=at) is None
 
         if route in {"same_private_thread", "first_eligible_room_has_other_thread"}:
             for customer_id in ("second", "third", "fourth"):
@@ -98,7 +93,7 @@ def test_private_creation_receipt_verifies_the_existing_notice_route(backend, ro
             assert task.subject_id == organizer_id
             assert (task.conversation_id == conversation_id) is verified
             assert full_table_notice_creation_receipt(store, game_id, conversation_id=conversation_id,
-                                                      organizer_id=organizer_id, at=at) is None
+                                                      customer_id=organizer_id, at=at) is None
 
 
 def test_full_table_notice_receipt_fields_are_internal_identifiers():

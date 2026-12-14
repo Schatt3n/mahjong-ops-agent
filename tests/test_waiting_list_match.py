@@ -201,10 +201,7 @@ def _create_game_through_runtime(
     call = ToolCall(
         name="create_game",
         reason="客户明确要求创建新局",
-        arguments={
-            "organizer_id": organizer_id,
-            "organizer_name": organizer_id,
-            "requirement": {
+        arguments={"requirement": {
                 "game_type": "hangzhou_mahjong",
                 "stake": stake,
                 "smoke_preference": smoke,
@@ -212,9 +209,7 @@ def _create_game_through_runtime(
                 "planned_start_at": start_at.isoformat(),
                 "known_player_count": 3,
                 "needed_seats": 1,
-            },
-            "known_players": list(known_players or []),
-        },
+            }, "known_players": [{"customer_id": organizer_id, "display_name": organizer_id}, *(list(known_players or []))]},
     )
     action = AgentAction(
         goal="创建新局",
@@ -377,20 +372,13 @@ def test_tonight_demand_keeps_its_meaning_across_midnight() -> None:
         created_at=datetime(2026, 7, 21, 23, 30, tzinfo=timezone),
         expires_at=datetime(2026, 7, 22, 2, 0, tzinfo=timezone),
     )
-    game = InMemoryAgentStore().create_game(
-        conversation_id="conversation-b",
-        organizer_id="customer-b",
-        organizer_name="客户B",
-        requirement={
+    game = InMemoryAgentStore().create_game(conversation_id="conversation-b", requirement={
             "game_type": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoking",
             "start_time_kind": "scheduled",
             "planned_start_at": datetime(2026, 7, 22, 0, 30, tzinfo=timezone).isoformat(),
-        },
-        known_players=[],
-        trace_id="trace-midnight-game",
-    )[0]
+        }, trace_id="trace-midnight-game", known_players=[{"customer_id": "customer-b", "display_name": "客户B"}], registered_by_customer_id="customer-b")[0]
 
     assert waiting_demand_mismatch_reason(demand, game) == ""
 
@@ -434,9 +422,7 @@ def test_bounded_waiting_demand_uses_durable_exact_opening_and_only_drafts(kind,
         """预置店铺业务中的未来桌；登记来源和身份均与候补顾客分开。"""
         timing = ({"start_time_kind": "scheduled", "planned_start_at": opening} if opening
                   else {"start_time_kind": "asap_when_full"})
-        game, _ = store.create_game(conversation_id=f"table-{label}", organizer_id=f"host-{label}",
-            organizer_name="开桌人", trace_id=f"table-{label}", known_players=[],
-            requirement={"game_type": gameplay, "stake": stake, "smoke_preference": "no_smoking", **timing})
+        game, _ = store.create_game(conversation_id=f"table-{label}", trace_id=f"table-{label}", requirement={"game_type": gameplay, "stake": stake, "smoke_preference": "no_smoking", **timing}, known_players=[{"customer_id": f"host-{label}", "display_name": "开桌人"}], registered_by_customer_id=f"host-{label}")
         return game
 
     with using_clock(lambda: _BOUNDED_REGISTRATION_AT):
@@ -474,9 +460,8 @@ def test_bounded_waiting_demand_expires_before_opening_if_requested(kind, tmp_pa
         assert registered.called and registered.result["waiting_demand"]["expires_at"] == until.isoformat()
         demand_id = registered.result["waiting_demand"]["demand_id"]
     with using_clock(lambda: until):
-        game, _ = runtime.store.create_game(conversation_id="table", organizer_id="host", organizer_name="店员",
-            trace_id="table", known_players=[], requirement={"game_type": "sichuan_mahjong", "stake": "1",
-                "start_time_kind": "scheduled", "planned_start_at": _BOUNDED_OPENING["start_at"]})
+        game, _ = runtime.store.create_game(conversation_id="table", trace_id="table", requirement={"game_type": "sichuan_mahjong", "stake": "1",
+                "start_time_kind": "scheduled", "planned_start_at": _BOUNDED_OPENING["start_at"]}, known_players=[{"customer_id": "host", "display_name": "店员"}], registered_by_customer_id="host")
         assert runtime.match_trigger.match_game(game.game_id, trace_id="expired", source_tool="create_game") == []
     assert runtime.store.waiting_demand(demand_id).status is WaitingDemandStatus.EXPIRED
     assert runtime.store.outbound_message_drafts == {}
@@ -583,20 +568,13 @@ def test_two_games_created_concurrently_cannot_claim_the_same_demand_twice(tmp_p
     games = []
     for suffix in ("b", "c"):
         games.append(
-            store.create_game(
-                conversation_id=f"conversation-{suffix}",
-                organizer_id=f"customer-{suffix}",
-                organizer_name=f"客户{suffix.upper()}",
-                requirement={
+            store.create_game(conversation_id=f"conversation-{suffix}", requirement={
                     "game_type": "hangzhou_mahjong",
                     "stake": "0.5",
                     "smoke_preference": "no_smoking",
                     "start_time_kind": "scheduled",
                     "planned_start_at": (now() + timedelta(hours=1)).isoformat(),
-                },
-                known_players=[],
-                trace_id=f"trace-create-{suffix}",
-            )[0]
+                }, trace_id=f"trace-create-{suffix}", known_players=[{"customer_id": f"customer-{suffix}", "display_name": f"客户{suffix.upper()}"}], registered_by_customer_id=f"customer-{suffix}")[0]
         )
     dispatcher = _RecordingDispatcher()
     trigger = MatchTrigger(store=store, dispatcher=dispatcher, trace_recorder=InMemoryTraceRecorder())

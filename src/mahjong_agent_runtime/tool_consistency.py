@@ -205,6 +205,25 @@ def submits_game_duration(call: ToolCall, *, include_cap: bool = False) -> bool:
     )
 
 
+# 时长核验与重试共用后端的完整拒绝回执，避免用顾客原话或任意错误中的片段解除约束。
+_UNVERIFIED_DURATION = (
+    "本次未建局。没有核实到本人约定的固定时长或明确上限。去掉 duration_hours、duration、"
+    "max_duration_hours 和 duration_kind=fixed，保留已核实的其他建局条件后重试。"
+)
+_UNAGREED_FIXED_DURATION = (
+    "本次未建局。顾客还没约定固定时长，请从建局条件中去掉 duration_hours 和 duration，"
+    "如填过 duration_kind=fixed，将它去掉或改为 flexible。保留已核实的开场和其他条件后重试。"
+    "{}查房窗口和内部默认排期不等于顾客约定的打牌时长。"
+)
+_UNAGREED_FIXED_WITH_CAP = _UNAGREED_FIXED_DURATION.format("")
+_UNAGREED_FIXED_WITHOUT_CAP = _UNAGREED_FIXED_DURATION.format("本轮也没核实到明确的最长可打时长，不要改填 max_duration_hours。")
+_DURATION_RETRY_FIELDS = {
+    _UNVERIFIED_DURATION: ("duration_hours", "duration", "max_duration_hours"),
+    _UNAGREED_FIXED_WITH_CAP: ("duration_hours", "duration"),
+    _UNAGREED_FIXED_WITHOUT_CAP: ("duration_hours", "duration"),
+}
+
+
 def validate_table_availability(
     call: Any, evidence: dict[str, Any] | None, *, require_duration_evidence: bool = False,
 ) -> str | None:
@@ -216,10 +235,7 @@ def validate_table_availability(
     if proposed_end and call.name == "create_game":
         return "must_end_by 只用于核对现成桌结束时间，不能写入新局条件。"
     if require_duration_evidence and (evidence or {}).get("lookup_scope") != "personal":
-        return (
-            "本次未建局。没有核实到本人约定的固定时长或明确上限。去掉 duration_hours、duration、"
-            "max_duration_hours 和 duration_kind=fixed，保留已核实的其他建局条件后重试。"
-        )
+        return _UNVERIFIED_DURATION
     if evidence is None:
         if proposed_end:
             return "缺少本次顾客硬离店时间的核实依据，不能按 must_end_by 过滤。"
@@ -413,13 +429,9 @@ def validate_table_availability(
                           if not is_blank_value(proposed.get(field))]
     fixed_duration = proposed.get("duration_kind") == "fixed"
     if (supplied_durations or fixed_duration) and agreed_duration is None:
-        cap_instruction = ("本轮也没核实到明确的最长可打时长，不要改填 max_duration_hours。"
-                           if duration_cap is None and not paired_creation else "")
-        return (
-            "本次未建局。顾客还没约定固定时长，请从建局条件中去掉 duration_hours 和 duration，"
-            "如填过 duration_kind=fixed，将它去掉或改为 flexible。保留已核实的开场和其他条件后重试。"
-            f"{cap_instruction}查房窗口和内部默认排期不等于顾客约定的打牌时长。"
-        )
+        if duration_cap is None and not paired_creation:
+            return _UNAGREED_FIXED_WITHOUT_CAP
+        return _UNAGREED_FIXED_WITH_CAP
     if (fixed_duration and not supplied_durations) or any(hours != agreed_duration for hours in supplied_durations):
         return (
             f"本次未建局。请使用顾客约定的 duration_hours={agreed_duration}，"
@@ -942,18 +954,15 @@ def _explicit_party_count_mismatches(
         return mismatches
     if call.name != "create_game" or (expected_count is None and expected_party is None):
         return mismatches
-    organizer_id = call.arguments.get("organizer_id")
-    if not isinstance(organizer_id, str) or not organizer_id.strip():
-        # 必填项和类型由 Gateway schema 报错；这里不以投影补齐身份或绕过授权。
-        return mismatches
     raw_players = call.arguments.get("known_players")
     players = known_players_with_requesting_party(
         known_players=raw_players if isinstance(raw_players, list) else [],
         requesting_party=call.arguments.get("requesting_party"),
     )
+    if not players:
+        # 空名单由网关按建局身份不合法拒绝，此处无需推测缺失的占席人。
+        return mismatches
     participants = normalize_game_participants(
-        organizer_id=organizer_id,
-        organizer_name=str(call.arguments.get("organizer_name") or organizer_id),
         known_players=players,
         default_requester_seat_count=seat_count_from_payload(proposed, default=1),
     )
@@ -961,7 +970,7 @@ def _explicit_party_count_mismatches(
     occupied = sum(item.seat_count for item in participants if item.status in {"joined", "confirmed"})
     if expected_count is not None and occupied != expected_count:
         mismatches.append(f"initial occupied seats: expected {expected_count!r} from explicit task facts, got {occupied!r}")
-    requester = next((item for item in participants if item.customer_id == organizer_id), None)
+    requester = participants[0] if participants else None
     if expected_party is not None and requester is not None and requester.seat_count != expected_party:
         mismatches.append(
             f"requesting_party.seat_count: expected {expected_party!r} from explicit task facts, got {requester.seat_count!r}"
@@ -978,25 +987,37 @@ def _latest_read_requirement_reference(
     可以替换旧参考。反馈自己的call_id属于被拒绝的写提案，不能冒充原查询身份。
     核实旧参考的确切出处时用 successful_only 只选择成功读回执。
     """
+    # 逆序遇到新成功查询时直接采用它，旧拒绝不能跨查询生效。核对原始证据时保留全量时长。
+    retry_fields = ()
     for index in range(len(previous_tool_results) - 1, -1, -1):
         result = previous_tool_results[index]
-        if (not successful_only and result.result.get("reference_tool_name") == tool_name
-                and isinstance(result.result.get("reference_requirement"), dict)):
-            return {"requirement": result.result["reference_requirement"], "source_tool": tool_name,
-                    "source_call_id": None, "source_evidence_index": index, "source_kind": "runtime_reference_feedback"}
-        if result.name != tool_name or not result.called or not result.allowed or result.error:
-            continue
-        # 原桌定位只核对该桌状态，不能用它的档位和开场覆盖同轮另找或新组的个人条件。
-        if tool_name == "search_current_games" and result.result.get("lookup_scope") == "specific_table":
-            continue
-        requirement = result.result.get("requirement")
-        if isinstance(requirement, dict):
+        if (tool_name == "search_current_games" and not successful_only and not retry_fields
+                and result.name == "create_game" and not result.called and not result.allowed):
+            retry_fields = _DURATION_RETRY_FIELDS.get(result.error, ())
+        feedback = (not successful_only and result.result.get("reference_tool_name") == tool_name
+                    and isinstance(result.result.get("reference_requirement"), dict))
+        if feedback:
+            requirement = dict(result.result["reference_requirement"])
+        else:
+            if result.name != tool_name or not result.called or not result.allowed or result.error:
+                continue
+            # 原桌定位只核对该桌状态，不能用它的档位和开场覆盖同轮另找或新组的个人条件。
+            if tool_name == "search_current_games" and result.result.get("lookup_scope") == "specific_table":
+                continue
+            if not isinstance(result.result.get("requirement"), dict):
+                continue
+            requirement = dict(result.result["requirement"])
             if result.result.get("exploratory_game_type") and result.result["exploratory_game_type"] == requirement.get("game_type"):
                 # 真实探查结果仍完整保存，但未经确认的候选玩法不绑定建局参数。
-                requirement = {key: value for key, value in requirement.items() if key != "game_type"}
-            return {"requirement": requirement, "source_tool": tool_name,
-                    "source_call_id": result.call_id if isinstance(result.call_id, str) and result.call_id else None,
-                    "source_evidence_index": index, "source_kind": "successful_read"}
+                requirement.pop("game_type", None)
+        # 只解除后端要求撤回的写约束；保留非固定类别和已核实上限，不修改原查询或反馈。
+        for field in retry_fields:
+            requirement.pop(field, None)
+        if retry_fields and requirement.get("duration_kind") == "fixed":
+            requirement.pop("duration_kind")
+        return {"requirement": requirement, "source_tool": tool_name,
+                "source_call_id": result.call_id if not feedback and isinstance(result.call_id, str) and result.call_id else None,
+                "source_evidence_index": index, "source_kind": "runtime_reference_feedback" if feedback else "successful_read"}
     return None
 
 

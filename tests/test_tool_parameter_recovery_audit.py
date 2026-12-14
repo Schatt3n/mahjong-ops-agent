@@ -58,8 +58,7 @@ def run_case(store, *, explicit=True, recover=True, deny_write=False, repeated_r
     """真实Runtime/网关/反馈装配；只以本地HTTP响应替身替换远端推理。"""
     calls, snapshots = [], []
     trace = InMemoryTraceRecorder()
-    create_args = {'organizer_id': 'self', 'organizer_name': '客户', 'requirement': requirement(),
-        'known_players': [{'customer_id': 'self', 'display_name': '客户', 'seat_count': 1}]}
+    create_args = {'requirement': requirement(), "known_players": [{'customer_id': 'self', 'display_name': '客户', 'seat_count': 1}]}
     user_text = '这次底注1到3块都能打，256封顶，我一个人，烟不限，人齐开，帮我组'
     correction_step = 4 if repeated_rejection else 3
 
@@ -75,7 +74,7 @@ def run_case(store, *, explicit=True, recover=True, deny_write=False, repeated_r
         elif step < correction_step:
             bad = deepcopy(create_args); bad['requirement']['base_stake'] = 1
             if step == 3:
-                bad['organizer_name'] = '这位客户'
+                bad['known_players'][0]['display_name'] = '这位客户'
             result = action('create_game', bad, call_id='rejected-create', explicit=explicit)
         elif step == correction_step and recover:
             result = action('create_game', deepcopy(create_args), call_id='corrected-create', explicit=explicit)
@@ -287,11 +286,11 @@ def test_trace_gaps_side_effects_and_borrowed_success_cannot_be_recovered(store,
         for event in events:
             call = event.content.get('call')
             if event.step in {'tool_called', 'tool_gateway_received'} and isinstance(call, dict) and call.get('call_id') == 'corrected-create':
-                call['arguments']['organizer_id'] = 'another-customer'
+                call['arguments']['known_players'][0]['customer_id'] = 'another-customer'
     elif fault == 'corrected_proposal_not_from_http_response':
         proposal = next(e for e in events if e.step == 'action_proposed'
             and any(call.get('call_id') == 'corrected-create' for call in e.content.get('tool_calls', [])))
-        proposal.content['tool_calls'][0]['arguments']['organizer_id'] = 'another-customer'
+        proposal.content['tool_calls'][0]['arguments']['known_players'][0]['customer_id'] = 'another-customer'
     assert_blocked(result, events)
 
 

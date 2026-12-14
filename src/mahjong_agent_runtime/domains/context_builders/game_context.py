@@ -8,6 +8,7 @@ from typing import Any
 
 from ...models import CustomerProfile, Game, GameStatus, InviteStatus, now
 from ...stores import AgentStore
+from ...stores.task_store import game_creation_customer_id, game_request_customer_id
 from ..game_commitments import active_game_participant_ids
 from ..model_context import (
     game_for_model_context, game_requirement_for_conversation, has_agreed_game_duration, public_game_lookup_projection,
@@ -36,9 +37,9 @@ def build_game_context(
 ) -> GameContextBundle:
     """读取客户相关局，而不是把全局局池整体交给模型。
 
-    相关性来源包括当前会话、本人组织/参与、本人邀约和本人候补通知。
+    相关性来源包括当前会话、本人参与、本人邀约和本人候补通知。
     ``model_contexts`` 供内部决策，``visible_summaries`` 遵守客户可见边界。
-    公开名单须另有私聊授权，且仅同会话、本人组织或有效占座才可披露；
+    公开名单须另有私聊授权，且仅同会话或有效占座才可披露；
     邀约或候补通知只用于内部相关性，不随公开昵称登记扩大名单权限。
     """
 
@@ -47,7 +48,6 @@ def build_game_context(
         game.game_id
         for game in all_active_games
         if game.conversation_id == conversation_id
-        or game.organizer_id == sender_id
         or any(participant.customer_id == sender_id for participant in game.participants)
     }
     own_invites = [draft for draft in store.invite_drafts.values() if draft.customer_id == sender_id]
@@ -66,7 +66,8 @@ def build_game_context(
     games = [game for game in all_active_games if game.game_id in related_game_ids]
     # 牌局相关性允许理解邀约和本人的席位，不等于能查看另一段会话中的名单或自由摘要。
     owned_game_ids = {game.game_id for game in games
-                      if game.conversation_id == conversation_id and game.organizer_id == sender_id}
+                      if game.conversation_id == conversation_id
+                      and game_request_customer_id(store, game) == sender_id}
     model_contexts = [
         compact_game(game_for_model_context(game, store.customers)) if game.game_id in owned_game_ids
         else public_game_lookup_projection(game.to_dict())
@@ -84,7 +85,6 @@ def build_game_context(
     roster_game_ids = {
         game.game_id for game in games
         if game.conversation_id == conversation_id
-        or game.organizer_id == sender_id
         or any(claim["contact_id"] == sender_id for claim in game.seat_claims())
     }
     public_rooms = _private_room_assignments(store, games, sender_id) if allow_private_room_assignment else {}
@@ -123,8 +123,9 @@ def recent_own_closed_games(
     """提供本人在同一私聊委托过的近期终态局，无权扩大有效库存或恢复旧授权。"""
     games = sorted(
         (game for game in store.games.values()
-         if game.conversation_id == conversation_id and game.organizer_id == sender_id
-         and game.status in {GameStatus.CANCELLED, GameStatus.FINISHED} and game.updated_at <= at),
+         if game.conversation_id == conversation_id
+         and game.status in {GameStatus.CANCELLED, GameStatus.FINISHED} and game.updated_at <= at
+         and game_creation_customer_id(store, game) == sender_id),
         key=lambda game: (game.updated_at, game.game_id),
         reverse=True,
     )[:4]
@@ -206,8 +207,6 @@ def compact_game(game: Any) -> dict[str, Any]:
         "game_id": game.get("game_id"),
         "option_root_game_id": game.get("option_root_game_id"),
         "conversation_id": game.get("conversation_id"),
-        "organizer_id": game.get("organizer_id"),
-        "organizer_name": game.get("organizer_name"),
         "status": game.get("status"),
         "requirement": requirement,
         "seat_summary": game.get("seat_summary"),

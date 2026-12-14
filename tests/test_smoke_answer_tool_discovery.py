@@ -17,9 +17,7 @@ def test_own_formation_reply_does_not_offer_cross_customer_smoke_answer(tmp_path
     store = store_type(tmp_path / "agent.sqlite3") if store_type is SQLiteAgentStore else store_type()
     try:
         message = UserMessage("private:host", "host", "顾客", "这桌烟不限，还是打原来的时间。")
-        store.create_game(conversation_id=message.conversation_id, organizer_id=message.sender_id,
-                          organizer_name=message.sender_name, requirement={"game_type": "hangzhou_mahjong"},
-                          known_players=[], trace_id="formation")
+        store.create_game(conversation_id=message.conversation_id, requirement={"game_type": "hangzhou_mahjong"}, trace_id="formation", known_players=[{"customer_id": message.sender_id, "display_name": message.sender_name}], registered_by_customer_id=message.sender_id)
         gateway = ToolGateway(store)
         built = AgentContextBuilder(store, gateway).build(message, trace_id="own-confirmation")
         tools = {spec["name"] for spec in read_main_agent_system_contract(built.messages[0])["available_tools"]}
@@ -48,9 +46,7 @@ def test_smoke_answer_discovery_reuses_current_recipient_delivery(case):
         for uid in ("host", "guest"):
             store.upsert_channel_identity(ChannelIdentity("wechaty", uid, uid, uid, f"private:{uid}",
                                                           can_private_message=True))
-        game, _ = store.create_game(conversation_id="private:host", organizer_id="host", organizer_name="顾客",
-            requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full"},
-            known_players=[], trace_id="formation")
+        game, _ = store.create_game(conversation_id="private:host", requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full"}, trace_id="formation", known_players=[{"customer_id": "host", "display_name": "顾客"}], registered_by_customer_id="host")
         store.link_game_conversation(GameConversationLink("origin", game.game_id, "private:host", "club", "host", "origin"))
         task = ScheduledAgentTask("smoke-question", SMOKE_QUESTION, "game", game.game_id, "private:host", "host", "顾客",
             delivered_at, "smoke-question", payload={"request_id": "smoke-request", "room_id": "club",

@@ -58,16 +58,13 @@ def seed_history_and_games(store: SQLiteAgentStore, clock: BusinessClock, turns:
     clock.set("16:52")
     requirement = {"start_time_kind": "scheduled", "start_time": "18:30",
                    "planned_start_at": f"{clock.day}T18:30:00+08:00"}
-    store.create_game(conversation_id=CONVERSATION, organizer_id=CUSTOMER, organizer_name="客户",
-        requirement={**requirement, "duration_hours": 4},
-        known_players=[{"customer_id": CUSTOMER, "display_name": "客户"}], trace_id="fixture:original")
+    store.create_game(conversation_id=CONVERSATION, requirement={**requirement, "duration_hours": 4}, trace_id="fixture:original", known_players=[{"customer_id": CUSTOMER, "display_name": "客户"}], registered_by_customer_id=CUSTOMER)
     players = []
     for key, name in (("fallback_peer_a", "牌友甲"), ("fallback_peer_b", "牌友乙")):
         store.upsert_customer(CustomerProfile(key, PRIVATE_MARKER, public_name=name, private_remark=PRIVATE_MARKER))
         players.append({"customer_id": key, "display_name": name})
     # 合成同私聊局用于触发现有公开昵称白名单，客户在备选局仍然没有席位。
-    store.create_game(conversation_id=CONVERSATION, organizer_id="fallback_peer_a", organizer_name="牌友甲",
-        requirement={**requirement, "duration_hours": 5}, known_players=players, trace_id="fixture:option")
+    store.create_game(conversation_id=CONVERSATION, requirement={**requirement, "duration_hours": 5}, trace_id="fixture:option", known_players=[{"customer_id": "fallback_peer_a", "display_name": "牌友甲"}, *(players)], registered_by_customer_id="fallback_peer_a")
     return task.task_context_id
 
 

@@ -28,6 +28,7 @@ if str(SRC) not in sys.path:
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+from eval_game_evidence import single_self_registered_seat  # noqa: E402
 from mahjong_agent_runtime.env import load_dotenv_defaults  # noqa: E402
 from eval_gate_reporting import candidate_evidence, first_failed_case, model_evidence  # noqa: E402
 from eval_impact import print_eval_impact  # noqa: E402
@@ -1067,7 +1068,7 @@ def _validate_controlled_follow_up_evidence(source: dict[str, Any], item: dict[s
     message = request.get("current_message", {})
     row = connection.execute("SELECT conversation_id, status, payload FROM runtime_games WHERE game_id=?", (game.get("game_id"),)).fetchone()
     if (row is None or row[0] != message.get("conversation_id") or row[1] != "forming"
-            or game.get("organizer_id") != message.get("sender_id") or game.get("recruitment_status") != "open"
+            or not single_self_registered_seat(game, message.get("sender_id")) or game.get("recruitment_status") != "open"
             or game.get("remaining_seats") != 3 or game.get("requirement") != json.loads(row[2]).get("requirement")
             or any(game.get("requirement", {}).get(key) != value for key, value in source["requirement"].items())
             or searched.get("bound_game_id") != game.get("game_id") or searched.get("candidates") != []

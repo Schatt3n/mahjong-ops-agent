@@ -19,6 +19,10 @@ def test_real_fixture_states_use_business_clock_and_actual_store_transactions(tm
             ids=probe.setup_fixture(store,source,stage,clock);state=probe.snapshot(store)
             assert now().isoformat()=='2026-11-03T18:50:00+08:00'
             original=store.require_game(ids['original'])
+            task=store.current_task_context(probe.conversation('A'),probe.cid('A'))
+            assert task is not None and original.creation_task_context_id==task.task_context_id
+            if 'late' in ids:
+                assert store.require_game(ids['late']).creation_task_context_id==task.task_context_id
             if stage=='original_ready':assert original.status=='ready' and original.remaining_seats()==0
             elif stage=='after_d_cancelled':assert original.status=='forming' and original.remaining_seats()==1
             elif stage=='parallel_forming':

@@ -17,20 +17,13 @@ STAMP = datetime(2026, 7, 22, 12, 0, tzinfo=TZ)
 
 
 def _game(store: InMemoryAgentStore, *, conversation_id: str = "wechaty:contact:user-a"):
-    game, transition = store.create_game(
-        conversation_id=conversation_id,
-        organizer_id="customer-a",
-        organizer_name="用户A",
-        requirement={
+    game, transition = store.create_game(conversation_id=conversation_id, requirement={
             "requested_game": "hangzhou_mahjong",
             "stake": "0.5",
             "smoke_preference": "no_smoking",
             "start_time_kind": "asap_when_full",
             "known_player_count": 1,
-        },
-        known_players=[],
-        trace_id="trace-create",
-    )
+        }, trace_id="trace-create", known_players=[{"customer_id": "customer-a", "display_name": "用户A"}], registered_by_customer_id="customer-a")
     return game, transition
 
 
@@ -82,7 +75,7 @@ def test_create_game_after_private_switch_links_room_and_schedules_board(monkeyp
             "create_game",
             game,
             transition,
-            arguments={"organizer_id": "customer-a"},
+            arguments={"requirement": game.requirement, "known_players": [{"customer_id": "customer-a", "display_name": "用户A"}]},
         )
     )
 

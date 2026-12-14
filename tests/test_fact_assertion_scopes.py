@@ -18,8 +18,7 @@ def chain(request, tmp_path):
     start = now() + timedelta(hours=1)
     requirement = {"game_type": "hangzhou_mahjong", "stake": "0.5", "smoke_preference": "no_smoking",
                    "planned_start_at": start.isoformat(), "duration_hours": 4}
-    game, _ = store.create_game(conversation_id="private_a", organizer_id="A", organizer_name="A", requirement=requirement,
-        known_players=[{"customer_id": a, "display_name": a} for a in "ABC"], trace_id="fixture")
+    game, _ = store.create_game(conversation_id="private_a", requirement=requirement, trace_id="fixture", known_players=[{"customer_id": "A", "display_name": "A"}, *([{"customer_id": a, "display_name": a} for a in "ABC"])], registered_by_customer_id="A")
     message = UserMessage(conversation_id="private_a", sender_id="A", sender_name="A", text="杭麻保留两个时间备选，早场ABC，晚场ABE。", message_id="source")
     store.append_user_turn(message, "source")
     trace = InMemoryTraceRecorder()
@@ -47,9 +46,7 @@ def calls(game):
     early = game.planned_start_at + timedelta(minutes=30)
     late = game.planned_start_at + timedelta(hours=1)
     return [ToolCall("update_game_requirement", {"game_id": game.game_id, "requirement_patch": {"planned_start_at": early.isoformat()}, "reason": "早场已同意"}, call_id="early"),
-            ToolCall("create_game", {"organizer_id": "A", "organizer_name": "A", "alternative_to_game_id": game.game_id,
-                "requirement": {"game_type": "hangzhou_mahjong", "stake": "0.5", "smoke_preference": "no_smoking", "duration_hours": 4, "planned_start_at": late.isoformat()},
-                "known_players": [{"customer_id": a, "display_name": a} for a in "ABE"]}, call_id="late", depends_on=["early"])]
+            ToolCall("create_game", {"alternative_to_game_id": game.game_id, "requirement": {"game_type": "hangzhou_mahjong", "stake": "0.5", "smoke_preference": "no_smoking", "duration_hours": 4, "planned_start_at": late.isoformat()}, "known_players": [{"customer_id": "A", "display_name": "A"}, *([{"customer_id": a, "display_name": a} for a in "ABE"])]}, call_id="late", depends_on=["early"])]
 
 
 def execute(chain, tool_calls, facts):

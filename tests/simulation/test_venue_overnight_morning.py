@@ -52,10 +52,7 @@ class _OvernightShop(StaticAgentLLMClient):
         if last["name"] == "search_current_games" and last["called"] and last["allowed"] and not last["error"]:
             assert last["result"]["matches"] == []
             opened = window_start + timedelta(minutes=30)
-            return _call("create_game", {
-                "organizer_id": message["sender_id"], "organizer_name": message["sender_name"],
-                "requirement": {**terms, "start_time_kind": "scheduled", "planned_start_at": opened.isoformat()},
-            })
+            return _call("create_game", {"requirement": {**terms, "start_time_kind": "scheduled", "planned_start_at": opened.isoformat()}, "known_players": [{"customer_id": message["sender_id"], "display_name": message["sender_name"]}]})
         if last["name"] == "create_game" and last["called"] and last["allowed"] and not last["error"]:
             date = "明天" if self.case.days_ahead else "今天"
             return _reply(f"{date}早上九点半先给你组上了，还差三位。")
@@ -137,7 +134,7 @@ def test_overnight_morning_private_request_publishes_public_board_before_private
     finally:
         persisted._connection.close()
     assert game.conversation_id == scenario.channel.private_conversation_id(customer_id)
-    assert game.organizer_id == customer_id and game.remaining_seats() == 3
+    assert game.primary_participant().customer_id == customer_id and game.remaining_seats() == 3
     assert {key: game.requirement[key] for key in _TERMS} == _TERMS
     assert game.planned_start_at == start + timedelta(minutes=30)
     assert game.planned_start_at.date() == (case.request_at.date() + timedelta(days=case.days_ahead))

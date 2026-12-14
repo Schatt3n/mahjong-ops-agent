@@ -331,14 +331,7 @@ def test_context_summary_payload_uses_public_names_and_sanitized_draft_metadata(
         )
     )
     store.upsert_customer(CustomerProfile(customer_id="candidate", display_name="候选人内部标记", public_name="阿友"))
-    game, _ = store.create_game(
-        conversation_id="summary_public_boundary",
-        organizer_id="liu",
-        organizer_name="刘峻甫-21M-高分子-宜宾",
-        requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3},
-        known_players=[{"customer_id": "liu", "display_name": "刘峻甫-21M-高分子-宜宾"}],
-        trace_id="trace_summary_public_boundary_seed",
-    )
+    game, _ = store.create_game(conversation_id="summary_public_boundary", requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "needed_seats": 3}, trace_id="trace_summary_public_boundary_seed", known_players=[{"customer_id": "liu", "display_name": "刘峻甫-21M-高分子-宜宾"}], registered_by_customer_id="liu")
     store.create_invite_drafts(
         game_id=game.game_id,
         invitations=[
@@ -395,7 +388,7 @@ def test_context_summary_payload_uses_public_names_and_sanitized_draft_metadata(
     assert "wechat_msg_private" not in exposed
     assert "private_note" not in exposed
     assert "候选人内部标记" not in exposed
-    assert payload["active_games"][0]["organizer_name"] == "刘峻甫"
+    assert "organizer_name" not in payload["active_games"][0]
     assert payload["active_games"][0]["participants"][0]["display_name"] == "刘峻甫"
     assert payload["invite_drafts"][0]["display_name"] == "刘峻甫"
     assert payload["invite_drafts"][0]["metadata"] == {"channel": "wechaty"}
@@ -414,17 +407,9 @@ def test_summary_provider_does_not_receive_other_game_identities_or_drafts(tmp_p
                           text="我想看看现在还有什么牌局", message_id="current-input")
     task = TaskContextManager(store).prepare(message, trace_id="current-task").context
     store.append_user_turn(message, "current-task")
-    visible_game, _ = store.create_game(
-        conversation_id=message.conversation_id, organizer_id="other-host-key", organizer_name="另一桌主私下名字",
-        requirement={"game_type": "sichuan_mahjong", "stake": "2", "duration_hours": 3,
-                     "user_visible_summary": "不准从自填摘要泄露的备注"},
-        known_players=[{"customer_id": "other-member-key", "display_name": "另一桌牌友私下名字"}],
-        trace_id="seed-visible-game",
-    )
-    history_game, _ = store.create_game(
-        conversation_id="another-private-thread", organizer_id="history-host-key", organizer_name="历史牌局私下名字",
-        requirement={"game_type": "red_center_mahjong", "stake": "1"}, known_players=[], trace_id="seed-foreign-history",
-    )
+    visible_game, _ = store.create_game(conversation_id=message.conversation_id, requirement={"game_type": "sichuan_mahjong", "stake": "2", "duration_hours": 3,
+                     "user_visible_summary": "不准从自填摘要泄露的备注"}, trace_id="seed-visible-game", known_players=[{"customer_id": "other-host-key", "display_name": "另一桌主私下名字"}, *([{"customer_id": "other-member-key", "display_name": "另一桌牌友私下名字"}])], registered_by_customer_id="other-host-key")
+    history_game, _ = store.create_game(conversation_id="another-private-thread", requirement={"game_type": "red_center_mahjong", "stake": "1"}, trace_id="seed-foreign-history", known_players=[{"customer_id": "history-host-key", "display_name": "历史牌局私下名字"}], registered_by_customer_id="history-host-key")
     drafts, _ = store.create_invite_drafts(game_id=visible_game.game_id, trace_id="seed-invites", invitations=[
         {"customer_id": "other-invite-key", "display_name": "第三人姓名", "message_text": "第三人待发邀约的原文"},
         {"customer_id": message.sender_id, "display_name": message.sender_name, "message_text": "本人收到的邀约"},
@@ -475,9 +460,7 @@ def test_private_game_context_only_marks_delivered_invites_for_the_sender() -> N
     store = InMemoryAgentStore()
     games = {}
     for label, recipient, sent in (("own", "guest", True), ("unsent", "guest", False), ("another", "other", True)):
-        game, _ = store.create_game(conversation_id=f"host-{label}", organizer_id=f"host-{label}",
-            organizer_name="牌友", requirement={"game_type": "hangzhou_mahjong", "stake": "1"},
-            known_players=[], trace_id=f"setup-{label}")
+        game, _ = store.create_game(conversation_id=f"host-{label}", requirement={"game_type": "hangzhou_mahjong", "stake": "1"}, trace_id=f"setup-{label}", known_players=[{"customer_id": f"host-{label}", "display_name": "牌友"}], registered_by_customer_id=f"host-{label}")
         games[label] = game.game_id
         drafts, _ = store.create_invite_drafts(game_id=game.game_id, trace_id=f"invite-{label}", invitations=[
             {"customer_id": recipient, "display_name": recipient, "message_text": f"邀请-{label}"},

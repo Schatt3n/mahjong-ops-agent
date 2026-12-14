@@ -75,9 +75,7 @@ def test_denied_wrong_scope_cannot_erase_the_actual_table_lookup(next_scope, exe
     store = InMemoryAgentStore()
     message = _message("那桌档位是多少？", "quote", "19:05")
     with using_clock(lambda: message.sent_at):
-        game, _ = store.create_game(conversation_id="host", organizer_id="host", organizer_name="牌友",
-            requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full", "stake": 1},
-            known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id="host", requirement={"game_type": "hangzhou_mahjong", "start_time_kind": "asap_when_full", "stake": 1}, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         lookup = {"name": "search_current_games", "called": True, "allowed": True,
                   "result": {"lookup_scope": "specific_table", "matches": [{"game": game.to_dict()}]}}
         following = {"name": "search_current_games", "called": executed, "allowed": executed,
@@ -124,8 +122,7 @@ def test_conditional_signup_needs_an_actual_opening_question_before_reply_delive
     runtime = AgentRuntime(llm_client=planner, store=store, table_availability_client=availability,
                            reply_self_review_enabled=True, reply_self_review_client=reviewer)
     with using_clock(lambda: _at("19:05")):
-        game, _ = store.create_game(conversation_id="host", organizer_id="host", organizer_name="牌友",
-                                    requirement=terms, known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id="host", requirement=terms, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         result = runtime.handle_user_message(_message(incoming, "clock-dependent", "19:05"), trace_id="answer")
         assert result.final_reply == good
         assert store.mark_assistant_reply_delivered("guest-private", trace_id="answer")
@@ -149,8 +146,7 @@ def test_joinable_flexible_table_reference_survives_the_immediate_next_turn(tmp_
              "smoke_preference": "no_smoking", "start_time_kind": "asap_when_full"}
     reply = "无烟杭麻，人齐开，还缺三位。"
     with using_clock(lambda: _at("19:05")):
-        game, _ = store.create_game(conversation_id="host-private", organizer_id="host",
-            organizer_name="桌内私有称呼", requirement=terms, known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id="host-private", requirement=terms, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "桌内私有称呼"}], registered_by_customer_id="host")
         assert game.planned_start_at is None
         runtime, _, reviewer = _runtime(store, [
             action_json(objective_status="needs_tool", tool_calls=[{
@@ -209,8 +205,7 @@ def test_terminal_reply_preserves_an_independently_confirmed_original_table_sign
     redundant = "还在凑，你要我给你留一位吗？" if confirmed else "开场还没定，你几点到合适？"
     accepted = "给你记上了，还差两位。"
     with using_clock(lambda: _at("19:05")):
-        game, _ = store.create_game(conversation_id="host", organizer_id="host", organizer_name="牌友",
-                                    requirement=terms, known_players=[], trace_id="seed")
+        game, _ = store.create_game(conversation_id="host", requirement=terms, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "牌友"}], registered_by_customer_id="host")
         read = action_json(objective_status="needs_tool", tool_calls=[{
             "name": "search_current_games", "arguments": {"lookup_scope": "specific_table", "requirement": terms},
             "reason": "核对顾客所指原桌",
@@ -258,12 +253,9 @@ def _offer(store, *, review_id="actual", deliver=True, metadata=None, add_second
     with using_clock(lambda: _at("11:39")):
         requirement = {"game_type": "hangzhou_mahjong", "stake_range": {"min": 2, "max": 3},
                        "duration_hours": 4, "planned_start_at": _at(start).isoformat()}
-        game, _ = store.create_game(conversation_id="table-host-private", organizer_id="host",
-            organizer_name="不能披露的店员备注", requirement=requirement,
-            known_players=[{"customer_id": "host", "display_name": "不能披露的店员备注"}], trace_id="seed-table")
+        game, _ = store.create_game(conversation_id="table-host-private", requirement=requirement, trace_id="seed-table", known_players=[{"customer_id": "host", "display_name": "不能披露的店员备注"}], registered_by_customer_id="host")
         if add_second_match:
-            store.create_game(conversation_id="other-table-private", organizer_id="other-host", organizer_name="其他客户",
-                              requirement=requirement, known_players=[], trace_id="seed-other-table")
+            store.create_game(conversation_id="other-table-private", requirement=requirement, trace_id="seed-other-table", known_players=[{"customer_id": "other-host", "display_name": "其他客户"}], registered_by_customer_id="other-host")
         first_reply = {"17:30": FIRST_REPLY, "19:30": ON_TIME_OFFER}[start]
         if discuss_only:
             first_reply = LATE_ARRIVAL_REPLY
@@ -382,11 +374,8 @@ def test_v8_0402_delivered_range_reference_recovers_original_table_after_idle(tm
         }])
 
     with using_clock(lambda: first_at):
-        original, _ = store.create_game(conversation_id="original-host", organizer_id="host", organizer_name="桌主",
-            requirement={**terms, "start_time": "19:30"}, known_players=[], trace_id="original-seed")
-        store.create_game(conversation_id="next-host", organizer_id="next", organizer_name="次日桌主",
-            requirement={**terms, "stake_range": {"min": 2, "max": 3}, "planned_start_at": "2026-11-27T19:30:00+08:00"},
-            known_players=[], trace_id="next-day-seed")
+        original, _ = store.create_game(conversation_id="original-host", requirement={**terms, "start_time": "19:30"}, trace_id="original-seed", known_players=[{"customer_id": "host", "display_name": "桌主"}], registered_by_customer_id="host")
+        store.create_game(conversation_id="next-host", requirement={**terms, "stake_range": {"min": 2, "max": 3}, "planned_start_at": "2026-11-27T19:30:00+08:00"}, trace_id="next-day-seed", known_players=[{"customer_id": "next", "display_name": "次日桌主"}], registered_by_customer_id="next")
         raw_review = json.loads(_review(offer["text"], reference_id=original.game_id if reviewed_reference else None))
         if reviewed_reference:
             raw_review["item_reviews"][0]["reviewed_game_offer_id"] = None

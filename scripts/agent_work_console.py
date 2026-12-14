@@ -547,19 +547,17 @@ def _roster_name(customers, channel_name, customer_id, registered_name=""):
 
 
 def _game_roster(game, customers, channel_name):
-    """以参与登记为事实源，分别投影发起人、已占位的小组和已离局登记。"""
+    """按席位展示小组。面板的 organizer 仅标识首位在席联系人，不代表建局或散局权限。"""
     active_statuses = {"joined", "confirmed"}
-    organizer_is_seated = False
+    primary = next(iter(game.active_participants()), None)
     roster = []
     for participant in game.participants:
         member_ids = list(dict.fromkeys(participant.known_member_ids or [participant.customer_id]))
         is_seated = participant.status in active_statuses
         seats = max(1, participant.seat_count) if is_seated else 0
-        if seats and game.organizer_id in member_ids:
-            organizer_is_seated = True
         roster.append({
             "name": _roster_name(customers, channel_name, participant.customer_id, participant.display_name),
-            "organizer": participant.customer_id == game.organizer_id,
+            "organizer": participant is primary,
             "status": participant.status,
             "seats": seats,
             "registered_at": participant.joined_at.isoformat(),
@@ -574,8 +572,8 @@ def _game_roster(game, customers, channel_name):
     roster.sort(key=lambda row: (not row["seats"], not row["organizer"], row["registered_at"]))
     return {
         "organizer": {
-            "name": _roster_name(customers, channel_name, game.organizer_id, game.organizer_name),
-            "is_seated": organizer_is_seated,
+            "name": _roster_name(customers, channel_name, primary.customer_id, primary.display_name) if primary else "",
+            "is_seated": primary is not None,
         },
         "participants": roster,
     }

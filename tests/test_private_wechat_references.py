@@ -117,8 +117,7 @@ def test_card_write_scope_and_typed_batch(store):
     assert scope == "forwarded_reference_only" and not ctx.payload["available_tools"]
     assert JOKE in str(ctx.payload["current_message"]) and JOKE not in str(ctx.payload["explicit_task_facts"])
     blocked = runtime.tool_gateway.execute(
-        ToolCall("create_game", {"organizer_id": GUEST, "organizer_name": "小周",
-                                 "requirement": {"requested_game": "hangzhou_mahjong"}, "known_players": []}),
+        ToolCall("create_game", {"requirement": {"requested_game": "hangzhou_mahjong"}, "known_players": [{"customer_id": GUEST, "display_name": "小周"}]}),
         trace_id="denied", conversation_id=card.conversation_id, sender_id=GUEST,
         sender_name="小周", step_index=1, execution_scope=scope,
     )

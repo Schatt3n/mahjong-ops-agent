@@ -44,20 +44,13 @@ def _profile(store, customer_id, public_name):
 
 def _game(store, *, conversation_id="private-current", organizer_id="summer", member_ids=("smile", "kexing")):
     """准备真实占座者，未把角色或确认状态写入客户可见摘要。"""
-    game, _ = store.create_game(
-        conversation_id=conversation_id,
-        organizer_id=organizer_id,
-        organizer_name=f"PRIVATE_DISPLAY_{organizer_id}",
-        requirement={
+    game, _ = store.create_game(conversation_id=conversation_id, requirement={
             "game_type": "hangzhou_mahjong", "stake": "0.5",
             "start_time_kind": "asap_when_full", "user_visible_summary": "七点三缺一",
-        },
-        known_players=[
+        }, trace_id=f"seed-{organizer_id}", known_players=[{"customer_id": organizer_id, "display_name": f"PRIVATE_DISPLAY_{organizer_id}"}, *([
             {"customer_id": customer_id, "display_name": f"PRIVATE_DISPLAY_{customer_id}"}
             for customer_id in (organizer_id, *member_ids)
-        ],
-        trace_id=f"seed-{organizer_id}",
-    )
+        ])], registered_by_customer_id=organizer_id)
     return game
 
 

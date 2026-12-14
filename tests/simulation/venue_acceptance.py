@@ -203,7 +203,7 @@ def _check_outcome(outcome: Row, rows, turns, replies, reviewed_shop_replies: Ma
     game = outcome.get("game") or {}
     demand = outcome.get("waiting_demand") or {}
     participants = {member["customer_id"]: member["status"] for member in game.get("participants", ())}
-    relevant_game = game.get("game_id") and (game.get("organizer_id") == customer_id or customer_id in participants)
+    relevant_game = game.get("game_id") and customer_id in participants
     game_updates = [tool for tool in tools if tool.get("name") in GAME_MUTATIONS and
                     (tool.get("result", {}).get("game") or {}).get("game_id") == game.get("game_id")]
     # 原子群认领走正式领域 Store，也能提交转移，未必产生模型工具调用。

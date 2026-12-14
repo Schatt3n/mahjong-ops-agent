@@ -26,18 +26,13 @@ def test_create_game_returns_open_recruitment_continuation() -> None:
     result = gateway.execute(
         ToolCall(
             name="create_game",
-            arguments={
-                "organizer_id": "zhang",
-                "organizer_name": "张哥",
-                "requirement": _requirement(),
-                "known_players": [
+            arguments={"requirement": _requirement(), "known_players": [
                     {
                         "customer_id": "zhang",
                         "display_name": "张哥",
                         "seat_count": 3,
                     }
-                ],
-            },
+                ]},
             reason="创建明确的三缺一组局。",
         ),
         trace_id="trace_create_continuation",
@@ -135,14 +130,9 @@ def test_empty_candidate_search_closes_only_the_synchronous_outreach_phase() -> 
     created = gateway.execute(
         ToolCall(
             name="create_game",
-            arguments={
-                "organizer_id": "zhang",
-                "organizer_name": "张哥",
-                "requirement": {**_requirement(), "game_type": "sichuan_mahjong"},
-                "known_players": [
+            arguments={"requirement": {**_requirement(), "game_type": "sichuan_mahjong"}, "known_players": [
                     {"customer_id": "zhang", "display_name": "张哥", "seat_count": 3}
-                ],
-            },
+                ]},
         ),
         trace_id="trace_empty_candidates_create",
         conversation_id="empty_candidates",
@@ -303,18 +293,13 @@ class _PrematureCompletionClient:
                 tool_calls=[
                     {
                         "name": "create_game",
-                        "arguments": {
-                            "organizer_id": "zhang",
-                            "organizer_name": "张哥",
-                            "requirement": _requirement(),
-                            "known_players": [
+                        "arguments": {"requirement": _requirement(), "known_players": [
                                 {
                                     "customer_id": "zhang",
                                     "display_name": "张哥",
                                     "seat_count": 3,
                                 }
-                            ],
-                        },
+                            ]},
                         "reason": "创建三缺一组局。",
                     }
                 ],
