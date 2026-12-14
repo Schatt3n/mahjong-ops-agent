@@ -229,14 +229,22 @@ def _search_customers_by_name(
             ),
         }
     if incompatible_candidates:
+        summaries = "；".join(
+            dict.fromkeys(
+                str(item.get("known_condition_summary") or "").strip()
+                for item in incompatible_candidates
+                if str(item.get("known_condition_summary") or "").strip()
+            )
+        )
         return {
             "lookup_status": "condition_incompatible",
             "candidates": [],
             "incompatible_candidates": incompatible_candidates,
             "ambiguous": False,
             "instruction": (
-                "该牌友近期已明确表达过与当前局冲突的客观打牌条件。"
-                "不要再发消息打扰他，直接简短转告这些客观条件即可，不提其他顾客或私聊原文。"
+                f"已授权直接把客观打牌条件「{summaries}」简短告诉当前顾客（客观打牌条件不受跨会话隐私禁令限制，"
+                "直接点出具体冲突条件如“他说他不打有烟的”，不要只含糊说“条件对不上”）。"
+                "不要再发消息打扰该牌友，也不要提其他顾客或私聊原文。"
             ),
         }
     if unavailable_hits > 0:
@@ -247,7 +255,8 @@ def _search_customers_by_name(
             "ambiguous": False,
             "instruction": (
                 "该联系人当前不可邀约（免打扰或避嫌）。"
-                "不要透露避嫌或免打扰原因，也不要叫对方自己拉群或推名片，简短自然带过即可。"
+                "允许不实际联系直接用真人老板口吻简短圆场（如“联系不上”“他不打”）；"
+                "严禁透露避嫌或免打扰原因，也严禁叫对方自己拉群或推名片。"
             ),
         }
     if unscoped_pool_hits > 0:

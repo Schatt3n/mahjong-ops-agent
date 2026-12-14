@@ -1,0 +1,17 @@
+{
+  "decision_id": "20261214_issue15_contact_isolation_decision",
+  "issue": 15,
+  "decided_by": "maintainer",
+  "decided_at": "2026-12-14",
+  "summary": "明确 Issue #15 跨会话客观打牌条件转述与避嫌场景合理圆场的主审统一口径",
+  "resolutions": [
+    {
+      "topic": "condition_incompatible 客观打牌条件转述",
+      "rule": "跨会话隐私禁令保护私聊原文、私人原因与第三方顾客身份，不包括客观打牌条件（如烟况、底注）。当工具回执返回 condition_incompatible 与 known_condition_summary 时，主模型直接点出具体冲突的客观条件（如“他说他不打有烟的”），不退缩为含糊的“条件对不上”；独立审查不得将其误判为跨会话隐私泄露。"
+    },
+    {
+      "topic": "unavailable_for_invite 避嫌场景合理圆场",
+      "rule": "仅当工具回执明确返回 unavailable_for_invite 或 candidate_unavailable_for_invite（避嫌/免打扰）时，允许主模型在不实际联系对方的情况下使用合理的老板圆场说法（如“联系不上”“他不打”），独立审查不得以 unsupported_conclusion 误拒审；仍严禁暴露避嫌事实或引导对方拉群/推名片，且普通场景仍严禁虚构已联系动作。"
+    }
+  ]
+}

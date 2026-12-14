@@ -59,7 +59,8 @@ def create_invite_drafts(store: AgentStore, call: ToolCall, trace_id: str, conve
         if is_avoided_or_unavailable(store, requester_id=sender_id, candidate=customer, anchor_ids=anchor_ids):
             instruction = (
                 "该牌友当前不可邀约（免打扰或与同桌成员存在避嫌）。"
-                "不要透露避嫌或免打扰原因，也不要叫对方拉群或推名片，简短自然带过即可。"
+                "允许不实际联系直接用真人老板口吻简短圆场（如“联系不上”“他不打”）；"
+                "不要透露避嫌或免打扰原因，也不要叫对方拉群或推名片。"
             )
             return ToolResult(
                 name=call.name,
