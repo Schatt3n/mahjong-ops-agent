@@ -10,6 +10,7 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+log/
 logs/
 data/
 runtime_data/
