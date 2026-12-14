@@ -9,11 +9,12 @@ import errno
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from http.client import HTTPResponse, IncompleteRead
+from http.client import HTTPConnection, HTTPResponse, HTTPSConnection, IncompleteRead
 import math
 import os
 import random
 import re
+import socket
 import ssl
 import threading
 import time
@@ -679,12 +680,106 @@ class DailyTokenLedger:
             cls._usage[key] = current + estimated_tokens
 
 
+_ORIGINAL_URLLIB_OPEN = urllib.request.urlopen
+
+
+def _create_connection_ipv4_first(
+    address: tuple[str, int],
+    timeout: float | None = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    """优先尝试 IPv4 建立 TCP 连接，仅当无可用 IPv4 地址时回退 IPv6。
+
+    Python 标准库 ``urllib`` 未实现 Happy Eyeballs（RFC 8305）；在具有 IPv6 DNS 解析但
+    IPv6 出口不通或高丢包的本机/办公网络下，串行等待 IPv6 SYN 超时会白白消耗 8~13 秒
+    并击穿模型调用超时预算。这里仅在 LLM 客户端建连层按地址族重排，不修改全局 socket。
+    """
+    host, port = address
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError("getaddrinfo returns an empty list")
+    ordered = sorted(infos, key=lambda item: (0 if item[0] == socket.AF_INET else 1))
+    last_err: OSError | None = None
+    for af, socktype, proto, _, sa in ordered:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                sock.close()
+    assert last_err is not None
+    raise last_err
+
+
+class _IPv4PreferredHTTPConnection(HTTPConnection):
+    """覆盖 HTTP 建连入口以优先使用 IPv4。"""
+
+    def connect(self) -> None:
+        """按 IPv4 优先顺序建立明文 TCP 连接。"""
+        self.sock = _create_connection_ipv4_first((self.host, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _IPv4PreferredHTTPSConnection(HTTPSConnection):
+    """覆盖 HTTPS 建连入口以优先使用 IPv4 并保持原有 TLS 校验。"""
+
+    def connect(self) -> None:
+        """按 IPv4 优先顺序建立 TCP 连接并完成 TLS 握手。"""
+        sock = _create_connection_ipv4_first((self.host, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+
+class _IPv4PreferredHTTPHandler(urllib.request.HTTPHandler):
+    """为 urllib 提供 IPv4 优先的 HTTP Handler。"""
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        """使用 IPv4 优先连接类打开 HTTP 请求。"""
+        return self.do_open(_IPv4PreferredHTTPConnection, req)
+
+
+class _IPv4PreferredHTTPSHandler(urllib.request.HTTPSHandler):
+    """为 urllib 提供 IPv4 优先的 HTTPS Handler。"""
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        """使用 IPv4 优先连接类打开 HTTPS 请求。"""
+        return self.do_open(_IPv4PreferredHTTPSConnection, req, context=self._context)
+
+
+_IPV4_PREFERRED_OPENER = urllib.request.build_opener(
+    _IPv4PreferredHTTPHandler(),
+    _IPv4PreferredHTTPSHandler(),
+)
+
+
+def ipv4_preferred_urlopen(request: Any, *, timeout: float | None = None) -> Any:
+    """默认 LLM 请求入口：若测试替换了 ``urllib.request.urlopen`` 则尊重测试替身，否则优先 IPv4。"""
+    if urllib.request.urlopen is not _ORIGINAL_URLLIB_OPEN:
+        return urllib.request.urlopen(request, timeout=timeout)
+    if timeout is None:
+        return _IPV4_PREFERRED_OPENER.open(request)
+    return _IPV4_PREFERRED_OPENER.open(request, timeout=timeout)
+
+
 @dataclass(slots=True)
 class OpenAICompatibleAgentClient:
     """在同一超时和重试预算内调用 Chat Completions 或 Responses，并返回供 Runtime 校验的文本。"""
 
     config: AgentLLMConfig
-    urlopen: Any = urllib.request.urlopen
+    urlopen: Any = ipv4_preferred_urlopen
     fallback_client: AgentLLMClient | None = None
     sleep_fn: Any = time.sleep
     monotonic_fn: Any = time.monotonic
