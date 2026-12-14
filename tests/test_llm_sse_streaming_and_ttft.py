@@ -847,4 +847,3 @@ def test_sse_in_stream_error_and_responses_incomplete_event_boundaries() -> None
     inc_attempt = completion_diagnostics(inc_exc.value)["attempts"][0]
     assert inc_attempt["response_status"] == "incomplete"
     assert inc_attempt["incomplete_reason"] == "max_output_tokens"
-
