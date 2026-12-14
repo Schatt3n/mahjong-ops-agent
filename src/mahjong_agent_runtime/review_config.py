@@ -9,7 +9,7 @@ from typing import Any
 
 from .llm import (
     AgentLLMConfig, OpenAICompatibleAgentClient, auxiliary_api_key, auxiliary_api_protocol, auxiliary_response_format,
-    default_base_url, optional_positive_env_float,
+    default_base_url, optional_env_bool, optional_positive_env_float,
 )
 
 
@@ -78,6 +78,13 @@ def build_reply_review_client(base_config: AgentLLMConfig | None = None) -> Open
         max_estimated_tokens_per_day=_review_integer(
             "MAHJONG_REPLY_REVIEW_LLM_MAX_ESTIMATED_TOKENS_PER_DAY", base.max_estimated_tokens_per_day, minimum=0),
         attempt_timeout_seconds=optional_positive_env_float("MAHJONG_REPLY_REVIEW_LLM_ATTEMPT_TIMEOUT_SECONDS"),
+        first_token_timeout_seconds=optional_positive_env_float("MAHJONG_REPLY_REVIEW_LLM_FIRST_TOKEN_TIMEOUT_SECONDS"),
+        stream=base.stream if (review_stream := optional_env_bool("MAHJONG_REPLY_REVIEW_LLM_STREAM")) is None else review_stream,
+        stream_include_usage=(
+            base.stream_include_usage
+            if (review_usage := optional_env_bool("MAHJONG_REPLY_REVIEW_LLM_STREAM_INCLUDE_USAGE")) is None
+            else review_usage
+        ),
     )
     return OpenAICompatibleAgentClient(config=config)
 
