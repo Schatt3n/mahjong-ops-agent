@@ -64,6 +64,13 @@ def customer_from_payload(payload: dict[str, Any]) -> CustomerProfile:
         fatigue_score=float(payload.get("fatigue_score") or 0.0),
         no_contact=bool(payload.get("no_contact")),
         notes=str(payload.get("notes") or ""),
+        contact_scope=str(payload.get("contact_scope") or "mahjong_pool"),
+        contact_tags=[str(item) for item in payload.get("contact_tags") or [] if str(item).strip()],
+        recent_session_constraints=[
+            dict(item)
+            for item in payload.get("recent_session_constraints") or []
+            if isinstance(item, dict)
+        ],
     )
 
 

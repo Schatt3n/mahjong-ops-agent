@@ -21,6 +21,7 @@ from ...domains import (
     task_memory_anchor_ids,
 )
 from ...domains.customer_play_preference import AttendancePreference, completed_game_preference
+from ...domains.contact_isolation import check_session_condition_conflict, is_customer_in_mahjong_pool
 
 class InMemoryCustomerStoreMixin:
     """从兼容性存储中提取的后端特定操作。"""
@@ -85,6 +86,10 @@ class InMemoryCustomerStoreMixin:
             scored: list[dict[str, Any]] = []
             for customer in self.customers.values():
                 if customer.no_contact or customer.customer_id in excluded:
+                    continue
+                if not is_customer_in_mahjong_pool(customer):
+                    continue
+                if check_session_condition_conflict(customer, requirement) is not None:
                     continue
                 committed, provisional_count = customer_option_load(
                     customer.customer_id,

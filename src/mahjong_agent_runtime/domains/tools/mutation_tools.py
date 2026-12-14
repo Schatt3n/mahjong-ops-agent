@@ -11,6 +11,7 @@ from typing import Any
 
 from ...models import ToolCall, ToolResult
 from ...stores import AgentStore
+from ..contact_isolation import record_session_condition_constraint
 from ..full_table_notice import full_table_join_reply_evidence
 from ..game_domain import START_KIND_SCHEDULED, normalize_requirement
 from ..invitation_policy import ClaimedSeatReplyConflict
@@ -213,6 +214,15 @@ def record_candidate_reply(
                 + " 这次仅记录客户不参加，原本并未占该桌席位、也未释放任何座位。简短接住这次不参加即可，严禁说已退席、退掉这桌或取消留位。"
             ),
         }
+    recorded_constraint = None
+    declined_conditions = call.arguments.get("declined_conditions")
+    if status in {"declined", "negotiating"} and isinstance(declined_conditions, dict):
+        recorded_constraint = record_session_condition_constraint(
+            store,
+            customer_id=str(call.arguments["customer_id"]),
+            declined_conditions=declined_conditions,
+            source_game_id=game.game_id,
+        )
     notice = full_table_join_reply_evidence(
         game, transitions, customer_id=str(call.arguments["customer_id"]), sender_id=sender_id,
     )
@@ -225,6 +235,7 @@ def record_candidate_reply(
         result={
             "game": game_for_model_context(game, store.customers),
             "recorded_status": status,
+            **({"recorded_session_constraint": recorded_constraint} if recorded_constraint else {}),
             **({"full_table_notice": notice} if notice else {}),
             "next_step_policy": next_step_policy,
             "cross_game_commitment": cross_game_commitment_summary(transitions),

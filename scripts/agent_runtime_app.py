@@ -4896,17 +4896,21 @@ def wechat_console_recipients(query: str) -> tuple[dict, int]:
 
 
 def lookup_wechat_contact_directory(query: str, limit: int = 8) -> list[dict]:
-    """通过本地微信适配器按姓名/备注查找个人好友，供 ToolGateway 安全同步与检索。
+    """通过本地微信适配器按姓名/备注查找已打标的牌友好友，供 ToolGateway 安全同步与检索。
 
     未配置微信适配器地址、查询为空或桥接暂不可用时返回空列表，不影响本地客户库查询；
-    仅返回 ``kind == "direct"`` 的个人好友，将备注收口到后端 ``private_remark``，
-    绝不把私有备注直接当作公开展示名暴露给模型或第三方顾客。
+    仅返回 ``kind == "direct"`` 且命中牌友池标记（或显式授权）的个人好友，
+    防止老板个人微信未打标的私人联系人被查询同步进业务库，备注始终收口到后端 ``private_remark``。
     """
+    from mahjong_agent_runtime.domains.contact_isolation import wechat_directory_pool_remark_tags
+
     needle = str(query or "").strip()
     if not needle or len(needle) > 128:
         return []
     if not os.environ.get("MAHJONG_WECHATY_OUTBOUND_BASE_URL", "").strip():
         return []
+    allow_unfiltered = env_bool("MAHJONG_WECHAT_DIRECTORY_UNFILTERED", False)
+    pool_markers = wechat_directory_pool_remark_tags()
     data, status = wechat_console_bridge(f"/resolve?{urlencode({'query': needle})}", timeout_seconds=6)
     if status != 200 or data.get("ok") is not True or not isinstance(data.get("candidates"), list):
         return []
@@ -4919,6 +4923,14 @@ def lookup_wechat_contact_directory(query: str, limit: int = 8) -> list[dict]:
             continue
         nickname = str(candidate.get("nickname") or "").strip()
         remark = str(candidate.get("remark") or "").strip()
+        raw_tags = [str(tag).strip() for tag in (candidate.get("tags") or []) if str(tag).strip()]
+        has_pool_marker = (
+            allow_unfiltered
+            or bool(raw_tags)
+            or (bool(remark) and any(marker in remark.lower() for marker in pool_markers))
+        )
+        if not has_pool_marker:
+            continue
         # 优先使用微信公开昵称作为 public_name；无昵称时退回 contact_id，严禁把老板私有备注放入 public_name。
         public_name = nickname or contact_id
         results.append({
@@ -4926,6 +4938,8 @@ def lookup_wechat_contact_directory(query: str, limit: int = 8) -> list[dict]:
             "external_user_id": contact_id,
             "public_name": public_name,
             "private_remark": remark,
+            "contact_tags": raw_tags or ["mahjong_player"],
+            "pool_authorized": True,
             "is_friend": True,
             "can_private_message": True,
             "private_conversation_id": f"wechaty:contact:{contact_id}",

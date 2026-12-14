@@ -503,6 +503,11 @@ class CustomerProfile:
     fatigue_score: float = 0.0
     no_contact: bool = False
     notes: str = ""
+    # 数据域隔离与客户池标签：private_only 表示老板私人联系人，严禁 Agent 检索与外发。
+    contact_scope: str = "mahjong_pool"
+    contact_tags: list[str] = field(default_factory=list)
+    # 近期有效打牌条件限制（带 TTL，只保存结构化客观条件，绝不存私聊原文）。
+    recent_session_constraints: list[dict[str, Any]] = field(default_factory=list)
 
     def visible_name(self) -> str:
         return str(self.public_name or self.display_name or self.customer_id)

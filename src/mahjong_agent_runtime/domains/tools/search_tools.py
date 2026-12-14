@@ -12,6 +12,15 @@ from ...stores import AgentStore
 from ..customer_domain import (
     HOST_CONFIRMATION_REQUIRED, classify_current_game_match, score_requirement, scored_game_requirement_fields,
 )
+from ..contact_isolation import (
+    MAHJONG_POOL_SCOPE,
+    check_named_lookup_rate_limit,
+    check_session_condition_conflict,
+    directory_contact_matches_pool,
+    is_avoided_or_unavailable,
+    is_customer_in_mahjong_pool,
+    named_access_relation_evidence,
+)
 from ..game_domain import (
     current_game_query_opening_filter, duration_hours_from_requirement,
     normalize_current_game_query, normalize_requirement, parse_datetime_value,
@@ -34,16 +43,18 @@ ContactDirectoryLookup = Callable[[str, int], list[dict[str, Any]]]
 
 
 def _sync_directory_contacts(store: AgentStore, records: list[dict[str, Any]]) -> list[str]:
-    """将外部好友目录命中的个人联系人幂等同步到 Store，不覆盖已有客户画像字段。
+    """将已授权入池的外部好友记录幂等同步到 Store，不覆盖已有客户画像字段。
 
-    仅同步公开昵称与私有备注（备注只存在后端 Store 用于内部检索，绝不透传给模型可见上下文），
-    同时维护 ``ChannelIdentity`` 的可私聊标记，便于后续生成邀约或私聊草稿。
+    仅同步满足牌友池标签或已在牌友池内的联系人，杜绝未打标的老板私人好友经查询落库；
+    备注仅保存在后端 ``private_remark``，绝不透传给模型可见上下文。
     """
     from ...group_chat.models import ChannelIdentity
 
     synced_ids: list[str] = []
     for raw in records:
         if not isinstance(raw, dict):
+            continue
+        if not directory_contact_matches_pool(raw, store):
             continue
         external_id = str(raw.get("external_user_id") or raw.get("id") or "").strip()
         if not external_id:
@@ -56,6 +67,7 @@ def _sync_directory_contacts(store: AgentStore, records: list[dict[str, Any]]) -
         private_conversation_id = str(
             raw.get("private_conversation_id") or f"wechaty:contact:{external_id}"
         ).strip()
+        incoming_tags = [str(tag).strip() for tag in (raw.get("contact_tags") or []) if str(tag).strip()]
 
         existing = store.customers.get(external_id)
         if existing is None:
@@ -64,8 +76,11 @@ def _sync_directory_contacts(store: AgentStore, records: list[dict[str, Any]]) -
                 display_name=public_name,
                 public_name=public_name,
                 private_remark=private_remark,
+                contact_scope=MAHJONG_POOL_SCOPE,
+                contact_tags=incoming_tags or ["mahjong_player"],
             )
         else:
+            merged_tags = list(dict.fromkeys([*(existing.contact_tags or []), *incoming_tags]))
             profile = CustomerProfile(
                 customer_id=existing.customer_id,
                 display_name=existing.display_name or public_name,
@@ -83,6 +98,9 @@ def _sync_directory_contacts(store: AgentStore, records: list[dict[str, Any]]) -
                 fatigue_score=existing.fatigue_score,
                 no_contact=existing.no_contact,
                 notes=existing.notes,
+                contact_scope=existing.contact_scope,
+                contact_tags=merged_tags,
+                recent_session_constraints=list(existing.recent_session_constraints),
             )
         store.upsert_customer(profile)
 
@@ -108,16 +126,39 @@ def _search_customers_by_name(
     store: AgentStore,
     name_query: str,
     *,
+    requester_id: str,
     exclude_customer_ids: set[str],
+    anchor_ids: set[str],
+    requirement: dict[str, Any] | None,
     limit: int,
-) -> list[dict[str, Any]]:
-    """按称呼/公开昵称/内部备注在本地 Store 检索好友，只返回脱敏后的模型可见投影。"""
+) -> dict[str, Any]:
+    """按牌友池隔离、关系/场景作用域与条件冲突漏斗检索指定称呼的牌友。
+
+    漏斗顺序：
+    1. 牌友池标签过滤（排除老板私人联系人）；
+    2. 名称/备注匹配；
+    3. 避嫌与免打扰拦截（单独标记，避免误导发起人拉群或暴露避嫌事实）；
+    4. 合理业务关联作用域过滤（同桌历史 / 同群近期公开约牌），自然实现同名消歧；
+    5. 跨会话近期条件冲突预检（避免重复打扰已明确拒绝该条件的牌友）。
+    """
     needle = name_query.strip().lower()
     if not needle:
-        return []
-    scored: list[dict[str, Any]] = []
+        return {
+            "lookup_status": "not_found_or_unscoped",
+            "candidates": [],
+            "incompatible_candidates": [],
+            "ambiguous": False,
+        }
+    scoped_candidates: list[dict[str, Any]] = []
+    incompatible_candidates: list[dict[str, Any]] = []
+    unscoped_pool_hits = 0
+    unavailable_hits = 0
+    current_time = now()
+
     for customer in store.customers.values():
-        if customer.no_contact or customer.customer_id in exclude_customer_ids:
+        if customer.customer_id in exclude_customer_ids:
+            continue
+        if not is_customer_in_mahjong_pool(customer):
             continue
         visible = customer.visible_name().strip().lower()
         remark = customer.private_remark.strip().lower()
@@ -129,20 +170,103 @@ def _search_customers_by_name(
             score = 70
         if score <= 0:
             continue
+
+        if is_avoided_or_unavailable(store, requester_id=requester_id, candidate=customer, anchor_ids=anchor_ids):
+            unavailable_hits += 1
+            continue
+
+        relation_evidence = named_access_relation_evidence(
+            store,
+            requester_id=requester_id,
+            candidate=customer,
+            at=current_time,
+        )
+        if not relation_evidence:
+            unscoped_pool_hits += 1
+            continue
+
+        conflict = check_session_condition_conflict(customer, requirement, at=current_time)
+        if conflict is not None:
+            incompatible_candidates.append({
+                "customer": customer.to_model_context(),
+                "conflict_reasons": conflict["conflict_reasons"],
+                "known_condition_summary": conflict["known_condition_summary"],
+                "relation_evidence": relation_evidence,
+            })
+            continue
+
         identity = store.get_channel_identity_for_customer(customer.customer_id, "agent-wechat")
         if identity is None:
             identity = store.get_channel_identity_for_customer(customer.customer_id, "wechaty")
         can_private_message = bool(identity and identity.can_private_message)
         if can_private_message:
             score += 5
-        scored.append({
+        if "shared_group_recent_play_intent" in relation_evidence:
+            score += 10
+        if "played_together" in relation_evidence:
+            score += 8
+        scoped_candidates.append({
             "customer": customer.to_model_context(),
             "score": score,
-            "reasons": ["matched_name_query"],
+            "reasons": ["matched_name_query", *relation_evidence],
+            "relation_evidence": relation_evidence,
             "can_private_message": can_private_message,
         })
-    scored.sort(key=lambda item: (-item["score"], item["customer"]["customer_id"]))
-    return scored[: max(1, int(limit))]
+
+    scoped_candidates.sort(key=lambda item: (-item["score"], item["customer"]["customer_id"]))
+    capped = scoped_candidates[: max(1, int(limit))]
+    if capped:
+        ambiguous = len(capped) > 1
+        return {
+            "lookup_status": "ambiguous" if ambiguous else "matched",
+            "candidates": capped,
+            "incompatible_candidates": incompatible_candidates,
+            "ambiguous": ambiguous,
+            **(
+                {"instruction": "同作用域下命中多位同名牌友，不要擅自选人或外发，请简短确认要问哪一位。"}
+                if ambiguous
+                else {}
+            ),
+        }
+    if incompatible_candidates:
+        return {
+            "lookup_status": "condition_incompatible",
+            "candidates": [],
+            "incompatible_candidates": incompatible_candidates,
+            "ambiguous": False,
+            "instruction": (
+                "该牌友近期已明确表达过与当前局冲突的客观打牌条件。"
+                "不要再发消息打扰他，直接简短转告这些客观条件即可，不提其他顾客或私聊原文。"
+            ),
+        }
+    if unavailable_hits > 0:
+        return {
+            "lookup_status": "unavailable_for_invite",
+            "candidates": [],
+            "incompatible_candidates": [],
+            "ambiguous": False,
+            "instruction": (
+                "该联系人当前不可邀约（免打扰或避嫌）。"
+                "不要透露避嫌或免打扰原因，也不要叫对方自己拉群或推名片，简短自然带过即可。"
+            ),
+        }
+    if unscoped_pool_hits > 0:
+        return {
+            "lookup_status": "approval_required",
+            "candidates": [],
+            "incompatible_candidates": [],
+            "ambiguous": False,
+            "instruction": (
+                "当前发起人与该联系人缺少同桌历史或同群近期公开约牌记录，不可自动代发邀约。"
+                "不要暴露对方是否在老板好友列表里，简短自然说明或由老板人工确认。"
+            ),
+        }
+    return {
+        "lookup_status": "not_found_or_unscoped",
+        "candidates": [],
+        "incompatible_candidates": [],
+        "ambiguous": False,
+    }
 
 
 def canonical_search_current_games_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -552,9 +676,26 @@ def search_customers(
     name_query = str(call.arguments.get("name_query") or "").strip()
     limit = int(call.arguments.get("limit") or 8)
     if name_query:
+        if not check_named_lookup_rate_limit(conversation_id, sender_id):
+            return ToolResult(
+                name=call.name,
+                called=False,
+                allowed=False,
+                error="named_lookup_rate_limited",
+                result={
+                    "lookup_mode": "name_query",
+                    "lookup_status": "rate_limited",
+                    "candidates": [],
+                    "instruction": "短时间内点名查人次数过多，暂不再继续检索好友。",
+                },
+            )
         bound_game = None
         requested_game_id = str(call.arguments.get("game_id") or "").strip()
         exclude_set = {str(item) for item in call.arguments.get("exclude_customer_ids") or []}
+        effective_requirement: dict[str, Any] | None = (
+            dict(call.arguments.get("requirement") or {}) if call.arguments.get("requirement") else None
+        )
+        anchor_ids: set[str] = {sender_id} if sender_id else set()
         if requested_game_id:
             requirement, bound_game, binding_error = bind_candidate_search_requirement(
                 store,
@@ -576,6 +717,8 @@ def search_customers(
                         "instruction": "Retry search_customers with the authoritative game_id returned by create_game.",
                     },
                 )
+            effective_requirement = requirement
+            anchor_ids.update(task_memory_anchor_ids(requirement, sender_id=sender_id))
             exclude_set.update(task_memory_anchor_ids(requirement, sender_id=sender_id))
             if bound_game is not None:
                 exclude_set.update(
@@ -593,10 +736,13 @@ def search_customers(
                 directory_error = f"{type(exc).__name__}: {exc}"
         if sender_id:
             exclude_set.add(sender_id)
-        candidates = _search_customers_by_name(
+        lookup_outcome = _search_customers_by_name(
             store,
             name_query,
+            requester_id=sender_id,
             exclude_customer_ids=exclude_set,
+            anchor_ids=anchor_ids,
+            requirement=effective_requirement,
             limit=limit,
         )
         result: dict[str, Any] = {
@@ -604,10 +750,13 @@ def search_customers(
             "name_query": name_query,
             "bound_game_id": bound_game.game_id if bound_game is not None else None,
             "exclude_customer_ids": sorted(exclude_set),
-            "candidates": candidates,
+            "lookup_status": lookup_outcome["lookup_status"],
+            "candidates": lookup_outcome["candidates"],
+            "incompatible_candidates": lookup_outcome["incompatible_candidates"],
+            "ambiguous": lookup_outcome["ambiguous"],
         }
-        if call.arguments.get("requirement"):
-            result["requirement_ignored"] = True
+        if lookup_outcome.get("instruction"):
+            result["instruction"] = lookup_outcome["instruction"]
         if directory_error:
             result["directory_lookup_fallback"] = True
         return ToolResult(

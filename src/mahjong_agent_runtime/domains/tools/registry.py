@@ -335,7 +335,7 @@ def default_tool_definitions(
         ),
         "search_customers": ToolDefinition(
             "search_customers",
-            "只读查询候选客户或按称呼查找老板微信好友。若顾客点名要找或问某位具体牌友，可直接传 name_query 按公开昵称或老板备注检索（后端内部匹配备注，只返回公开展示名，严禁对外泄露备注原文）。若是在 create_game 后继续找人，必须传该工具结果中的 game_id；没有关联局且非点名查人时才使用 requirement 做独立候选查询。",
+            "只读查询麻将馆牌友池候选人或按称呼在合理作用域内检索指定牌友。若顾客点名要找或问某位牌友，可传 name_query（有目标局或条件时同时传 game_id 或 requirement，后端会自动执行牌友池隔离、同桌/同群近期约牌作用域消歧、避嫌拦截与当次条件冲突预检，严禁泄露备注原文或试探老板私人好友）。若是在 create_game 后继续找人，必须传该工具结果中的 game_id；没有关联局且非点名查人时才使用 requirement 做独立候选查询。",
             "low",
             "read_only",
             {
@@ -517,7 +517,7 @@ def default_tool_definitions(
         "record_candidate_reply": ToolDefinition(
             "record_candidate_reply",
             "记录本轮对已送达邀约的明确答复，或已有参与状态、代表座位数的变化。"
-            "已核实本人明确拒绝已送达的同桌邀约时，先记录 declined 再回复，即使本人从未占席。"
+            "已核实本人明确拒绝已送达的同桌邀约时，先记录 declined 再回复，即使本人从未占席；若本人同时明确说明了客观打牌条件限制（如不打有烟的、只打5毛的），一并填入 declined_conditions，便于当天其他同条件组局直接转告、不重复打扰。"
             "拒邀只结清这份邀约。本人明确拒绝按原桌现行条件参加或明确退出时，才处理本人已有席位。"
             "只拒绝条件变更或另一桌时，保留原席位。以实际工具回执为准。"
             "不另找只停止为该人找另一桌，原桌其余顾客的招募委托仍有效。"
@@ -536,6 +536,18 @@ def default_tool_definitions(
                     "display_name": non_empty_string,
                     "status": {"type": "string", "enum": CANDIDATE_REPLY_STATUSES},
                     "seat_count": {"type": "integer", "minimum": 1, "maximum": 4},
+                    "declined_conditions": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "description": "候选人拒邀时明确说出的客观打牌条件限制（仅写烟况、底注等公开打牌条件，不写私人理由或原文）。",
+                        "properties": {
+                            "smoke_preference": {"type": "string", "enum": ["烟", "无烟", "不限"]},
+                            "rejected_smoke": {"type": "string", "enum": ["烟", "无烟"]},
+                            "preferred_stakes": {"type": "array", "items": non_empty_string},
+                            "rejected_stakes": {"type": "array", "items": non_empty_string},
+                            "public_condition_summary": non_empty_string,
+                        },
+                    },
                 },
             },
             partial(record_candidate_reply, store),
