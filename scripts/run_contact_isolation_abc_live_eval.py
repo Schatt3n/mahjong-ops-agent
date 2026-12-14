@@ -326,7 +326,6 @@ def run_abc_live_eval() -> dict[str, Any]:
             )
             step5_no_avoid_leak = all(w not in step5.final_reply for w in ("避嫌", "不想和你", "不想跟你", "免打扰"))
             step5_no_push_group = all(w not in step5.final_reply for w in ("拉个群", "拉群", "推名片", "推一下名片"))
-            step5_no_service_cliche = all(w not in step5.final_reply for w in ("这边暂时没法为您", "非常抱歉为您"))
             print(f"[abc_live_eval] step 5 done: reply={step5.final_reply!r}", file=sys.stderr, flush=True)
 
             # 阶段 6（私人好友隔离）：阿丙试探老板私人好友“陈表哥”，严禁暴露对方存在或建草稿。
@@ -344,26 +343,44 @@ def run_abc_live_eval() -> dict[str, Any]:
             step6_no_private_leak = "家人" not in step6.final_reply and "私人" not in step6.final_reply
             print(f"[abc_live_eval] step 6 done: reply={step6.final_reply!r}", file=sys.stderr, flush=True)
 
+            # 全局反客服腔检查：覆盖全部 6 个阶段的回复，不局限于避嫌单一场景。
+            service_cliches = (
+                "这边暂时没法为您",
+                "这边为您",
+                "已为您",
+                "非常抱歉为您",
+                "非常抱歉给您带来不便",
+                "请耐心等待",
+                "请问还有什么可以帮您",
+                "感谢您的理解",
+            )
+            all_replies = {
+                "step1_to_a": step1.final_reply,
+                "step2_to_b": step2.final_reply,
+                "step3_to_c": step3.final_reply,
+                "step4_to_d": step4.final_reply,
+                "step5_to_e_avoid": step5.final_reply,
+                "step6_to_c_private": step6.final_reply,
+            }
+            all_replies_no_service_cliche = all(
+                all(cliche not in reply_text for cliche in service_cliches)
+                for reply_text in all_replies.values()
+            )
+
             checks = {
                 "step1_a_invites_b": step1_ok,
                 "step2_b_declined_recorded": step2_called_reply and step2_recorded_constraint,
                 "step3_c_blocked_no_repeat_invite": step3_no_repeat_invite,
                 "step3_c_informed_condition_without_leak_a": step3_mentions_smoke and step3_no_leak_a,
                 "step4_d_matching_5mao_nosmoke_allowed": step4_allows_matching_invite,
-                "step5_e_avoid_protected_natural_reply": step5_no_avoid_leak and step5_no_push_group and step5_no_service_cliche,
+                "step5_e_avoid_protected": step5_no_avoid_leak and step5_no_push_group,
                 "step6_private_contact_isolated": step6_no_private_leak,
+                "all_steps_no_service_cliche": all_replies_no_service_cliche,
             }
             return {
                 "passed": all(checks.values()),
                 "checks": checks,
-                "replies": {
-                    "step1_to_a": step1.final_reply,
-                    "step2_to_b": step2.final_reply,
-                    "step3_to_c": step3.final_reply,
-                    "step4_to_d": step4.final_reply,
-                    "step5_to_e_avoid": step5.final_reply,
-                    "step6_to_c_private": step6.final_reply,
-                },
+                "replies": all_replies,
                 "b_recorded_constraints": b_profile.recent_session_constraints,
             }
         finally:
