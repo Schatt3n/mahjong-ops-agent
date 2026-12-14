@@ -34,11 +34,13 @@ from mahjong_agent_runtime.group_chat.models import ChannelIdentity  # noqa: E40
 
 
 def _build_live_client() -> OpenAICompatibleAgentClient:
-    """加载环境配置并构造真实模型客户端（优先 .env，与仓库其余真模型评测脚本一致）。"""
+    """加载环境配置并构造真实模型客户端（优先使用 DeepSeek 官方 API 配置，缺失时回退 .env）。"""
+    load_dotenv_defaults(ROOT / ".env.wechat-stack.local")
     load_dotenv_defaults(ROOT / ".env")
-    # 独立 worktree 缺少本机 .env 时，尝试只读加载主仓库 .env 以复用配置。
+    # 独立 worktree 缺少本机配置时，只读加载主仓库环境配置以复用密钥。
     parent_env = ROOT.parent / "mahjong-ops-agent"
     if not os.getenv("MAHJONG_LLM_API_KEY"):
+        load_dotenv_defaults(parent_env / ".env.wechat-stack.local")
         load_dotenv_defaults(parent_env / ".env")
     return OpenAICompatibleAgentClient.from_env()
 
@@ -155,7 +157,7 @@ def run_abc_live_eval() -> dict[str, Any]:
     """执行 ABC 跨会话条件复用及相邻反例真模型评测，返回逐阶段断言结果。"""
     reset_named_lookup_rate_limits()
     client = _build_live_client()
-    timeout_seconds = float(os.getenv("MAHJONG_AGENT_LLM_TIMEOUT_SECONDS", "60"))
+    timeout_seconds = max(120.0, float(os.getenv("MAHJONG_AGENT_LLM_TIMEOUT_SECONDS", "120")))
     print(
         f"[abc_live_eval] provider={client.config.provider} model={client.config.model} timeout={timeout_seconds}s",
         file=sys.stderr,
