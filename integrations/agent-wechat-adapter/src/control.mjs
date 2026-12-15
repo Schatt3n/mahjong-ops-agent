@@ -769,6 +769,18 @@ export async function startControlServer({ config, client, directory, switches, 
         return
       }
 
+      if (pathname === '/typing' && request.method === 'POST') {
+        const token = config.controlToken || config.agentToken
+        if (!token || !tokenMatches(requestToken(request), token)) {
+          sendJson(response, 401, { ok: false, error: 'unauthorized' })
+          return
+        }
+        const body = await readJsonBody(request, config.requestBodyLimitBytes)
+        const outcome = await handleTyping({ body, config, client, switches, logger })
+        sendJson(response, 200, outcome)
+        return
+      }
+
       if (pathname === '/replay-spool' && request.method === 'POST') {
         await adapter?.replaySpool?.()
         sendJson(response, 200, { ok: true, replayed: true })
@@ -847,6 +859,64 @@ async function deliverIngressReply(adapter, payload, result) {
   }
   // 等待超时留下的非终态可能已被微信接受，保留待核对结果，避免后台重复投递。
   return { delivery_state: state ? 'needs_review' : 'withheld' }
+}
+
+/** 受控转发私聊输入状态指示器；权限与自动回复同源，任何上游异常均降级返回而不阻塞主流程。 */
+async function handleTyping({ body, config, client, switches, logger }) {
+  const threadId = typeof body?.thread_id === 'string'
+    ? body.thread_id.trim()
+    : typeof body?.to === 'string'
+      ? body.to.trim()
+      : ''
+  if (!threadId) throw new HttpError(400, 'thread_id is required')
+  if ('active' in body && typeof body.active !== 'boolean') {
+    throw new HttpError(400, 'active must be boolean')
+  }
+  const active = body.active !== false
+  const mode = body.mode === undefined ? 'typing' : String(body.mode)
+  if (!['typing', 'recording'].includes(mode)) {
+    throw new HttpError(400, 'mode must be typing or recording')
+  }
+  if (!isDirectContactId(threadId)) {
+    return { ok: true, skipped: true, reason: 'unsupported_thread', thread_id: threadId }
+  }
+  if (config.dryRun) {
+    return { ok: true, skipped: true, reason: 'dry_run', thread_id: threadId }
+  }
+  if (!switches.sendChannelEnabled) {
+    return { ok: true, skipped: true, reason: 'send_channel_disabled', thread_id: threadId }
+  }
+  if (!switches.autoSendReply) {
+    return { ok: true, skipped: true, reason: 'auto_send_disabled', thread_id: threadId }
+  }
+  const policy = await client.contactPolicy()
+  if (policy.invalid || !permitsRecipientSend(policy, threadId, false)) {
+    return { ok: true, skipped: true, reason: 'recipient_not_allowed', thread_id: threadId }
+  }
+  if (typeof client.setThreadTyping !== 'function') {
+    return { ok: true, skipped: true, reason: 'typing_unsupported', thread_id: threadId }
+  }
+  try {
+    const upstream = await client.setThreadTyping({ threadId, active, mode, timeoutMs: 2_000 })
+    return {
+      ok: true,
+      skipped: false,
+      thread_id: threadId,
+      active,
+      mode,
+      delivered: Boolean(upstream?.delivered),
+      status: String(upstream?.status || ''),
+    }
+  } catch (error) {
+    logger?.warn?.(`typing ${active ? 'start' : 'stop'} degraded thread=${threadId}: ${error?.message || error}`)
+    return {
+      ok: false,
+      degraded: true,
+      thread_id: threadId,
+      active,
+      error: String(error?.code || error?.name || 'typing_failed'),
+    }
+  }
 }
 
 /** 执行一次外发；仅在控制面调用，业务权限和内容审查已在 Runtime 完成。 */

@@ -3,7 +3,7 @@
  */
 import { createHash } from 'node:crypto'
 import { isChatroomId, isOwnerMessageEvent, SYSTEM_MESSAGE_TYPE } from './normalize.mjs'
-import { readContactPolicy, saveContactPolicy, saveGroupPermission,
+import { isDirectContactId, readContactPolicy, saveContactPolicy, saveGroupPermission,
   hasManualRecipientScope, permitsRecipientSend } from './contact-policy.mjs'
 
 export class UpstreamError extends Error {
@@ -597,6 +597,19 @@ export class AgentWechatClient {
   async listThreadMessages(threadId, { cursor = null, limit = 40, signal } = {}) {
     const path = `/v1/accounts/${encodeURIComponent(this.accountId)}/threads/${encodeURIComponent(threadId)}/messages`
     return this.request(`${path}${buildQuery({ cursor, limit })}`, { signal })
+  }
+
+  /** 向 1:1 个人私聊发送或清除“对方正在输入…”状态；非私聊直接跳过，不发上游请求。 */
+  async setThreadTyping({ threadId, active = true, mode = 'typing', timeoutMs = 2_000, signal = null } = {}) {
+    if (!this.accountId || !isDirectContactId(threadId)) {
+      return { delivered: false, status: 'unsupported_thread' }
+    }
+    const normalizedMode = mode === 'recording' ? 'recording' : 'typing'
+    const body = active ? { active: true, mode: normalizedMode } : { active: false }
+    return this.request(
+      `/v1/accounts/${encodeURIComponent(this.accountId)}/threads/${encodeURIComponent(threadId)}/typing`,
+      { method: 'PUT', body, timeoutMs, signal },
+    )
   }
 
   /** 轮询外发状态直到终态；needs_review 必须交人工确认，不能自动重发。 */

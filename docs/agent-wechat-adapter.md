@@ -45,7 +45,7 @@
 | --- | --- | --- |
 | `6174` | 上游 agent-wechat daemon | 账号、消息、联系人、群、事件流、发送 |
 | `8790` | Python Runtime | `/api/channels/agent-wechat/raw` 与业务 API |
-| `8792` | Node 适配器控制面 | `/send`、`/send-channel`、`/auto-send`、`/resolve`、`/friend-requests`、`/health` |
+| `8792` | Node 适配器控制面 | `/send`、`/send-channel`、`/auto-send`、`/typing`、`/resolve`、`/friend-requests`、`/health` |
 
 ### 入站
 
@@ -82,6 +82,14 @@
 外发等待期间，入站处理线程仍可处理其他会话。同一会话等待该次外发得到结果后继续消费。
 交接失败时同一来源会在后台重试，发送仍使用同一个幂等键。
 私聊中，老板的回复同步到 daemon 后，会挡住该轮尚未发送的自动回复。群聊按对原消息的精确引用判断。
+
+### 私聊输入状态指示器（agent-wechat v4.8.0+）
+
+Runtime 在私聊输入聚合完成、真正进入模型生成回复（主业务或闲聊）时，通过 `WechatTypingSession` 异步调用本机控制面 `POST /typing`（转发至上游 `PUT /v1/accounts/{a}/threads/{id}/typing`），在对方手机顶栏展示「对方正在输入…」：
+
+- **严格门禁**：仅限 1:1 个人私聊，且须同时满足非 `dryRun`、`sendChannelEnabled=true`、`autoSendReply=true` 以及目标在允许自动回复的白名单内；群聊、只读观察与静默决策一律跳过。
+- **有界续期**：起手延迟 0.5s 防闪烁，每 5s 续期一次，总时长硬上限 18s（可通过 `MAHJONG_WECHAT_TYPING_*` 调整，设为 `MAHJONG_WECHAT_TYPING_ENABLED=false` 可关闭），不会无限挂起。
+- **零阻塞清理**：无论回复完成、静默、被新消息取代还是异常退出，均异步发送 `active=false` 清除状态；任何网络或上游故障都会静默降级，绝不阻塞正式回复。
 
 ## 会话命名空间与 wxid
 

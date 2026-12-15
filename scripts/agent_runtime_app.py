@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, replace
 from functools import partial
 from datetime import datetime, timedelta
@@ -3749,23 +3749,26 @@ def dispatch_pending_input_batch(
                     },
                 }
             if gate_recovery:
-                result = runtime.handle_user_message(aggregate, trace_id=trace_id,
-                    expected_conversation_version=gate_recovery["conversation_version"])
+                with wechat_typing_scope(aggregate, channel=channel):
+                    result = runtime.handle_user_message(aggregate, trace_id=trace_id,
+                        expected_conversation_version=gate_recovery["conversation_version"])
             else:
-                result = runtime.handle_user_message(aggregate, trace_id=trace_id)
+                with wechat_typing_scope(aggregate, channel=channel):
+                    result = runtime.handle_user_message(aggregate, trace_id=trace_id)
             terminal_status = PendingInputBatchStatus.COMPLETED
         elif action == "process_casual" and env_bool("MAHJONG_WECHATY_CASUAL_CHAT_REPLY_ENABLED", True):
             route_audit.update({"routed_to_agent": False, "reason": "wechaty_input_gate_routed_to_casual_chat"})
             runtime.trace_recorder.record(trace_id, "input_batch_routed_to_casual_chat", route_audit)
             if route_audit.get("channel") == "wechaty":
                 runtime.trace_recorder.record(trace_id, "wechaty_raw_message_routed_to_casual_chat", route_audit)
-            result = handle_wechaty_casual_chat(
-                aggregate,
-                trace_id=trace_id,
-                runtime=runtime,
-                gate_decision=gate_decision,
-                **({"expected_conversation_version": gate_recovery["conversation_version"]} if gate_recovery else {}),
-            )
+            with wechat_typing_scope(aggregate, channel=channel):
+                result = handle_wechaty_casual_chat(
+                    aggregate,
+                    trace_id=trace_id,
+                    runtime=runtime,
+                    gate_decision=gate_decision,
+                    **({"expected_conversation_version": gate_recovery["conversation_version"]} if gate_recovery else {}),
+                )
             terminal_status = (
                 PendingInputBatchStatus.FAILED
                 if result.status == "failed"
@@ -4721,7 +4724,8 @@ def route_normalized_wechat_message(
         runtime.trace_recorder.record(
             trace_id, f"{channel}_raw_message_routed_to_casual_chat", audit
         )
-        result = handle_wechaty_casual_chat(message, trace_id=trace_id, runtime=runtime, gate_decision=gate_decision)
+        with wechat_typing_scope(message, channel=channel):
+            result = handle_wechaty_casual_chat(message, trace_id=trace_id, runtime=runtime, gate_decision=gate_decision)
         return {
             "routed_to_agent": False,
             "audit": audit,
@@ -4734,7 +4738,8 @@ def route_normalized_wechat_message(
         runtime.trace_recorder.record(trace_id, f"{channel}_raw_message_not_routed", audit)
         return {"routed_to_agent": False, "audit": audit, "agent_result": None}
     runtime.trace_recorder.record(trace_id, f"{channel}_raw_message_routed_to_agent", audit)
-    result = runtime.handle_user_message(message, trace_id=trace_id)
+    with wechat_typing_scope(message, channel=channel):
+        result = runtime.handle_user_message(message, trace_id=trace_id)
     return {"routed_to_agent": True, "audit": audit, "agent_result": result.to_dict()}
 
 
@@ -4796,7 +4801,7 @@ def open_local_control_request(path: str, *, payload: dict | None = None, timeou
     outbound_token = "" if use_bridge else os.getenv("MAHJONG_WECHATY_OUTBOUND_TOKEN", "").strip()
     bridge_token = "" if outbound_token or path == "/health" else bridge_control_token()
     if not use_bridge and not outbound_token and path.partition("?")[0] in (
-        "/deliver-ingress-reply", "/contacts/refresh", "/contact-policy", "/contact-policy/refresh",
+        "/deliver-ingress-reply", "/typing", "/contacts/refresh", "/contact-policy", "/contact-policy/refresh",
         "/permission-roster", "/group-permission", "/console-conversations", "/console-conversation",
         "/send-image", "/send-sticker", "/stickers", "/stickers/preview", FRIEND_REQUESTS_PATH,
     ):
@@ -4820,6 +4825,165 @@ def request_local_json(path: str, *, payload: dict | None = None, timeout_second
     with open_local_control_request(path, payload=payload, timeout_seconds=timeout_seconds) as response:
         parsed = json.loads(response.read().decode("utf-8"))
     return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+
+def _resolve_agent_wechat_typing_thread(message: UserMessage, *, channel: str) -> str:
+    """仅从 agent-wechat 1:1 个人私聊消息提取精确 thread_id，群聊与非私聊一律返回空串。"""
+    if str(channel or "").strip().lower() not in {"agent-wechat", "agent_wechat"}:
+        return ""
+    metadata = message.metadata if isinstance(message.metadata, dict) else {}
+    if metadata.get("is_room") is True:
+        return ""
+    conversation_id = str(message.conversation_id or "").strip()
+    if conversation_id.startswith("wechaty:room:"):
+        return ""
+    native = metadata.get("native_reply_source")
+    thread_id = ""
+    if isinstance(native, dict):
+        thread_id = str(native.get("thread_id") or "").strip()
+    if not thread_id and conversation_id.startswith("wechaty:contact:"):
+        thread_id = conversation_id.removeprefix("wechaty:contact:").strip()
+    if not thread_id or thread_id.lower().endswith(("@chatroom", "@im.chatroom")):
+        return ""
+    return thread_id
+
+
+def _post_wechat_typing_state(thread_id: str, *, active: bool, timeout_seconds: float) -> dict:
+    """通过本机受控适配器提交一次私聊 typing 状态，失败由调用方静默降级。"""
+    return request_local_json(
+        "/typing",
+        payload={"thread_id": thread_id, "active": active, "mode": "typing"},
+        timeout_seconds=timeout_seconds,
+    )
+
+
+class WechatTypingSession:
+    """管理单轮私聊回复期间的有界“对方正在输入…”心跳，退出时自动清除。
+
+    只在聚合完成、真正进入模型生成时启动；单次状态约 10s 过期，本类按固定间隔
+    续期并设置硬上限（默认 18s），避免模型长时间阻塞导致对方顶栏永久卡在输入中。
+    任何网络或上游故障都会静默吞掉，绝不阻塞正式回复。
+    """
+
+    def __init__(
+        self,
+        thread_id: str,
+        *,
+        sender=_post_wechat_typing_state,
+        initial_delay_seconds: float = 0.5,
+        refresh_interval_seconds: float = 5.0,
+        max_duration_seconds: float = 18.0,
+        request_timeout_seconds: float = 1.5,
+        async_stop: bool = True,
+    ) -> None:
+        self.thread_id = str(thread_id or "").strip()
+        self._sender = sender
+        self._initial_delay_seconds = max(0.0, float(initial_delay_seconds))
+        self._refresh_interval_seconds = max(0.05, float(refresh_interval_seconds))
+        self._max_duration_seconds = max(0.05, float(max_duration_seconds))
+        self._request_timeout_seconds = max(0.1, float(request_timeout_seconds))
+        self._async_stop = bool(async_stop)
+        self._stop_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._activated = False
+        self._worker: threading.Thread | None = None
+        self._stop_thread: threading.Thread | None = None
+
+    def _safe_send(self, *, active: bool) -> dict | None:
+        """执行单次 best-effort 请求，吞掉全部异常以守住零阻塞边界。"""
+        try:
+            result = self._sender(
+                self.thread_id,
+                active=active,
+                timeout_seconds=self._request_timeout_seconds,
+            )
+            return result if isinstance(result, dict) else {}
+        except Exception:
+            return None
+
+    def _run_loop(self) -> None:
+        """后台有界续期循环：起手短延迟防闪烁，遇适配器跳过或达硬上限即停。"""
+        if self._initial_delay_seconds > 0 and self._stop_event.wait(self._initial_delay_seconds):
+            return
+        deadline = time.monotonic() + self._max_duration_seconds
+        while not self._stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            response = self._safe_send(active=True)
+            if response is not None:
+                if response.get("skipped") is True:
+                    # 适配器已按开关或白名单跳过，本轮无需再续期。
+                    break
+                if response.get("ok") is True:
+                    send_late_stop = False
+                    with self._state_lock:
+                        if self._stop_event.is_set():
+                            # 主线程在途退出，立即补发一次清除，防止顶栏残留。
+                            send_late_stop = True
+                        else:
+                            self._activated = True
+                    if send_late_stop:
+                        self._safe_send(active=False)
+                        break
+            wait_for = min(self._refresh_interval_seconds, max(0.0, deadline - time.monotonic()))
+            if wait_for <= 0 or self._stop_event.wait(wait_for):
+                break
+
+    def __enter__(self) -> "WechatTypingSession":
+        if not self.thread_id:
+            return self
+        self._worker = threading.Thread(
+            target=self._run_loop,
+            name=f"wechat-typing-{self.thread_id[:16]}",
+            daemon=True,
+        )
+        self._worker.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._stop_event.set()
+        with self._state_lock:
+            should_stop = self._activated
+        if should_stop and self.thread_id:
+            if self._async_stop:
+                self._stop_thread = threading.Thread(
+                    target=self._safe_send,
+                    kwargs={"active": False},
+                    name=f"wechat-typing-stop-{self.thread_id[:16]}",
+                    daemon=True,
+                )
+                self._stop_thread.start()
+            else:
+                self._safe_send(active=False)
+        return False
+
+    def wait_finished(self, timeout: float = 2.0) -> None:
+        """供测试等待后台续期与停止线程收敛。"""
+        if self._worker is not None:
+            self._worker.join(timeout=timeout)
+        if self._stop_thread is not None:
+            self._stop_thread.join(timeout=timeout)
+
+
+def wechat_typing_scope(message: UserMessage, *, channel: str) -> AbstractContextManager:
+    """按运行环境与消息范围返回私聊 typing 上下文；不适用时返回空上下文。"""
+    if not env_bool("MAHJONG_WECHAT_TYPING_ENABLED", True):
+        return nullcontext()
+    if os.getenv("MAHJONG_WECHATY_CONTROL_TRANSPORT") == "bridge":
+        return nullcontext()
+    if not os.getenv("MAHJONG_WECHATY_OUTBOUND_BASE_URL", "").strip():
+        return nullcontext()
+    thread_id = _resolve_agent_wechat_typing_thread(message, channel=channel)
+    if not thread_id:
+        return nullcontext()
+    return WechatTypingSession(
+        thread_id,
+        initial_delay_seconds=env_float("MAHJONG_WECHAT_TYPING_INITIAL_DELAY_SECONDS", 0.5),
+        refresh_interval_seconds=env_float("MAHJONG_WECHAT_TYPING_REFRESH_INTERVAL_SECONDS", 5.0),
+        max_duration_seconds=env_float("MAHJONG_WECHAT_TYPING_MAX_DURATION_SECONDS", 18.0),
+        request_timeout_seconds=env_float("MAHJONG_WECHAT_TYPING_REQUEST_TIMEOUT_SECONDS", 1.5),
+    )
 
 
 WECHATY_CONTROL_PATH = "/api/channels/wechaty/control"
