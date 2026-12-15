@@ -25,6 +25,18 @@ class ConversationStore(Protocol):
         """使撤回来源及其派生上下文失效，保留原始审计记录。"""
         ...
 
+    def exclude_turns_from_future_context(
+        self,
+        conversation_id: str,
+        *,
+        trace_id: str,
+        reason: str,
+        excluded_by_trace_id: str | None = None,
+        roles: tuple[str, ...] | None = None,
+    ) -> int:
+        """将指定 trace（可选按角色限定）的轮次标记为不进入后续上下文，完整保留原始审计记录。"""
+        ...
+
     def append_user_turn(self, message: UserMessage, trace_id: str) -> None:
         """追加用户turn，保留原有时间顺序和审计信息。"""
         ...

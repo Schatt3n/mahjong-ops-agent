@@ -16,7 +16,7 @@ from ..delivered_game_offer import DELIVERED_GAME_OFFER
 from ..model_context import game_requirement_for_conversation
 from .customer_context import compact_candidate, compact_draft
 from .game_context import compact_game
-from .sanitization import sanitize_message_metadata_for_context
+from .sanitization import context_text_preview, sanitize_message_metadata_for_context
 from ..model_context import public_game_lookup_projection
 
 
@@ -214,8 +214,12 @@ def reference_shared_tool_schemas(payload: dict[str, Any]) -> int:
     return count
 
 
-def turn_payload_for_context(turn: ConversationTurn) -> dict[str, Any]:
-    """将一轮对话及已持久化的工具结果精确地序列化压缩一次。"""
+def turn_payload_for_context(
+    turn: ConversationTurn,
+    *,
+    max_content_chars: int | None = None,
+) -> dict[str, Any]:
+    """将一轮对话及已持久化的工具结果精确地序列化压缩一次；可对较早历史轮次施加字符封顶。"""
 
     payload = turn.to_dict()
     if payload.get("role") == "assistant":
@@ -224,6 +228,14 @@ def turn_payload_for_context(turn: ConversationTurn) -> dict[str, Any]:
     if payload.get("role") == "user":
         payload["metadata"] = sanitize_message_metadata_for_context(payload.get("metadata"))
     if payload.get("role") != "tool":
+        if max_content_chars is not None and max_content_chars > 0:
+            raw_content = str(payload.get("content") or "")
+            if len(raw_content) > max_content_chars:
+                payload["content"] = context_text_preview(raw_content, max_content_chars)
+                payload["metadata"] = {
+                    **dict(payload.get("metadata") or {}),
+                    "content_truncated_for_context": True,
+                }
         return payload
     try:
         raw_results = json.loads(str(payload.get("content") or "[]"))

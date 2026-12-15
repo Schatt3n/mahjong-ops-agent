@@ -646,3 +646,30 @@ class InMemoryConversationStoreMixin:
                     task.status = ScheduledTaskStatus.CANCELLED
                     self.transitions.append(StateTransition("scheduled_agent_task", task.task_id, old, "cancelled", "source_message_recalled", trace_id))
             return True
+
+    def exclude_turns_from_future_context(
+        self,
+        conversation_id: str,
+        *,
+        trace_id: str,
+        reason: str,
+        excluded_by_trace_id: str | None = None,
+        roles: tuple[str, ...] | None = None,
+    ) -> int:
+        """将指定 trace（可选按角色限定）的轮次隔离出后续上下文，保留原始审计正文与业务状态。"""
+        if not conversation_id or not trace_id:
+            return 0
+        allowed_roles = set(roles) if roles is not None else None
+        updated = 0
+        with self._lock:
+            for turn in self.turns.get(conversation_id, []):
+                if turn.trace_id != trace_id or turn.metadata.get("exclude_from_future_context"):
+                    continue
+                if allowed_roles is not None and turn.role.value not in allowed_roles:
+                    continue
+                turn.metadata["exclude_from_future_context"] = True
+                turn.metadata["context_exclusion_reason"] = str(reason or "context_poisoning_isolated")
+                if excluded_by_trace_id:
+                    turn.metadata["excluded_by_trace_id"] = excluded_by_trace_id
+                updated += 1
+        return updated

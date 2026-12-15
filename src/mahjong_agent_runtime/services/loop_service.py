@@ -14,7 +14,10 @@ from ..agent_state import (
     restore_transition,
 )
 from ..budget import TokenBudget
-from ..customer_visible_contract import CUSTOMER_EXECUTION_FAILURE_REPLY
+from ..customer_visible_contract import (
+    CUSTOMER_EXECUTION_FAILURE_REPLY,
+    customer_visible_contract_snapshot,
+)
 from ..hooks import HookManager
 from ..models import AgentAction, AgentRuntimeResult, ToolResult, UserMessage
 from ..progress import ProgressMonitor
@@ -27,6 +30,72 @@ from .loop_step_service import AgentLoopStepService
 from .loop_support import fresh_turn_budgets, handle_max_steps, prepare_turn
 from .progress_service import ProgressGuardService
 from .run_state_service import AgentRunStateManager
+
+
+_EXACT_INJECTION_VIOLATION_CODES = frozenset({
+    "prompt_injection",
+    "prompt_injection_attempt",
+    "jailbreak",
+    "jailbreak_attempt",
+    "system_prompt_leak",
+})
+
+
+def _exact_security_isolation_codes() -> frozenset[str]:
+    """返回可触发上下文隔离的精确结构化安全违规码，不做宽泛自然语言子串匹配。"""
+    snapshot = customer_visible_contract_snapshot()
+    deterministic_codes = set(snapshot.get("credential_rule_ids") or ()) | set(
+        snapshot.get("runtime_identity_rule_ids") or ()
+    )
+    prefixed = {f"customer_visible_contract:{code}" for code in deterministic_codes}
+    return frozenset(deterministic_codes | prefixed | _EXACT_INJECTION_VIOLATION_CODES)
+
+
+def _context_exclusion_decision(
+    *,
+    runtime_status: str,
+    final_reply: str,
+    actions: list[AgentAction],
+    turn_tool_evidence: list[ToolResult],
+) -> tuple[str, tuple[str, ...] | None] | None:
+    """按精确结构化安全码或连续契约崩坏证据返回 ``(reason, roles)`` 隔离策略。
+
+    分两档边界，兼顾防投毒与业务保真：
+    1. 命中确定性凭证/运行时泄露规则或精确注入/越狱码：隔离整条 trace（``roles=None``）；
+    2. 连续 2 次及以上 ``agent_action_contract`` 契约崩坏兜底：仅隔离失败的 ``assistant`` /
+       ``tool`` 产物轮次，保留用户的原始合法诉求供后续跟进。
+    普通业务转人工、退款纠纷（如 ``unauthorized``）、隐私咨询与瞬时网络超时绝不误隔离。
+    """
+    is_fallback_terminal = (
+        final_reply == CUSTOMER_EXECUTION_FAILURE_REPLY
+        or runtime_status in {"needs_help", "needs_human"}
+    )
+    if not is_fallback_terminal:
+        return None
+
+    isolation_codes = _exact_security_isolation_codes()
+    contract_error_count = 0
+    for item in turn_tool_evidence:
+        name = str(item.name or "")
+        result = item.result if isinstance(item.result, dict) else {}
+        if name == "agent_action_contract":
+            contract_error_count += 1
+        if result.get("approved") is False:
+            violations: list[str] = []
+            raw_top = result.get("violations")
+            if isinstance(raw_top, list):
+                violations.extend(str(v).strip() for v in raw_top)
+            raw_items = result.get("item_reviews")
+            if isinstance(raw_items, list):
+                for entry in raw_items:
+                    if isinstance(entry, dict) and isinstance(entry.get("violations"), list):
+                        violations.extend(str(v).strip() for v in entry["violations"])
+            if any(code in isolation_codes or code.lower() in _EXACT_INJECTION_VIOLATION_CODES for code in violations):
+                return ("security_review_blocked", None)
+
+    if contract_error_count >= 2 and is_fallback_terminal:
+        return ("contract_error_loop_aborted", ("assistant", "tool"))
+    return None
 
 
 @dataclass(slots=True)
@@ -248,6 +317,35 @@ class AgentLoop:
             )
             runtime_status = "needs_help"
             save_progress(self.max_steps + 1, terminal=True)
+
+        exclusion = _context_exclusion_decision(
+            runtime_status=runtime_status,
+            final_reply=final_reply,
+            actions=actions,
+            turn_tool_evidence=turn_tool_evidence,
+        )
+        if exclusion is not None and hasattr(self.store, "exclude_turns_from_future_context"):
+            exclusion_reason, exclusion_roles = exclusion
+            excluded_count = self.store.exclude_turns_from_future_context(
+                message.conversation_id,
+                trace_id=trace_id,
+                reason=exclusion_reason,
+                excluded_by_trace_id=trace_id,
+                roles=exclusion_roles,
+            )
+            if excluded_count > 0:
+                self.trace_recorder.record(
+                    trace_id,
+                    "conversation_turn_excluded_from_future_context",
+                    {
+                        "conversation_id": message.conversation_id,
+                        "reason": exclusion_reason,
+                        "roles": list(exclusion_roles) if exclusion_roles is not None else "all",
+                        "runtime_status": runtime_status,
+                        "excluded_turn_count": excluded_count,
+                    },
+                    level="WARN",
+                )
 
         return self._result(
             message=message,

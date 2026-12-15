@@ -844,3 +844,40 @@ class SQLiteConversationStoreMixin:
                     self._save_scheduled_agent_task(task)
                     self._append_transition(StateTransition("scheduled_agent_task", task.task_id, old, "cancelled", "source_message_recalled", trace_id))
             return True
+
+    def exclude_turns_from_future_context(
+        self,
+        conversation_id: str,
+        *,
+        trace_id: str,
+        reason: str,
+        excluded_by_trace_id: str | None = None,
+        roles: tuple[str, ...] | None = None,
+    ) -> int:
+        """在事务内标记指定 trace（可选按角色限定）轮次不进入后续上下文，完整保留审计原文。"""
+        if not conversation_id or not trace_id:
+            return 0
+        allowed_roles = set(roles) if roles is not None else None
+        updated = 0
+        with self._write_transaction():
+            rows = self._connection.execute(
+                "SELECT id, role, payload FROM runtime_conversation_turns WHERE conversation_id = ? AND trace_id = ?",
+                (conversation_id, trace_id),
+            ).fetchall()
+            for row in rows:
+                if allowed_roles is not None and str(row["role"] or "") not in allowed_roles:
+                    continue
+                payload = _loads(row["payload"])
+                metadata = payload.setdefault("metadata", {})
+                if metadata.get("exclude_from_future_context"):
+                    continue
+                metadata["exclude_from_future_context"] = True
+                metadata["context_exclusion_reason"] = str(reason or "context_poisoning_isolated")
+                if excluded_by_trace_id:
+                    metadata["excluded_by_trace_id"] = excluded_by_trace_id
+                self._connection.execute(
+                    "UPDATE runtime_conversation_turns SET payload = ? WHERE id = ?",
+                    (_dumps(payload), row["id"]),
+                )
+                updated += 1
+        return updated

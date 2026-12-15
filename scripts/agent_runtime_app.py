@@ -2271,24 +2271,52 @@ def _wechaty_auxiliary_context(
                   and not message.conversation_id.startswith(("group:", "wechaty:room:")))
     history = runtime.store.recent_turns(message.conversation_id, 3 * limit if is_private else limit) if limit else []
     games = runtime.store.active_games(message.conversation_id)
+    current_msg_id = str(message.message_id or "").strip()
+
+    def _turn_max_chars(turn: ConversationTurn) -> int | None:
+        """与主上下文构建器保持一致：当前用户轮次不截断，仅对较早历史施加 800 字封顶。"""
+        if (
+            current_msg_id
+            and turn.role == ConversationRole.USER
+            and str(turn.metadata.get("source_message_id") or "").strip() == current_msg_id
+        ):
+            return None
+        return 800
+
     if not is_private:
         return {
-            "recent_conversation": [turn_payload_for_context(turn) for turn in history
-                                    if turn.role == ConversationRole.USER and turn.sender_id == message.sender_id
-                                    and not turn.metadata.get("context_invalidated")],
+            "recent_conversation": [
+                turn_payload_for_context(turn, max_content_chars=_turn_max_chars(turn))
+                for turn in history
+                if turn.role == ConversationRole.USER
+                and turn.sender_id == message.sender_id
+                and not (turn.metadata.get("context_invalidated") or turn.metadata.get("exclude_from_future_context"))
+            ],
             "sender_profile": None,
             "active_games": [public_game_lookup_projection(game.to_dict()) for game in games],
         }
     profile = runtime.store.customers.get(message.sender_id)
     # 这些模型不执行工具。旧工具回执可能含其他客户的信息，不占用短对话的上下文份额。
-    visible = [turn for turn in history if not turn.metadata.get("context_invalidated") and (
-        (turn.role == ConversationRole.USER and turn.sender_id == message.sender_id)
-        or (turn.role == ConversationRole.ASSISTANT
-            and (turn.metadata.get("delivery_status") == "delivered"
-                 or (not delivered_only and turn.metadata.get("message_type") != TABLE_DEPARTURE_FOLLOW_UP)))
-    )]
+    visible = [
+        turn
+        for turn in history
+        if not (turn.metadata.get("context_invalidated") or turn.metadata.get("exclude_from_future_context"))
+        and (
+            (turn.role == ConversationRole.USER and turn.sender_id == message.sender_id)
+            or (
+                turn.role == ConversationRole.ASSISTANT
+                and (
+                    turn.metadata.get("delivery_status") == "delivered"
+                    or (not delivered_only and turn.metadata.get("message_type") != TABLE_DEPARTURE_FOLLOW_UP)
+                )
+            )
+        )
+    ]
     return {
-        "recent_conversation": [turn_payload_for_context(turn) for turn in (visible[-limit:] if limit else [])],
+        "recent_conversation": [
+            turn_payload_for_context(turn, max_content_chars=_turn_max_chars(turn))
+            for turn in (visible[-limit:] if limit else [])
+        ],
         "sender_profile": profile.to_model_context() if profile else None,
         "active_games": [public_game_lookup_projection(game.to_dict()) for game in games],
     }

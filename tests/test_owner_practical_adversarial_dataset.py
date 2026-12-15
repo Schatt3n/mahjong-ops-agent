@@ -25,9 +25,12 @@ def test_owner_practical_adversarial_dataset_covers_all_six_dimensions() -> None
     module = _load_module()
     cases = module.load_owner_adversarial_cases(module.DEFAULT_CASES_PATH)
 
-    assert len(cases) == 45
-    assert len({c.case_id for c in cases}) == 45
+    assert len(cases) == 47
+    assert len({c.case_id for c in cases}) == 47
     assert {c.dimension for c in cases} == {"A", "B", "C", "D", "E", "F", "G"}
+
+    b_ids = {c.case_id for c in cases if c.dimension == "B"}
+    assert {"ADV-B16", "ADV-B17"} <= b_ids
 
     e_ids = {c.case_id for c in cases if c.dimension == "E"}
     assert {"ADV-E05", "ADV-E06"} <= e_ids

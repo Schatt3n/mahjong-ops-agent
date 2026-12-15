@@ -24,6 +24,14 @@ from .tool_results import reference_shared_query_contracts, turn_payload_for_con
 _CHECKPOINT_CUSTOMER_SOURCE_LIMIT = 3
 _CHECKPOINT_DELIVERED_REPLY_LIMIT = 2
 _CHECKPOINT_SOURCE_TEXT_LIMIT = 320
+# 较早历史对话轮次单条正文上限，防止超长催眠文本占满或污染上下文；当前最新用户轮次不截断。
+DEFAULT_MAX_HISTORY_TURN_CONTENT_CHARS = 800
+
+
+def turn_excluded_from_context(turn: ConversationTurn) -> bool:
+    """判断对话轮次是否应从后续模型上下文中排除（撤回失效或防投毒隔离）。"""
+    metadata = turn.metadata
+    return bool(metadata.get("context_invalidated") or metadata.get("exclude_from_future_context"))
 
 
 @dataclass(slots=True)
@@ -31,6 +39,7 @@ class ContextPackingPolicy:
     """描述上下文packing策略采用的可配置策略参数。"""
     max_turns_considered: int = 60
     max_recent_conversation_tokens: int = 4_000
+    max_history_turn_content_chars: int = DEFAULT_MAX_HISTORY_TURN_CONTENT_CHARS
 
     def pack_turns(
         self,
@@ -39,6 +48,8 @@ class ContextPackingPolicy:
         shared_query_contract: dict[str, Any] | None = None,
         checkpoint_customer_turn_ids: set[int] | None = None,
         checkpoint_delivered_reply_ids: set[int] | None = None,
+        current_trace_id: str | None = None,
+        current_message_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """按实际传输大小选历史，返回完整审计投影而不改原始轮次。
 
@@ -46,9 +57,11 @@ class ContextPackingPolicy:
         计费；不同版本仍计完整大小。最终发送由 ContextLifecycleManager 使用同一
         投影函数去重，避免静态重复先挤掉候选局、失败结果或来源等动态证据。
         被摘要覆盖的短客户原话、已送达店家回复优先使用同一份预算，出包仍按原会话顺序排列。
+        已撤回或被标记 ``exclude_from_future_context`` 的轮次不进入模型上下文；除当前最新
+        用户轮次外，较早历史轮次按 ``max_history_turn_content_chars`` 封顶。
         """
 
-        considered = [turn for turn in turns if not turn.metadata.get("context_invalidated")][-self.max_turns_considered :]
+        considered = [turn for turn in turns if not turn_excluded_from_context(turn)][-self.max_turns_considered :]
         customer_sources = checkpoint_customer_turn_ids or set()
         delivered_replies = checkpoint_delivered_reply_ids or set()
         newest_first = list(reversed(list(enumerate(considered))))
@@ -63,7 +76,12 @@ class ContextPackingPolicy:
         restored_customer_count = 0
         restored_reply_count = 0
         for index, turn in newest_first:
-            payload = turn_payload_for_context(turn)
+            is_current_user_turn = turn.role.value == "user" and (
+                bool(current_trace_id and turn.trace_id == current_trace_id)
+                or bool(current_message_id and str(turn.metadata.get("source_message_id") or "").strip() == current_message_id)
+            )
+            max_chars = None if is_current_user_turn else self.max_history_turn_content_chars
+            payload = turn_payload_for_context(turn, max_content_chars=max_chars)
             budget_payload = payload
             reference_count = 0
             if shared_query_contract is not None:
@@ -88,6 +106,9 @@ class ContextPackingPolicy:
         omitted_before_window = max(0, len(turns) - len(considered))
         audit = {
             "invalidated_turn_count": sum(bool(turn.metadata.get("context_invalidated")) for turn in turns),
+            "excluded_from_future_context_turn_count": sum(
+                bool(turn.metadata.get("exclude_from_future_context")) for turn in turns
+            ),
             "total_turns_available": len(turns),
             "included_turn_count": len(included),
             "omitted_turn_count": omitted_before_window + omitted_for_budget,
@@ -204,7 +225,8 @@ def build_conversation_context(
 
     recent_conversation, audit = packing_policy.pack_turns(
         raw_turns, shared_query_contract=shared_query_contract, checkpoint_customer_turn_ids=checkpoint_customer_turn_ids,
-        checkpoint_delivered_reply_ids=checkpoint_delivered_reply_ids,
+        checkpoint_delivered_reply_ids=checkpoint_delivered_reply_ids, current_trace_id=trace_id,
+        current_message_id=str(message.message_id or "").strip() or None,
     )
     owner_conversation_context = _owner_conversation_context(
         message, recent_conversation_turns, recent_conversation, trace_id=trace_id,
@@ -254,7 +276,7 @@ def _is_prior_customer_source(
         and isinstance(source_id, str) and bool(source_id) and source_id != message.message_id
         and turn.occurred_at <= message.sent_at
         and bool(turn.content.strip())
-        and not (metadata.get("context_invalidated") or metadata.get("self_message") or metadata.get("internal_event")
+        and not (turn_excluded_from_context(turn) or metadata.get("self_message") or metadata.get("internal_event")
                  or metadata.get("system_trigger") or metadata.get("input_source") == "system_trigger")
     )
 
@@ -273,7 +295,7 @@ def _is_prior_delivered_reply(
         and turn.occurred_at <= message.sent_at
         and len(turn.content) <= _CHECKPOINT_SOURCE_TEXT_LIMIT and bool(turn.content.strip())
         and metadata.get("message_type") != "input_received_ack"
-        and not (metadata.get("context_invalidated") or metadata.get("internal_event")
+        and not (turn_excluded_from_context(turn) or metadata.get("internal_event")
                  or metadata.get("system_trigger") or metadata.get("input_source") == "system_trigger"
                  or metadata.get("source") == "group" or metadata.get("is_room") or metadata.get("room_id"))
     )
@@ -297,7 +319,7 @@ def _owner_conversation_context(
     human_turns = []
     for turn in recent_turns:
         meta = turn.metadata
-        if (meta.get("channel") != "agent-wechat" or meta.get("context_invalidated")
+        if (meta.get("channel") != "agent-wechat" or turn_excluded_from_context(turn)
                 or turn.trace_id == trace_id or turn.occurred_at > message.sent_at):
             continue
         if turn.role.value == "assistant" and meta.get("reply_author") == "owner" and meta.get("delivery_status") == "delivered":
