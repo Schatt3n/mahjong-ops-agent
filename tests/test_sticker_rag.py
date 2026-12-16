@@ -153,3 +153,47 @@ def test_handle_wechaty_casual_chat_persists_validated_sticker_metadata(monkeypa
     assistant_turns = [t for t in store.recent_turns(msg.conversation_id, 10) if t.role.value == "assistant"]
     assert assistant_turns and assistant_turns[-1].metadata.get("sticker_id") == "0fe7e7b0f6445613dcab3822be1cc84e"
     assert any(e.step == "casual_chat_sticker_selected" for e in trace.get_trace("trace_stk_1"))
+
+
+def test_inbound_sticker_vision_caches_by_content_md5(monkeypatch, tmp_path: Path) -> None:
+    """同一张入站表情包第二次收到时应直接命中 MD5 本地缓存，不再重复调用视觉模型。"""
+    from scripts import agent_wechat_media as media
+
+    cache_db = tmp_path / "sticker_vision_cache.sqlite3"
+    monkeypatch.setenv("MAHJONG_WECHAT_STICKER_VISION_CACHE_DB_PATH", str(cache_db))
+    monkeypatch.setenv("MAHJONG_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("MAHJONG_LLM_MODEL", "deepseek-flash")
+    monkeypatch.setenv("MAHJONG_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("MAHJONG_LLM_BASE_URL", "https://api.deepseek.com")
+
+    fake_bytes = b"\x89PNG\r\n\x1a\nfake-sticker-bytes"
+    monkeypatch.setattr(
+        media,
+        "fetch_wechat_image",
+        lambda ref, rep, *, token, max_bytes: media.WeChatImage(fake_bytes, "image/png", "preview", "preview"),
+    )
+    calls: list[list[dict]] = []
+
+    def fake_complete(self, messages, *, trace_id, timeout_seconds):
+        calls.append(messages)
+        return json.dumps(
+            {
+                "description": "柴犬急得原地打转，常用来夸张自嘲自己很着急",
+                "visible_text": "急得团团转",
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(media.OpenAICompatibleAgentClient, "complete", fake_complete)
+
+    ref1 = media.WeChatImageRef("acc1", "friend1", "m1", kind="sticker", incoming=True)
+    ref2 = media.WeChatImageRef("acc1", "friend2", "m2", kind="sticker", incoming=True)
+
+    r1 = media.recognize_wechat_image(ref1, trace_id="t_v1", token="tok")
+    r2 = media.recognize_wechat_image(ref2, trace_id="t_v2", token="tok")
+
+    assert r1["status"] == "recognized" and r1.get("cache_hit") is None
+    assert r1["visible_text"] == "急得团团转"
+    assert r2["status"] == "recognized" and r2.get("cache_hit") is True
+    assert r2["description"] == r1["description"]
+    assert len(calls) == 1
