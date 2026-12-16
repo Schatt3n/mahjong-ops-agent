@@ -113,3 +113,73 @@ def test_agent_runtime_passes_owner_style_profile_path_to_builder(tmp_path: Path
         owner_style_profile_path=profile_path,
     )
     assert runtime.context_builder.owner_style_profile_path == profile_path
+
+
+def test_dynamic_style_rag_retrieves_relevant_examples_without_bloating_system_prompt(tmp_path: Path) -> None:
+    """大样本库时系统提示词仅保留少量静态底色样例，每轮按来话动态召回最相关 Top-K 进动态上下文。"""
+    from mahjong_agent_runtime.domains.context_builders.owner_style_profile import retrieve_owner_style_examples
+
+    examples = [
+        {
+            "scenario": "满房改时间",
+            "customer_said": "明天下午三点有空包间吗",
+            "good": "三点没有房间诶，最快四点",
+            "bad": "您好，明天下午三点已全部约满。",
+            "tags": ["满房", "包间", "改时间"],
+        },
+        {
+            "scenario": "熟客吐槽加班",
+            "customer_said": "今晚加班到十点打不了了",
+            "good": "不上了，上班哪有打牌爽",
+            "tags": ["加班", "闲聊", "吐槽"],
+        },
+        {
+            "scenario": "熟客调侃请喝奶茶",
+            "customer_said": "请我喝杯霸王茶姬呗",
+            "good": "喝！必须喝！我给你拿纯牛奶兑点东方树叶",
+            "tags": ["奶茶", "互损", "闲聊"],
+        },
+        {
+            "scenario": "查局现成371",
+            "customer_said": "今晚有0.5无烟杭麻吗",
+            "good": "刚好有一个，打吗？",
+            "tags": ["查局", "371", "无烟"],
+        },
+        # 追加 20 条不同场景验证大库不膨胀 system prompt 且召回精准。
+        *[
+            {
+                "scenario": f"其他日常场景{i}",
+                "customer_said": f"随便聊聊天气和吃啥{i}",
+                "good": f"随口接一句{i}",
+                "tags": [f"杂项{i}"],
+            }
+            for i in range(20)
+        ],
+    ]
+    profile_path = tmp_path / "large-style-library.json"
+    profile_path.write_text(
+        json.dumps({"version": 3, "habits": ["短句直出"], "examples": examples}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # 静态系统提示词只包含前 4 条底色样例，不会把第 5~24 条塞进 system 破坏缓存大小。
+    static_section = render_owner_style_profile_section(profile_path)
+    assert "三点没有房间诶，最快四点" in static_section
+    assert "随口接一句15" not in static_section
+
+    # 按来话动态召回：问奶茶应优先命中奶茶样本；问满房应优先命中满房样本。
+    tea_hits = retrieve_owner_style_examples(profile_path, "今天这么赚请我喝奶茶呗", top_k=2)
+    assert tea_hits and "东方树叶" in tea_hits[0]["good"]
+
+    room_hits = retrieve_owner_style_examples(profile_path, "三点还有空包间吗", top_k=2)
+    assert room_hits and "最快四点" in room_hits[0]["good"]
+
+    # 主上下文构建器把动态召回写入 user 动态载荷，不污染 system 静态缓存。
+    store = InMemoryAgentStore()
+    gateway = ToolGateway(store)
+    builder = AgentContextBuilder(store, gateway, owner_style_profile_path=profile_path)
+    ctx_a = builder.build(UserMessage("conv-a", "u1", "阿明", "三点还有空包间吗", message_id="m1"), trace_id="ta")
+    ctx_b = builder.build(UserMessage("conv-b", "u2", "老王", "请我喝奶茶呗", message_id="m2"), trace_id="tb")
+    assert ctx_a.messages[0]["content"] == ctx_b.messages[0]["content"]
+    assert "最快四点" in ctx_a.payload["owner_style_references"][0]["good"]
+    assert "东方树叶" in ctx_b.payload["owner_style_references"][0]["good"]

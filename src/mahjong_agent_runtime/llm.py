@@ -1858,8 +1858,9 @@ def auxiliary_api_key(
     explicit = os.getenv(setting)
     if explicit:
         return explicit
-    if primary is not None and primary.api_key and same_model_route(primary, provider, base_url):
-        return primary.api_key
+    primary_key = getattr(primary, "api_key", None)
+    if isinstance(primary, AgentLLMConfig) and primary_key and same_model_route(primary, provider, base_url):
+        return primary_key
     fallback_base = os.getenv("MAHJONG_LLM_FALLBACK_BASE_URL", "").strip().rstrip("/")
     fallback_key = os.getenv("MAHJONG_LLM_FALLBACK_API_KEY", "").strip()
     if fallback_base and fallback_key and base_url.rstrip("/") == fallback_base:

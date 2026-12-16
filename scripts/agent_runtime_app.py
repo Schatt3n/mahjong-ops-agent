@@ -92,6 +92,7 @@ from mahjong_agent_runtime import (  # noqa: E402
 from mahjong_agent_runtime.domains.context_builders.owner_style_profile import (  # noqa: E402
     owner_system_prompt,
     resolve_owner_style_profile_path,
+    retrieve_owner_style_examples,
 )
 from mahjong_agent_runtime.llm import (  # noqa: E402
     auxiliary_api_key, auxiliary_api_protocol, auxiliary_response_format, completion_diagnostics, default_base_url,
@@ -2813,6 +2814,14 @@ def handle_wechaty_casual_chat(
                 runtime.store.append_user_turn(message, trace_id)
         runtime.trace_recorder.record(trace_id, "user_input", {"message": message.to_dict(), "route": "casual_chat"})
         context_payload = build_wechaty_casual_chat_payload(message, runtime, gate_decision=gate_decision)
+        style_refs = retrieve_owner_style_examples(
+            runtime.owner_style_profile_path,
+            str(message.text or ""),
+            top_k=4,
+            scene_hint="闲聊 熟客",
+        )
+        if style_refs:
+            context_payload["owner_style_references"] = style_refs
         prompt = owner_system_prompt(WECHATY_CASUAL_CHAT_PROMPT_PATH, runtime.owner_style_profile_path)
         messages = [
             {"role": "system", "content": prompt},
@@ -2844,9 +2853,10 @@ def handle_wechaty_casual_chat(
 
         started = time.perf_counter()
         casual_client = (
-            build_wechaty_casual_chat_client(getattr(runtime.llm_client, "config", None))
-            or runtime.llm_client
-        )
+            build_wechaty_casual_chat_client(runtime.llm_client.config)
+            if isinstance(runtime.llm_client, OpenAICompatibleAgentClient)
+            else None
+        ) or runtime.llm_client
         try:
             with llm_conversation_scope(message.conversation_id):
                 raw_response = casual_client.complete(

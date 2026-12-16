@@ -36,7 +36,7 @@ from .message_context import (
     build_message_reference_contract,
     resolve_quoted_message_context,
 )
-from .owner_style_profile import owner_system_prompt
+from .owner_style_profile import owner_system_prompt, retrieve_owner_style_examples
 from .relationship_context import build_relationship_context
 from .sanitization import project_verified_input_window, sanitize_current_message_for_context
 from .tool_results import tool_result_for_context
@@ -370,6 +370,12 @@ class AgentContextBuilder:
 
         # 模型看到的是有字段语义的 JSON，而不是由字符串拼接形成的一大段聊天记录。
         # 这让工具合同、任务事实、可见性边界和当前状态都能独立校验与演进。
+        owner_style_references = retrieve_owner_style_examples(
+            self.owner_style_profile_path,
+            str(message.text or ""),
+            top_k=4,
+            scene_hint="麻将 组局 房态" if private_visibility else "群聊",
+        )
         payload = {
             "runtime": "mahjong_agent_runtime",
             "trace_id": trace_id,
@@ -413,6 +419,13 @@ class AgentContextBuilder:
             ),
             **({"owner_conversation_context": conversation.owner_conversation_context}
                if conversation.owner_conversation_context else {}),
+            **({
+                "owner_style_references": owner_style_references,
+                "owner_style_references_contract": (
+                    "owner_style_references 是按本轮来话从本店历史话术库动态召回的口吻参考，"
+                    "仅学习短句节奏与自然口语，严禁照抄其中的时间、底注、人数、玩法或事实。"
+                ),
+            } if owner_style_references else {}),
             "conversation_checkpoint": checkpoint_for_model_context(checkpoint),
             "recovered_task_contexts": recovered_tasks.items,
             "context_budget": audit,
