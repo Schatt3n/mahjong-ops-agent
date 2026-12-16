@@ -19,6 +19,6 @@
 5. **仓库通用麻将馆话术底座 + 本机个人风格两层融合（Base + Overlay）**：
    - 老板拍板将 50 条完全脱敏、不含任何特定门店经营硬承诺与隐私信息的通用麻将馆运营话术沉入 `src/mahjong_agent_runtime/prompts/default_owner_style_profile.json`（静态底色 6~8 条，吃前缀缓存 1 折），使项目开箱即具备真实麻将馆老板运营口吻；
    - 生产组装（`resolve_owner_style_profile_path(fallback_to_default=True)`）默认回退到该通用底座；当本机配置了私有个人档案（`MAHJONG_WECHAT_OWNER_STYLE_PROFILE_PATH`）时，自动以「本机优先 + 底座补齐」的方式两层叠加（本机可显式设 `merge_default_base=false` 完全覆盖）。
-6. **主业务减盘问 + 微信原生小表情多样化 + 私聊有界双气泡连发**：
-   - 根据真实朋友测试反馈（73 字连问 4 件事语气偏硬、老重复 `[旺柴]`），在共用 `owner_interaction.md` 明确一轮只抓最卡脖子的 1 件事、多样化克制使用微信原生小表情（禁止连续重复同一表情）；
-   - 仅在私聊外发层（`adapter.mjs:splitPrivateReplyBubbles`）对恰好 2 行非清单短句拆成 2 个微信气泡、间隔 900ms 顺序发出（共用主幂等锚点与 `:part2` 派生键，独立审查与过滤仍审核完整正文，群聊与列表永不拆分）。
+6. **私聊有界 2~3 气泡拆句连发 + 微信原生小表情多样化**：
+   - 根据真实朋友测试反馈与老板亲授 3 气泡示范，在共用 `owner_interaction.md` 引导私聊将多点信息拆成 2~3 条极短气泡、多样化自然安放微信原生小表情（避免总贴末尾或反复只用 `[旺柴]`）；
+   - 仅在私聊外发层（`adapter.mjs:splitPrivateReplyBubbles`）对 2~3 行非清单短句拆成 2~3 个微信气泡、间隔 850ms 顺序发出（共用主幂等锚点与 `:part2`/`:part3` 派生键，独立审查与过滤仍审核完整正文，群聊与列表永不拆分）。
