@@ -18,6 +18,7 @@ import { directAutomation, groupAutomation, groupPermissionMode, hasManualRecipi
 import { consoleConversation, consoleConversations, consoleConversationScope } from './conversation-console.mjs'
 import { recordConversationSend } from './conversation-sends.mjs'
 import { FriendRequestError, handleFriendRequests } from './friend-requests.mjs'
+import { sendRemainingPrivateBubbles, splitPrivateReplyBubbles } from './adapter.mjs'
 
 const MAX_TEXT_LENGTH = 10_000
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -1049,6 +1050,10 @@ async function handleSend({ body, config, client, directory, switches, logger, i
     }
     quote = { messageId, serverId }
   }
+  const isPrivateAutoReply = !mediaSend && !manual && incomingReply && resolved.kind === 'direct'
+    && !isChatroomId(resolved.threadId) && ['delayed_input_batch_reply', 'recovered_agent_run_reply'].includes(body.source)
+  const bubbles = isPrivateAutoReply ? splitPrivateReplyBubbles(text) : [text]
+  const firstText = bubbles[0] || text
   let intent
   try {
     const mediaOptions = { threadId: resolved.threadId, idempotencyKey, timeoutMs: config.sendWaitTimeoutMs, checkSwitches }
@@ -1058,7 +1063,7 @@ async function handleSend({ body, config, client, directory, switches, logger, i
       intent = await client.sendImage({ ...mediaOptions, ...image })
     } else {
       intent = await client.sendText({
-        threadId: resolved.threadId, text, idempotencyKey, manual, requireManualScope,
+        threadId: resolved.threadId, text: firstText, idempotencyKey, manual, requireManualScope,
         ...(quote ? { quote } : {}),
         ...(incomingReply ? { incomingReply, legacyManagedGroupReply } : {}),
         ...(!manual && body.native_reply_source ? { replySource: body.native_reply_source } : {}),
@@ -1089,6 +1094,30 @@ async function handleSend({ body, config, client, directory, switches, logger, i
   if (payload.state === 'accepted') {
     if (author) recordConversationSend(config.deliveryLedgerPath, { client, threadId: resolved.threadId,
       state: state || intent, author, logger })
+    if (isPrivateAutoReply && bubbles.length >= 2 && switches.sendChannelEnabled && switches.autoSendReply) {
+      await sendRemainingPrivateBubbles({
+        client,
+        bubbles,
+        baseRequest: {
+          threadId: resolved.threadId,
+          manual: false,
+          requireManualScope,
+          incomingReply: true,
+          legacyManagedGroupReply: false,
+        },
+        idempotencyKey,
+        delayMs: config.privateBubbleDelayMs,
+        waitTimeoutMs: config.sendWaitTimeoutMs,
+        canContinue: () => Boolean(switches.sendChannelEnabled && switches.autoSendReply),
+        onAccepted: ({ state: partState, intent: partIntent }) => {
+          if (author) recordConversationSend(config.deliveryLedgerPath, {
+            client, threadId: resolved.threadId, state: partState || partIntent, author, logger,
+          })
+        },
+        logger,
+        logContext: `target=${resolved.threadId} source=${body.source}`,
+      })
+    }
     return {
       ok: true,
       to: target,

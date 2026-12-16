@@ -123,9 +123,51 @@ export function splitPrivateReplyBubbles(text) {
   return lines
 }
 
-/** 在私聊双气泡连发之间等待有界间隔，模拟真人分段打字节奏。 */
+/** 在私聊多气泡连发之间等待有界间隔，模拟真人分段打字节奏。 */
 function sleepMs(ms) {
   return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve()
+}
+
+/**
+ * 依次发送私聊多气泡中的后续分段（第 2 条起）。
+ *
+ * 首气泡已拿到 accepted 终态后调用；每段发送前重新核对开关状态，任一后续段异常
+ * 仅记告警并中止后续段，不影响首气泡的已投递终态，也不重发首气泡。
+ */
+export async function sendRemainingPrivateBubbles({
+  client,
+  bubbles,
+  baseRequest,
+  idempotencyKey,
+  delayMs = 850,
+  waitTimeoutMs,
+  canContinue,
+  onAccepted,
+  logger,
+  logContext = '',
+}) {
+  if (!Array.isArray(bubbles) || bubbles.length < 2) return
+  const bubbleDelayMs = Number.isFinite(delayMs) ? delayMs : 850
+  for (let idx = 1; idx < bubbles.length; idx += 1) {
+    if (typeof canContinue === 'function' && !canContinue()) break
+    await sleepMs(bubbleDelayMs)
+    if (typeof canContinue === 'function' && !canContinue()) break
+    try {
+      const partKey = `${idempotencyKey}:part${idx + 1}`
+      const partIntent = await client.sendText({
+        ...baseRequest,
+        text: bubbles[idx],
+        idempotencyKey: partKey,
+      })
+      const partState = await client.waitForSend(partIntent.id, { timeoutMs: waitTimeoutMs })
+      if (String(partState?.state || '') === 'accepted' && typeof onAccepted === 'function') {
+        onAccepted({ intent: partIntent, state: partState, idempotencyKey: partKey, index: idx })
+      }
+    } catch (partError) {
+      logger?.warn?.(`reply part${idx + 1} send failed ${logContext}: ${partError?.message || partError}`)
+      break
+    }
+  }
 }
 
 export class AgentWechatAdapter {
@@ -450,23 +492,20 @@ export class AgentWechatAdapter {
       const state = await this.client.waitForSend(intent.id, { timeoutMs: this.config.sendWaitTimeoutMs })
       const outcome = this.recordSendOutcome({ payload, intent, state, idempotencyKey })
       if (bubbles.length >= 2 && outcome?.state === 'accepted' && this.switches.sendChannelEnabled && this.switches.autoSendReply) {
-        const bubbleDelayMs = Number.isFinite(this.config.privateBubbleDelayMs) ? this.config.privateBubbleDelayMs : 850
-        for (let idx = 1; idx < bubbles.length; idx += 1) {
-          if (!this.switches.sendChannelEnabled || !this.switches.autoSendReply) break
-          await sleepMs(bubbleDelayMs)
-          try {
-            const partIntent = await this.client.sendText({
-              ...request,
-              text: bubbles[idx],
-              idempotencyKey: `${idempotencyKey}:part${idx + 1}`,
-            })
-            await this.client.waitForSend(partIntent.id, { timeoutMs: this.config.sendWaitTimeoutMs })
-          } catch (partError) {
-            // 后续气泡异常不影响第一气泡已确认的 accepted 终态，只记日志不重发第一气泡。
-            this.logger.warn?.(`reply part${idx + 1} send failed source=${sourceMessageId}: ${partError?.message || partError}`)
-            break
-          }
-        }
+        await sendRemainingPrivateBubbles({
+          client: this.client,
+          bubbles,
+          baseRequest: request,
+          idempotencyKey,
+          delayMs: this.config.privateBubbleDelayMs,
+          waitTimeoutMs: this.config.sendWaitTimeoutMs,
+          canContinue: () => Boolean(this.switches.sendChannelEnabled && this.switches.autoSendReply),
+          onAccepted: ({ intent: partIntent, state: partState, idempotencyKey: partKey }) => {
+            this.recordSendOutcome({ payload, intent: partIntent, state: partState, idempotencyKey: partKey })
+          },
+          logger: this.logger,
+          logContext: `source=${sourceMessageId}`,
+        })
       }
       return outcome
     } catch (error) {
