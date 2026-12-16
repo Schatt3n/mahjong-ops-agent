@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,11 +50,22 @@ from .speculative_prefetch import current_speculative_session
 
 
 DEFAULT_REPLY_SELF_REVIEW_PROMPT_PATH = Path(__file__).with_name("prompts").joinpath("agent_runtime_reply_self_review.md")
+DEFAULT_REPLY_POLISH_PROMPT_PATH = Path(__file__).with_name("prompts").joinpath("reply_polish_mouth.md")
 REPLY_SELF_REVIEW_TOOL_NAME = CUSTOMER_VISIBLE_CONTENT_REVIEW_TOOL_NAME
 CUSTOMER_VISIBLE_TEXT_GENERATION_NAME = "customer_visible_text_generation"
 
 # 这些审查标签表示已授权的业务仍缺执行，改写正文不能代替实际补办。
 _MISSING_EXECUTION_REVIEW_VIOLATIONS = frozenset({"delegation_not_advanced", "unsupported_participation_deadline"})
+
+
+_STABLE_NUMERIC_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?(?::\d{2})?")
+
+
+def _polish_preserves_stable_numeric_tokens(original: str, polished: str) -> bool:
+    """校验润色后未丢弃、篡改或凭空新增原稿中的稳定数字与时间表达式。"""
+    orig_tokens = set(_STABLE_NUMERIC_TOKEN_RE.findall(original))
+    polished_tokens = set(_STABLE_NUMERIC_TOKEN_RE.findall(polished))
+    return orig_tokens == polished_tokens
 
 
 @dataclass(slots=True)
@@ -74,6 +86,98 @@ class CustomerVisibleProcessor:
     review_client: AgentLLMClient | None = None
     review_timeout_seconds: float | None = None
     review_prompt_path: Path = DEFAULT_REPLY_SELF_REVIEW_PROMPT_PATH
+    reply_polish_client: AgentLLMClient | None = None
+    reply_polish_prompt_path: Path = DEFAULT_REPLY_POLISH_PROMPT_PATH
+    reply_polish_timeout_seconds: float = 4.5
+
+    def polish_customer_reply(
+        self,
+        *,
+        message: UserMessage,
+        trace_id: str,
+        draft: str,
+        relationship: str = "熟客",
+        turn_budget: TokenBudget | None = None,
+    ) -> str:
+        """用独立轻量化“嘴巴”模型把主流程业务草稿润色为极简老板微信短句。
+
+        不改事实、不阻断主流程：未配置客户端、原稿已极短（<=4字）、本轮预算不足、或
+        润色超时/异常/返回异常长度/数字漂移时，均静默退回原稿；润色结果随后仍须经过
+        独立审查与确定性过滤。
+        """
+        original = str(draft or "").strip()
+        if self.reply_polish_client is None or len(original) <= 4:
+            return original
+        prompt_text = self.reply_polish_prompt_path.read_text(encoding="utf-8")
+        payload = json.dumps(
+            {
+                "relationship": relationship,
+                "customer_said": str(message.text or "").strip()[:300],
+                "draft": original,
+            },
+            ensure_ascii=False,
+        )
+        messages = [
+            {"role": "system", "content": prompt_text},
+            {"role": "user", "content": payload},
+        ]
+        if turn_budget is not None:
+            budget = turn_budget.reserve(messages)
+            if not budget.allowed:
+                self.trace_recorder.record(
+                    trace_id,
+                    "reply_polish_fallback",
+                    {"reason": f"turn_budget_exhausted:{budget.reason}"},
+                    level="WARN",
+                )
+                return original
+        started = time.monotonic()
+        try:
+            raw = self.reply_polish_client.complete(
+                messages,
+                trace_id=f"{trace_id}:reply_polish",
+                timeout_seconds=max(1.0, float(self.reply_polish_timeout_seconds)),
+            )
+        except Exception as exc:
+            self.trace_recorder.record(
+                trace_id,
+                "reply_polish_fallback",
+                {"reason": f"llm_error:{type(exc).__name__}", "elapsed_ms": int((time.monotonic() - started) * 1000)},
+                level="WARN",
+            )
+            return original
+        polished = str(raw or "").strip().strip('"').strip("「」")
+        if not polished or len(polished) > max(len(original) * 2 + 20, 120):
+            self.trace_recorder.record(
+                trace_id,
+                "reply_polish_fallback",
+                {"reason": "invalid_length_or_empty", "elapsed_ms": int((time.monotonic() - started) * 1000)},
+                level="WARN",
+            )
+            return original
+        if not _polish_preserves_stable_numeric_tokens(original, polished):
+            self.trace_recorder.record(
+                trace_id,
+                "reply_polish_fallback",
+                {
+                    "reason": "stable_numeric_token_drift",
+                    "original": original,
+                    "polished": polished,
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                },
+                level="WARN",
+            )
+            return original
+        self.trace_recorder.record(
+            trace_id,
+            "reply_polish_applied",
+            {
+                "original": original,
+                "polished": polished,
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+            },
+        )
+        return polished
 
     def run_text_generation(
         self,

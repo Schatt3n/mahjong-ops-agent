@@ -483,6 +483,30 @@ class CustomerVisibleActionService:
             self.trace_recorder.record(trace_id, "tool_result", signup.to_dict())
             self.store.append_tool_turn(message.conversation_id, json.dumps([signup.to_dict()], ensure_ascii=False), trace_id)
             return ActionProcessingResult(action=action, tool_results=[signup], pending_tool_results=[signup], continue_loop=True)
+        already_review_rejected = any(
+            isinstance(item, dict)
+            and item.get("name") == CUSTOMER_VISIBLE_CONTENT_REVIEW_TOOL_NAME
+            and isinstance(item.get("result"), dict)
+            and item["result"].get("approved") is False
+            for item in tool_evidence
+        )
+        if (
+            private
+            and processor.reply_polish_client is not None
+            and proposed_reply
+            and proposed_reply != CUSTOMER_EXECUTION_FAILURE_REPLY
+            and not already_review_rejected
+        ):
+            # 仅在私聊首次出稿时由轻量化“嘴巴”模型润色，润色后照常进入独立审查与确定性校验；
+            # 若被审查打回，后续由主模型按审查指令精确重写，不再二次改写以免循环。
+            relationship = "熟客" if message.sender_id in self.store.customers else "陌生新客"
+            proposed_reply = processor.polish_customer_reply(
+                message=message,
+                trace_id=trace_id,
+                draft=proposed_reply,
+                relationship=relationship,
+                turn_budget=budgets.review,
+            )
         review_item, review_context, full_notice = self.build_reply_review_target(
             action,
             message=message,

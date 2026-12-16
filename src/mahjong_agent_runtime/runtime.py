@@ -43,7 +43,12 @@ from .summary import ContextSummaryManager
 from .task_context import TaskContextManager
 from .domains.tools import ToolGateway
 from .tracing import InMemoryTraceRecorder
-from .visibility import DEFAULT_REPLY_SELF_REVIEW_PROMPT_PATH, build_reply_self_review_payload, normalize_item_reviews
+from .visibility import (
+    DEFAULT_REPLY_POLISH_PROMPT_PATH,
+    DEFAULT_REPLY_SELF_REVIEW_PROMPT_PATH,
+    build_reply_self_review_payload,
+    normalize_item_reviews,
+)
 
 
 @dataclass(slots=True)
@@ -82,6 +87,9 @@ class AgentRuntime:
     reply_self_review_client: AgentLLMClient | None = None
     reply_self_review_timeout_seconds: float | None = None
     reply_self_review_prompt_path: Path = DEFAULT_REPLY_SELF_REVIEW_PROMPT_PATH
+    reply_polish_client: AgentLLMClient | None = None
+    reply_polish_prompt_path: Path = DEFAULT_REPLY_POLISH_PROMPT_PATH
+    reply_polish_timeout_seconds: float = 8.0
     creation_authorization_client: AgentLLMClient | None = None
     table_availability_client: AgentLLMClient | None = None
     participation_authorization_client: AgentLLMClient | None = None
@@ -207,6 +215,9 @@ class AgentRuntime:
             reply_self_review_client=self.reply_self_review_client,
             reply_self_review_timeout_seconds=self.reply_self_review_timeout_seconds,
             reply_self_review_prompt_path=self.reply_self_review_prompt_path,
+            reply_polish_client=self.reply_polish_client,
+            reply_polish_prompt_path=self.reply_polish_prompt_path,
+            reply_polish_timeout_seconds=self.reply_polish_timeout_seconds,
             hook_manager=self.hook_manager,
             attention_handler=self._request_runtime_attention,
         )

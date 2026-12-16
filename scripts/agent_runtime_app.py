@@ -388,6 +388,7 @@ def build_runtime(*, settings: ApplicationSettings | None = None) -> AgentRuntim
         raise RuntimeError("MAHJONG_LLM_API_KEY and MAHJONG_LLM_MODEL are required for AgentRuntime.")
     customer_visible_text_generation_client = build_customer_visible_text_generation_client()
     reply_self_review_client = build_reply_self_review_client(llm_client.config)
+    reply_polish_client = build_reply_polish_client(llm_client.config)
     store = SQLiteAgentStore(actual_settings.database_path)
     synchronize_managed_room_policies(store)
     configured_rooms = split_env_list(os.getenv("MAHJONG_ROOM_IDS", ""))
@@ -399,6 +400,7 @@ def build_runtime(*, settings: ApplicationSettings | None = None) -> AgentRuntim
         store, trace, llm_client,
         text_generation_client=customer_visible_text_generation_client,
         reply_review_client=reply_self_review_client,
+        reply_polish_client=reply_polish_client,
         summary_client=build_context_summary_client() if env_bool("MAHJONG_CONTEXT_SUMMARY_ENABLED", True) else None,
     )
     # 导航：这是恢复收尾阶段的延迟回调，赋值时不会执行。
@@ -418,11 +420,11 @@ def build_runtime(*, settings: ApplicationSettings | None = None) -> AgentRuntim
 
 def assemble_live_runtime(
     store, trace, llm_client, *, text_generation_client=None, reply_review_client=None,
-    summary_client=None, tool_gateway=None, coordination_manager=None,
+    reply_polish_client=None, summary_client=None, tool_gateway=None, coordination_manager=None,
 ) -> AgentRuntime:
     """用显式依赖装配生产业务运行时，不初始化数据库、顾客或微信连接。"""
     for client in (llm_client, getattr(llm_client, "fallback_client", None),
-                   text_generation_client, reply_review_client, summary_client):
+                   text_generation_client, reply_review_client, reply_polish_client, summary_client):
         if isinstance(client, OpenAICompatibleAgentClient):
             client.request_observer = trace.record
     summary_manager = None
@@ -488,6 +490,8 @@ def assemble_live_runtime(
         reply_self_review_enabled=env_bool("MAHJONG_AGENT_REPLY_SELF_REVIEW_ENABLED", True),
         reply_self_review_client=reply_review_client,
         reply_self_review_timeout_seconds=reply_review_timeout_seconds(),
+        reply_polish_client=reply_polish_client,
+        reply_polish_timeout_seconds=env_float("MAHJONG_REPLY_POLISH_TIMEOUT_SECONDS", 4.5),
         context_summary_manager=summary_manager,
         coordination_manager=coordination_manager,
     )
@@ -545,6 +549,58 @@ def build_context_summary_client(primary: AgentLLMConfig | None = None) -> OpenA
         api_protocol=auxiliary_api_protocol("MAHJONG_CONTEXT_SUMMARY_LLM_API_PROTOCOL", provider, base_url, primary=primary),
         temperature=env_float("MAHJONG_CONTEXT_SUMMARY_LLM_TEMPERATURE", env_float("MAHJONG_LLM_TEMPERATURE", 0.1)),
         max_tokens=env_int("MAHJONG_CONTEXT_SUMMARY_LLM_MAX_COMPLETION_TOKENS", 1200),
+    )
+    return OpenAICompatibleAgentClient(config=config)
+
+
+def build_reply_polish_client(primary: AgentLLMConfig | None = None) -> OpenAICompatibleAgentClient | None:
+    """组装独立的轻量“嘴巴”润色客户端，未显式配置模型时返回 None（零开销关闭）。"""
+    model = os.getenv("MAHJONG_REPLY_POLISH_LLM_MODEL", "").strip()
+    if not model or not env_bool("MAHJONG_REPLY_POLISH_ENABLED", True):
+        return None
+    primary = primary or AgentLLMConfig.from_env()
+    default_provider = primary.provider if primary else os.getenv("MAHJONG_LLM_PROVIDER") or "openai_compatible"
+    provider = (os.getenv("MAHJONG_REPLY_POLISH_LLM_PROVIDER") or default_provider).strip().lower()
+    base_url = (os.getenv("MAHJONG_REPLY_POLISH_LLM_BASE_URL") or default_base_url(provider)).rstrip("/")
+    api_key = auxiliary_api_key("MAHJONG_REPLY_POLISH_LLM_API_KEY", provider, base_url, primary=primary)
+    config = AgentLLMConfig(
+        api_key=api_key,
+        model=model,
+        provider=provider,
+        base_url=base_url,
+        response_format="",
+        api_protocol=auxiliary_api_protocol("MAHJONG_REPLY_POLISH_LLM_API_PROTOCOL", provider, base_url, primary=primary),
+        temperature=env_float("MAHJONG_REPLY_POLISH_LLM_TEMPERATURE", 0.6),
+        max_tokens=env_int("MAHJONG_REPLY_POLISH_LLM_MAX_COMPLETION_TOKENS", 160),
+        thinking_mode=os.getenv("MAHJONG_REPLY_POLISH_LLM_THINKING_MODE", "disabled"),
+    )
+    return OpenAICompatibleAgentClient(config=config)
+
+
+def build_wechaty_casual_chat_client(primary: AgentLLMConfig | None = None) -> OpenAICompatibleAgentClient | None:
+    """组装独立的微信闲聊客户端（如豆包关思考），未显式配置时回落主模型。"""
+    model = os.getenv("MAHJONG_WECHATY_CASUAL_CHAT_LLM_MODEL", "").strip()
+    if not model:
+        return None
+    primary = primary or AgentLLMConfig.from_env()
+    default_provider = primary.provider if primary else os.getenv("MAHJONG_LLM_PROVIDER") or "openai_compatible"
+    provider = (os.getenv("MAHJONG_WECHATY_CASUAL_CHAT_LLM_PROVIDER") or default_provider).strip().lower()
+    base_url = (os.getenv("MAHJONG_WECHATY_CASUAL_CHAT_LLM_BASE_URL") or default_base_url(provider)).rstrip("/")
+    api_key = auxiliary_api_key("MAHJONG_WECHATY_CASUAL_CHAT_LLM_API_KEY", provider, base_url, primary=primary)
+    config = AgentLLMConfig(
+        api_key=api_key,
+        model=model,
+        provider=provider,
+        base_url=base_url,
+        response_format=auxiliary_response_format(
+            "MAHJONG_WECHATY_CASUAL_CHAT_LLM_RESPONSE_FORMAT", provider, base_url, primary=primary,
+        ),
+        api_protocol=auxiliary_api_protocol(
+            "MAHJONG_WECHATY_CASUAL_CHAT_LLM_API_PROTOCOL", provider, base_url, primary=primary,
+        ),
+        temperature=env_float("MAHJONG_WECHATY_CASUAL_CHAT_LLM_TEMPERATURE", 0.7),
+        max_tokens=env_int("MAHJONG_WECHATY_CASUAL_CHAT_LLM_MAX_COMPLETION_TOKENS", 400),
+        thinking_mode=os.getenv("MAHJONG_WECHATY_CASUAL_CHAT_LLM_THINKING_MODE", "disabled"),
     )
     return OpenAICompatibleAgentClient(config=config)
 
@@ -2787,13 +2843,17 @@ def handle_wechaty_casual_chat(
             return result
 
         started = time.perf_counter()
+        casual_client = (
+            build_wechaty_casual_chat_client(getattr(runtime.llm_client, "config", None))
+            or runtime.llm_client
+        )
         try:
             with llm_conversation_scope(message.conversation_id):
-                raw_response = runtime.llm_client.complete(
+                raw_response = casual_client.complete(
                     messages,
                     trace_id=trace_id,
                     timeout_seconds=wechat_message_model_timeout(
-                        runtime.llm_client, message, "MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS",
+                        casual_client, message, "MAHJONG_WECHATY_CASUAL_CHAT_TIMEOUT_SECONDS",
                     ),
                 )
         except Exception as exc:

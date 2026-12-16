@@ -679,6 +679,11 @@ class AgentLLMConfig:
                     payload["reasoning_effort"] = self.reasoning_effort
         elif self.provider in {"zai", "glm", "bigmodel"}:
             payload["thinking"] = {"type": "disabled"}
+        elif self.provider in {"volcengine", "ark"} or (
+            "ark." in base_url and "volces.com" in base_url and "doubao" in self.model.lower()
+        ):
+            # 火山方舟豆包系列默认开启深度思考，按配置显式透传 thinking 开关以控制延迟。
+            payload["thinking"] = {"type": self.thinking_mode}
         return f"{base_url}/chat/completions", payload
 
 
@@ -1849,12 +1854,16 @@ def same_model_route(primary: AgentLLMConfig, provider: str, base_url: str) -> b
 def auxiliary_api_key(
     setting: str, provider: str, base_url: str, *, primary: AgentLLMConfig | None,
 ) -> str:
-    """辅助模型可显式配置凭证，仅在同一连接上允许继承主模型凭证。"""
+    """辅助模型可显式配置凭证，仅在同一连接上允许继承主模型或备用路由凭证。"""
     explicit = os.getenv(setting)
     if explicit:
         return explicit
     if primary is not None and primary.api_key and same_model_route(primary, provider, base_url):
         return primary.api_key
+    fallback_base = os.getenv("MAHJONG_LLM_FALLBACK_BASE_URL", "").strip().rstrip("/")
+    fallback_key = os.getenv("MAHJONG_LLM_FALLBACK_API_KEY", "").strip()
+    if fallback_base and fallback_key and base_url.rstrip("/") == fallback_base:
+        return fallback_key
     raise ValueError(f"{setting} is required for an auxiliary model with an independent connection")
 
 

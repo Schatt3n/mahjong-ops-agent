@@ -26,7 +26,11 @@ from ..models import AgentAction, ToolResult, UserMessage
 from ..runtime_components import ActionProcessingResult, ModelActionStep, TurnBudgets
 from ..speculative_prefetch import current_speculative_session
 from ..stores import AgentStore
-from ..visibility import DEFAULT_REPLY_SELF_REVIEW_PROMPT_PATH, CustomerVisibleProcessor
+from ..visibility import (
+    DEFAULT_REPLY_POLISH_PROMPT_PATH,
+    DEFAULT_REPLY_SELF_REVIEW_PROMPT_PATH,
+    CustomerVisibleProcessor,
+)
 from .tool_service import ToolExecutionService
 from .objective_continuation import continuation_feedback
 from .visible_action_service import (
@@ -70,6 +74,9 @@ class ActionProcessor:
     reply_self_review_client: AgentLLMClient | None = None
     reply_self_review_timeout_seconds: float | None = None
     reply_self_review_prompt_path: Path = DEFAULT_REPLY_SELF_REVIEW_PROMPT_PATH
+    reply_polish_client: AgentLLMClient | None = None
+    reply_polish_prompt_path: Path = DEFAULT_REPLY_POLISH_PROMPT_PATH
+    reply_polish_timeout_seconds: float = 8.0
     hook_manager: HookManager | None = None
     attention_handler: Callable[[UserMessage, str, str, int, str, bool], None] | None = None
 
@@ -551,6 +558,9 @@ class ActionProcessor:
             review_client=self.reply_self_review_client,
             review_timeout_seconds=self.reply_self_review_timeout_seconds,
             review_prompt_path=self.reply_self_review_prompt_path,
+            reply_polish_client=self.reply_polish_client,
+            reply_polish_prompt_path=self.reply_polish_prompt_path,
+            reply_polish_timeout_seconds=self.reply_polish_timeout_seconds,
         )
 
     def review_customer_visible_content(
