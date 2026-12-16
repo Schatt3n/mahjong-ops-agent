@@ -112,6 +112,22 @@ export async function postAgentRaw(endpoint, token, payload, {
 }
 
 /** 通过上游事件游标跟随消息，并在 Runtime 与上游之间交接进出站请求。 */
+/** 仅在私聊明确分成 2 段短句（非清单）时拆成 2 个微信气泡连发，其余原样单气泡发出。 */
+export function splitPrivateReplyBubbles(text) {
+  const raw = String(text || '').trim()
+  if (!raw || !raw.includes('\n')) return raw ? [raw] : []
+  const lines = raw.split(/\r?\n+/).map((line) => line.trim()).filter(Boolean)
+  if (lines.length !== 2) return [raw]
+  // 结构化列表（如带编号或项目符号）保留为单条消息，避免拆散阅读结构。
+  if (lines.some((line) => /^(?:[-*•]|\d+[.、）)])/.test(line) || line.length > 60)) return [raw]
+  return lines
+}
+
+/** 在私聊双气泡连发之间等待有界间隔，模拟真人分段打字节奏。 */
+function sleepMs(ms) {
+  return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve()
+}
+
 export class AgentWechatAdapter {
   constructor({
     client, directory, config, switches = null, logger = createLogger(config?.logLevel),
@@ -422,14 +438,34 @@ export class AgentWechatAdapter {
     }
     try {
       const idempotencyKey = replyIdempotencyKey(sourceMessageId)
+      const isPrivateText = !scopedGroupReply && !payload?.is_room && !isChatroomId(threadId)
+      const bubbles = isPrivateText ? splitPrivateReplyBubbles(request.text) : [request.text]
       const intent = await this.client.sendText({
         ...request,
+        text: bubbles[0],
         idempotencyKey,
         ...(scopedGroupReply ? { scopedGroupReply, incomingReply: true } : {}),
         ...(payload.native_reply_source ? { replySource: payload.native_reply_source } : {}),
       })
       const state = await this.client.waitForSend(intent.id, { timeoutMs: this.config.sendWaitTimeoutMs })
-      return this.recordSendOutcome({ payload, intent, state, idempotencyKey })
+      const outcome = this.recordSendOutcome({ payload, intent, state, idempotencyKey })
+      if (bubbles.length === 2 && outcome?.state === 'accepted' && this.switches.sendChannelEnabled && this.switches.autoSendReply) {
+        const bubbleDelayMs = Number.isFinite(this.config.privateBubbleDelayMs) ? this.config.privateBubbleDelayMs : 900
+        await sleepMs(bubbleDelayMs)
+        try {
+          const secondKey = `${idempotencyKey}:part2`
+          const secondIntent = await this.client.sendText({
+            ...request,
+            text: bubbles[1],
+            idempotencyKey: secondKey,
+          })
+          await this.client.waitForSend(secondIntent.id, { timeoutMs: this.config.sendWaitTimeoutMs })
+        } catch (part2Error) {
+          // 第二气泡异常不影响第一气泡已确认的 accepted 终态，只记日志不重发第一气泡。
+          this.logger.warn?.(`reply part2 send failed source=${sourceMessageId}: ${part2Error?.message || part2Error}`)
+        }
+      }
+      return outcome
     } catch (error) {
       if (error?.code === 'owner_already_replied') {
         this.logger.info(`reply skipped; owner already replied source=${sourceMessageId}`)
