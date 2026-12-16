@@ -158,7 +158,7 @@ def test_dynamic_style_rag_retrieves_relevant_examples_without_bloating_system_p
     ]
     profile_path = tmp_path / "large-style-library.json"
     profile_path.write_text(
-        json.dumps({"version": 3, "habits": ["短句直出"], "examples": examples}, ensure_ascii=False),
+        json.dumps({"version": 3, "merge_default_base": False, "habits": ["短句直出"], "examples": examples}, ensure_ascii=False),
         encoding="utf-8",
     )
 
@@ -183,3 +183,43 @@ def test_dynamic_style_rag_retrieves_relevant_examples_without_bloating_system_p
     assert ctx_a.messages[0]["content"] == ctx_b.messages[0]["content"]
     assert "最快四点" in ctx_a.payload["owner_style_references"][0]["good"]
     assert "东方树叶" in ctx_b.payload["owner_style_references"][0]["good"]
+
+
+def test_default_base_profile_loads_out_of_box_and_merges_with_local_overlay(monkeypatch, tmp_path: Path) -> None:
+    """未配置个人档案时可回退仓库通用麻将话术底座；配置本机档案时本机风格优先叠加在底座之上。"""
+    from mahjong_agent_runtime.domains.context_builders.owner_style_profile import (
+        DEFAULT_OWNER_STYLE_PROFILE_PATH,
+        retrieve_owner_style_examples,
+    )
+
+    monkeypatch.delenv(OWNER_STYLE_PROFILE_ENV_VAR, raising=False)
+    resolved_default = resolve_owner_style_profile_path(fallback_to_default=True)
+    assert resolved_default == DEFAULT_OWNER_STYLE_PROFILE_PATH
+    base_hits = retrieve_owner_style_examples(resolved_default, "五毛的还有吗", top_k=2)
+    assert base_hits and "一块" in base_hits[0]["good"]
+
+    overlay = tmp_path / "local-overlay.json"
+    overlay.write_text(
+        json.dumps(
+            {
+                "version": 3,
+                "habits": ["本机专属川味口癖：常用没得、看哈。"],
+                "examples": [
+                    {
+                        "scenario": "满房但后续有空房",
+                        "customer_said": "明天下午三点有空包间吗",
+                        "good": "三点没有房间诶，最快四点",
+                        "tags": ["满房", "包间"],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    merged_static = render_owner_style_profile_section(overlay)
+    assert "本机专属川味口癖" in merged_static
+    assert "三点没有房间诶，最快四点" in merged_static
+    # 本机未覆盖的通用麻将场景（如换档问局）仍能从仓库底座动态召回。
+    merged_hits = retrieve_owner_style_examples(overlay, "五毛的还有吗", top_k=2)
+    assert merged_hits and "一块" in merged_hits[0]["good"]

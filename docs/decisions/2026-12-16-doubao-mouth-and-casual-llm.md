@@ -16,3 +16,6 @@
    - 新增 `sticker_rag.py` 从本机只读 `data/agent_runtime.stickers.sqlite3`（`wechat_sticker_index` 启用项）按当前来话毫秒级动态召回 Top-3 候选表情注入闲聊动态上下文（绝不进入 `system` 前缀缓存）；
    - 模型在闲聊 JSON 中可选附带 `sticker_id`（宁缺毋滥，严肃/退单/无合适候选填 `null`）；
    - 后端确定性硬闸门：文字回复须先经独立审查 `approved=True` 且未改写、校验 `sticker_id` 必须命中本轮候选白名单、且通过会话轮次+时间双重冷却（默认 4 轮 + 600s）后，才在文字回复确认 `accepted` 送达后通过既有受控 `/send-sticker` 通道补发，失败记 WARN trace 不阻塞主文字回复。
+5. **仓库通用麻将馆话术底座 + 本机个人风格两层融合（Base + Overlay）**：
+   - 老板拍板将 50 条完全脱敏、不含任何特定门店经营硬承诺与隐私信息的通用麻将馆运营话术沉入 `src/mahjong_agent_runtime/prompts/default_owner_style_profile.json`（静态底色 6~8 条，吃前缀缓存 1 折），使项目开箱即具备真实麻将馆老板运营口吻；
+   - 生产组装（`resolve_owner_style_profile_path(fallback_to_default=True)`）默认回退到该通用底座；当本机配置了私有个人档案（`MAHJONG_WECHAT_OWNER_STYLE_PROFILE_PATH`）时，自动以「本机优先 + 底座补齐」的方式两层叠加（本机可显式设 `merge_default_base=false` 完全覆盖）。

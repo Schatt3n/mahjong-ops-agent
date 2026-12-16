@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any
 
 OWNER_STYLE_PROFILE_ENV_VAR = "MAHJONG_WECHAT_OWNER_STYLE_PROFILE_PATH"
-_INTERACTION_PATH = Path(__file__).resolve().parents[2] / "prompts" / "owner_interaction.md"
+_PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
+_INTERACTION_PATH = _PROMPTS_DIR / "owner_interaction.md"
+DEFAULT_OWNER_STYLE_PROFILE_PATH = _PROMPTS_DIR / "default_owner_style_profile.json"
 
 _MAX_HABITS = 12
 _MAX_TONE_RULES = 8
@@ -75,13 +77,19 @@ _RENDER_CACHE: dict[tuple[str, int, int], str] = {}
 _INDEX_CACHE: dict[tuple[str, int, int], _StyleLibraryIndex] = {}
 
 
-def resolve_owner_style_profile_path(env_value: str | None = None) -> Path | None:
-    """从显式参数或环境变量解析老板口吻档案路径；未配置时返回 ``None``。"""
+def resolve_owner_style_profile_path(
+    env_value: str | None = None,
+    *,
+    fallback_to_default: bool = False,
+) -> Path | None:
+    """从显式参数或环境变量解析老板口吻档案路径；未配置时可按需回退到仓库通用底座。"""
     raw = os.getenv(OWNER_STYLE_PROFILE_ENV_VAR, "") if env_value is None else env_value
     cleaned = str(raw or "").strip()
-    if not cleaned:
-        return None
-    return Path(cleaned).expanduser()
+    if cleaned:
+        return Path(cleaned).expanduser()
+    if fallback_to_default and DEFAULT_OWNER_STYLE_PROFILE_PATH.is_file():
+        return DEFAULT_OWNER_STYLE_PROFILE_PATH
+    return None
 
 
 def _clean_text(value: Any, *, limit: int = _MAX_ITEM_CHARS) -> str:
@@ -168,8 +176,66 @@ def _build_index_from_dict(data: dict[str, Any]) -> _StyleLibraryIndex:
     return _StyleLibraryIndex(examples=tuple(indexed), idf=idf)
 
 
-def _load_profile_payload_and_key(path: Path | None) -> tuple[tuple[str, int, int] | None, dict[str, Any] | None]:
-    """安全读取并校验口吻档案 JSON，异常或缺失时返回 ``(None, None)``。"""
+def _merge_style_profiles(base: dict[str, Any] | None, overlay: dict[str, Any]) -> dict[str, Any]:
+    """将本机个人风格档案叠加在仓库通用麻将馆话术底座之上（本机优先、同名/同句去重）。"""
+    if not isinstance(base, dict) or overlay.get("merge_default_base") is False:
+        return overlay
+
+    def _merge_str_list(first: Any, second: Any) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for src in (first, second):
+            if not isinstance(src, list):
+                continue
+            for item in src:
+                cleaned = _clean_text(item)
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    out.append(cleaned)
+        return out
+
+    def _merge_examples(first: Any, second: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen_good: set[str] = set()
+        seen_scenario: set[str] = set()
+        for is_overlay, src in ((True, first), (False, second)):
+            if not isinstance(src, list):
+                continue
+            for entry in src:
+                if not isinstance(entry, dict):
+                    continue
+                good = _clean_text(entry.get("good"), limit=160)
+                scenario = _clean_text(entry.get("scenario"), limit=80)
+                if not good or good in seen_good:
+                    continue
+                # 同一通用场景若本机个人档案已定义专属说法，优先用本机版本，避免底座同类句冲突。
+                if not is_overlay and scenario and scenario in seen_scenario:
+                    continue
+                seen_good.add(good)
+                if scenario:
+                    seen_scenario.add(scenario)
+                out.append(entry)
+        return out
+
+    overlay_static = overlay.get("static_examples") if isinstance(overlay.get("static_examples"), list) else None
+    base_static = base.get("static_examples") if isinstance(base.get("static_examples"), list) else None
+    merged: dict[str, Any] = {
+        **base,
+        **overlay,
+        "habits": _merge_str_list(overlay.get("habits"), base.get("habits")),
+        "tone_rules": _merge_str_list(overlay.get("tone_rules"), base.get("tone_rules")),
+        "examples": _merge_examples(overlay.get("examples"), base.get("examples")),
+    }
+    if overlay_static is not None or base_static is not None:
+        merged["static_examples"] = _merge_examples(
+            overlay_static if overlay_static is not None else overlay.get("examples"),
+            base_static,
+        )
+    return merged
+
+
+def _load_profile_payload_and_key(path: Path | None) -> tuple[tuple[str, int, int, int, int] | None, dict[str, Any] | None]:
+    """安全读取并融合仓库通用底座与本机口吻档案 JSON，异常或缺失时返回 ``(None, None)``。"""
     if path is None:
         return None, None
     try:
@@ -179,32 +245,40 @@ def _load_profile_payload_and_key(path: Path | None) -> tuple[tuple[str, int, in
         return None, None
     if not resolved.is_file():
         return None, None
-    cache_key = (str(resolved), stat_result.st_mtime_ns, stat_result.st_size)
+
+    is_default = resolved.resolve() == DEFAULT_OWNER_STYLE_PROFILE_PATH.resolve() if DEFAULT_OWNER_STYLE_PROFILE_PATH.is_file() else False
+    base_mtime, base_size = 0, 0
+    base_payload: dict[str, Any] | None = None
+    if not is_default and DEFAULT_OWNER_STYLE_PROFILE_PATH.is_file():
+        try:
+            base_stat = DEFAULT_OWNER_STYLE_PROFILE_PATH.stat()
+            base_mtime, base_size = base_stat.st_mtime_ns, base_stat.st_size
+            loaded_base = json.loads(DEFAULT_OWNER_STYLE_PROFILE_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded_base, dict):
+                base_payload = loaded_base
+        except (OSError, ValueError, TypeError):
+            base_payload = None
+
+    cache_key = (str(resolved), stat_result.st_mtime_ns, stat_result.st_size, base_mtime, base_size)
     try:
         payload = json.loads(resolved.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return cache_key, None
-    return cache_key, payload if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return cache_key, None
+    if not payload.get("habits") and not payload.get("tone_rules") and not payload.get("examples"):
+        return cache_key, None
+    return cache_key, _merge_style_profiles(base_payload, payload)
 
 
 def _get_style_index(path: Path | None) -> _StyleLibraryIndex | None:
     """按文件元信息获取或构建内存风格索引，文件未变化时直接命中缓存。"""
-    if path is None:
+    cache_key, payload = _load_profile_payload_and_key(path)
+    if cache_key is None or payload is None:
         return None
-    try:
-        resolved = path.expanduser()
-        stat_result = resolved.stat()
-    except OSError:
-        return None
-    if not resolved.is_file():
-        return None
-    cache_key = (str(resolved), stat_result.st_mtime_ns, stat_result.st_size)
     cached = _INDEX_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    _, payload = _load_profile_payload_and_key(resolved)
-    if payload is None:
-        return None
     index = _build_index_from_dict(payload)
     if len(_INDEX_CACHE) > 32:
         _INDEX_CACHE.clear()
@@ -271,26 +345,16 @@ def _render_profile_dict(data: dict[str, Any]) -> str:
 
 
 def render_owner_style_profile_section(path: Path | None) -> str:
-    """读取本机口吻档案并渲染为可附加到系统提示词末尾的静态参考段。
+    """读取并融合通用底座与本机口吻档案，渲染为附加到系统提示词末尾的静态参考段。
 
     当路径未设置、文件不存在、JSON 非法或缺少有效内容时返回空串，确保运行时安全降级。
     """
-    if path is None:
+    cache_key, payload = _load_profile_payload_and_key(path)
+    if cache_key is None or payload is None:
         return ""
-    try:
-        resolved = path.expanduser()
-        stat_result = resolved.stat()
-    except OSError:
-        return ""
-    if not resolved.is_file():
-        return ""
-    cache_key = (str(resolved), stat_result.st_mtime_ns, stat_result.st_size)
     cached = _RENDER_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    _, payload = _load_profile_payload_and_key(resolved)
-    if payload is None:
-        return ""
     rendered = _render_profile_dict(payload)
     if len(_RENDER_CACHE) > 32:
         _RENDER_CACHE.clear()
@@ -350,6 +414,7 @@ def owner_system_prompt(prompt_path: Path, profile_path: Path | None) -> str:
 
 
 __all__ = [
+    "DEFAULT_OWNER_STYLE_PROFILE_PATH",
     "OWNER_STYLE_PROFILE_ENV_VAR",
     "owner_system_prompt",
     "render_owner_style_profile_section",

@@ -498,7 +498,7 @@ def assemble_live_runtime(
         context_summary_preemptive_ratio=env_float("MAHJONG_CONTEXT_SUMMARY_PREEMPTIVE_RATIO", 0.85),
         customer_visible_text_generation_enabled=env_bool("MAHJONG_TEXT_GENERATION_ENABLED", True),
         customer_visible_text_generation_client=text_generation_client,
-        owner_style_profile_path=resolve_owner_style_profile_path(),
+        owner_style_profile_path=resolve_owner_style_profile_path(fallback_to_default=True),
         reply_self_review_enabled=env_bool("MAHJONG_AGENT_REPLY_SELF_REVIEW_ENABLED", True),
         reply_self_review_client=reply_review_client,
         reply_self_review_timeout_seconds=reply_review_timeout_seconds(),
