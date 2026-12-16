@@ -11,6 +11,7 @@ from mahjong_agent_runtime import AgentRuntime, InMemoryTraceRecorder, StaticAge
 from mahjong_agent_runtime.domains.context_builders.sticker_rag import (
     StickerCooldownTracker,
     retrieve_sticker_candidates,
+    roll_sticker_send_dice,
     validate_selected_sticker,
 )
 from mahjong_agent_runtime.stores.memory import InMemoryAgentStore
@@ -98,6 +99,7 @@ def test_handle_wechaty_casual_chat_persists_validated_sticker_metadata(monkeypa
     monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_CHAT_REPLY_ENABLED", "true")
     monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_STICKER_RAG_ENABLED", "true")
     monkeypatch.setenv("MAHJONG_WECHAT_STICKER_INDEX_DB_PATH", str(db_path))
+    monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_STICKER_DICE_MIN", "1")
     monkeypatch.setattr(app, "CASUAL_STICKER_COOLDOWN", StickerCooldownTracker(min_turns=2, min_seconds=60.0))
 
     client = StaticAgentClient(
@@ -197,3 +199,11 @@ def test_inbound_sticker_vision_caches_by_content_md5(monkeypatch, tmp_path: Pat
     assert r2["status"] == "recognized" and r2.get("cache_hit") is True
     assert r2["description"] == r1["description"]
     assert len(calls) == 1
+
+
+def test_sticker_dice_gate_respects_threshold() -> None:
+    """掷骰子点数大于 3（>=4）放行，小于等于 3 跳过。"""
+    assert roll_sticker_send_dice(min_roll=4, randint_fn=lambda a, b: 4) == (True, 4)
+    assert roll_sticker_send_dice(min_roll=4, randint_fn=lambda a, b: 6) == (True, 6)
+    assert roll_sticker_send_dice(min_roll=4, randint_fn=lambda a, b: 3) == (False, 3)
+    assert roll_sticker_send_dice(min_roll=4, randint_fn=lambda a, b: 1) == (False, 1)

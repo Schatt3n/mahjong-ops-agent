@@ -12,13 +12,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import re
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .owner_style_profile import _extract_terms
 
@@ -231,11 +232,24 @@ def validate_selected_sticker(
     return cleaned if cleaned in allowed else ""
 
 
+def roll_sticker_send_dice(
+    *,
+    min_roll: int = 4,
+    sides: int = 6,
+    randint_fn: Callable[[int, int], int] = random.randint,
+) -> tuple[bool, int]:
+    """在已有合法候选且模型选中表情后掷骰子决定是否发送（默认 1~6 点，>3 即 >=4 发）。"""
+    sides_value = max(1, int(sides))
+    roll = int(randint_fn(1, sides_value))
+    return roll >= int(min_roll), roll
+
+
 __all__ = [
     "DEFAULT_STICKER_INDEX_DB_PATH",
     "STICKER_INDEX_DB_ENV_VAR",
     "StickerCooldownTracker",
     "resolve_sticker_index_db_path",
     "retrieve_sticker_candidates",
+    "roll_sticker_send_dice",
     "validate_selected_sticker",
 ]

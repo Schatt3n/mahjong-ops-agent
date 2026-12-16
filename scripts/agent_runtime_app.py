@@ -98,6 +98,7 @@ from mahjong_agent_runtime.domains.context_builders.sticker_rag import (  # noqa
     StickerCooldownTracker,
     resolve_sticker_index_db_path,
     retrieve_sticker_candidates,
+    roll_sticker_send_dice,
     validate_selected_sticker,
 )
 from mahjong_agent_runtime.llm import (  # noqa: E402
@@ -3149,6 +3150,21 @@ def handle_wechaty_casual_chat(
                 reply_payload.get("sticker_id"),
                 sticker_candidates,
             )
+            dice_roll: int | None = None
+            if selected_sticker_id:
+                dice_min = env_int("MAHJONG_WECHATY_CASUAL_STICKER_DICE_MIN", 4)
+                dice_passed, dice_roll = roll_sticker_send_dice(min_roll=dice_min)
+                if not dice_passed:
+                    runtime.trace_recorder.record(
+                        trace_id,
+                        "casual_chat_sticker_dice_skipped",
+                        {
+                            "sticker_id": selected_sticker_id,
+                            "dice_roll": dice_roll,
+                            "dice_min": dice_min,
+                        },
+                    )
+                    selected_sticker_id = ""
             reply_meta = {
                 "delivery_status": "pending_operator_send",
                 "message_type": "casual_chat",
@@ -3159,7 +3175,11 @@ def handle_wechaty_casual_chat(
                 runtime.trace_recorder.record(
                     trace_id,
                     "casual_chat_sticker_selected",
-                    {"sticker_id": selected_sticker_id, "candidate_count": len(sticker_candidates)},
+                    {
+                        "sticker_id": selected_sticker_id,
+                        "candidate_count": len(sticker_candidates),
+                        "dice_roll": dice_roll,
+                    },
                 )
             final_reply = _append_current_casual_reply(
                 runtime, message,
