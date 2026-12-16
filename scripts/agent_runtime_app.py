@@ -94,6 +94,12 @@ from mahjong_agent_runtime.domains.context_builders.owner_style_profile import (
     resolve_owner_style_profile_path,
     retrieve_owner_style_examples,
 )
+from mahjong_agent_runtime.domains.context_builders.sticker_rag import (  # noqa: E402
+    StickerCooldownTracker,
+    resolve_sticker_index_db_path,
+    retrieve_sticker_candidates,
+    validate_selected_sticker,
+)
 from mahjong_agent_runtime.llm import (  # noqa: E402
     auxiliary_api_key, auxiliary_api_protocol, auxiliary_response_format, completion_diagnostics, default_base_url,
     is_completion_transport_timeout, llm_conversation_scope,
@@ -212,6 +218,10 @@ WECHATY_INPUT_GATE_PROMPT_PATH = (
 )
 WECHATY_CASUAL_CHAT_PROMPT_PATH = (
     SRC / "mahjong_agent_runtime" / "prompts" / "wechaty_casual_chat_reply.md"
+)
+CASUAL_STICKER_COOLDOWN = StickerCooldownTracker(
+    min_turns=int(os.getenv("MAHJONG_WECHATY_CASUAL_STICKER_COOLDOWN_TURNS", "4") or "4"),
+    min_seconds=float(os.getenv("MAHJONG_WECHATY_CASUAL_STICKER_COOLDOWN_SECONDS", "600.0") or "600.0"),
 )
 DEFAULT_WECHATY_AGENT_WHITELIST: set[str] = set()
 WECHAT_DISPLAY_QUOTE_PATTERN = re.compile(
@@ -1183,6 +1193,60 @@ def _confirm_delivered_private_game_offer(
     return None
 
 
+def _deliver_casual_sticker_if_selected(
+    runtime: AgentRuntime,
+    *,
+    conversation_id: str,
+    recipient_id: str,
+    trace_id: str,
+    raw_payload: dict[str, Any],
+) -> None:
+    """在私聊文字回复确认送达后，受控补发经 Sticker RAG 与冷却校验的收藏表情。"""
+    if not recipient_id or not env_bool("MAHJONG_WECHATY_CASUAL_STICKER_RAG_ENABLED", True):
+        return
+    sticker_id = ""
+    for turn in reversed(runtime.store.recent_turns(conversation_id, limit=20)):
+        if turn.role == ConversationRole.ASSISTANT and turn.trace_id == trace_id:
+            candidate = turn.metadata.get("sticker_id")
+            if isinstance(candidate, str) and candidate.strip():
+                sticker_id = candidate.strip()
+            break
+    if not sticker_id or not CASUAL_STICKER_COOLDOWN.can_send(conversation_id):
+        return
+    binding = {key: raw_payload.get(key) for key in BRIDGE_BINDING_FIELDS if raw_payload.get(key)}
+    primary = os.getenv("MAHJONG_AGENT_WECHAT_ACCOUNT", "").strip()
+    try:
+        resp, status = wechat_console_bridge(
+            "/send-sticker",
+            payload={
+                "to": recipient_id,
+                "target_type": "direct",
+                "exact_target": True,
+                "source_trace_id": f"{trace_id}:sticker",
+                "sticker_id": sticker_id,
+                **binding,
+                **({"agent_wechat_primary_account": primary} if binding and primary else {}),
+            },
+            timeout_seconds=15.0,
+        )
+        ok = status == 200 and resp.get("ok") is True and not resp.get("suppressed")
+        if ok:
+            CASUAL_STICKER_COOLDOWN.mark_sent(conversation_id)
+        runtime.trace_recorder.record(
+            trace_id,
+            "agent_wechat_casual_sticker_delivered",
+            {"sticker_id": sticker_id, "ok": ok, "status": status},
+            level="INFO" if ok else "WARN",
+        )
+    except Exception as exc:
+        runtime.trace_recorder.record(
+            trace_id,
+            "agent_wechat_casual_sticker_failed",
+            {"sticker_id": sticker_id, "error_type": type(exc).__name__, "error": str(exc)},
+            level="WARN",
+        )
+
+
 def deliver_queued_channel_reply(runtime: AgentRuntime, observation: dict) -> None:
     """调用适配器既有外发审查边界；响应丢失后用同一源消息重试交接。"""
     evidence = observation["payload"]
@@ -1242,6 +1306,14 @@ def deliver_queued_channel_reply(runtime: AgentRuntime, observation: dict) -> No
             has_platform_receipt=bool(state == "accepted" and receipt.get("message_id") and submitted_text),
         ) is False:
             runtime.store.mark_assistant_reply_delivered(conversation_id, trace_id=trace_id)
+        if state == "accepted" and not observation["is_room"]:
+            _deliver_casual_sticker_if_selected(
+                runtime,
+                conversation_id=conversation_id,
+                recipient_id=str(observation.get("sender_id") or "").strip(),
+                trace_id=trace_id,
+                raw_payload=evidence.get("raw_payload") if isinstance(evidence.get("raw_payload"), dict) else {},
+            )
     runtime.trace_recorder.record(observation["trace_id"], "agent_wechat_ingress_reply_completed", {
         "delivery_state": state,
         **rejection,
@@ -2709,11 +2781,14 @@ def parse_wechaty_casual_chat_response(raw_response: str) -> tuple[dict, list[st
         errors.append("should_reply=true requires non-empty reply_to_user")
     if not payload.get("should_reply") and str(payload.get("reply_to_user") or "").strip():
         errors.append("should_reply=false requires empty reply_to_user")
+    raw_sticker_id = payload.get("sticker_id")
+    sticker_id = str(raw_sticker_id).strip() if isinstance(raw_sticker_id, str) else ""
     return {
         "should_reply": bool(payload.get("should_reply")),
         "reply_to_user": str(payload.get("reply_to_user") or "").strip(),
         "reasoning_summary": str(payload.get("reasoning_summary") or ""),
         "needs_human": bool(payload.get("needs_human")),
+        "sticker_id": sticker_id,
     }, errors
 
 
@@ -2822,6 +2897,22 @@ def handle_wechaty_casual_chat(
         )
         if style_refs:
             context_payload["owner_style_references"] = style_refs
+        is_private_casual = not bool((message.metadata or {}).get("is_room")) and not message.conversation_id.startswith(
+            ("group:", "wechaty:room:")
+        )
+        sticker_candidates: list[dict[str, Any]] = []
+        if (
+            is_private_casual
+            and env_bool("MAHJONG_WECHATY_CASUAL_STICKER_RAG_ENABLED", True)
+            and CASUAL_STICKER_COOLDOWN.can_send(message.conversation_id)
+        ):
+            sticker_candidates = retrieve_sticker_candidates(
+                resolve_sticker_index_db_path(),
+                str(message.text or ""),
+                top_k=3,
+            )
+            if sticker_candidates:
+                context_payload["sticker_candidates"] = sticker_candidates
         prompt = owner_system_prompt(WECHATY_CASUAL_CHAT_PROMPT_PATH, runtime.owner_style_profile_path)
         messages = [
             {"role": "system", "content": prompt},
@@ -3054,17 +3145,30 @@ def handle_wechaty_casual_chat(
         elif bool(review_result.result.get("approved")) and review_result.error is None:
             final_reply = reply_payload["reply_to_user"]
             action.reply_to_user = final_reply
+            selected_sticker_id = validate_selected_sticker(
+                reply_payload.get("sticker_id"),
+                sticker_candidates,
+            )
+            reply_meta = {
+                "delivery_status": "pending_operator_send",
+                "message_type": "casual_chat",
+                "input_gate_category": str(gate_decision.get("category") or ""),
+                **({"sticker_id": selected_sticker_id} if selected_sticker_id else {}),
+            }
+            if selected_sticker_id:
+                runtime.trace_recorder.record(
+                    trace_id,
+                    "casual_chat_sticker_selected",
+                    {"sticker_id": selected_sticker_id, "candidate_count": len(sticker_candidates)},
+                )
             final_reply = _append_current_casual_reply(
                 runtime, message,
                 final_reply,
                 trace_id,
-                metadata={
-                    "delivery_status": "pending_operator_send",
-                    "message_type": "casual_chat",
-                    "input_gate_category": str(gate_decision.get("category") or ""),
-                },
+                metadata=reply_meta,
                 source_version=source_version,
             )
+            CASUAL_STICKER_COOLDOWN.record_turn(message.conversation_id)
             action.reply_to_user = final_reply
             runtime.trace_recorder.record(
                 trace_id,

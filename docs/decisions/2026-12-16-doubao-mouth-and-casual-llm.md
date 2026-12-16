@@ -12,3 +12,7 @@
 3. **本地风格样本库动态召回（Style RAG）**：
    - `owner_style_profile.py` 的静态 `system` 段仅放 `habits`、`tone_rules` 与最多 4 条底色样例，保持字节级稳定以 100% 复用 Prompt Cache；
    - 新增 `retrieve_owner_style_examples(...)` 支持数百条本地私有样本按本轮顾客来话毫秒级动态召回 Top-4，分别注入主业务 `payload["owner_style_references"]` 与闲聊 `context_payload["owner_style_references"]`，并附带明确契约（仅学口吻与节奏，绝不抄袭样例事实）。
+4. **私聊闲聊表情包动态召回（Sticker RAG，Issue #22 第一阶段）**：
+   - 新增 `sticker_rag.py` 从本机只读 `data/agent_runtime.stickers.sqlite3`（`wechat_sticker_index` 启用项）按当前来话毫秒级动态召回 Top-3 候选表情注入闲聊动态上下文（绝不进入 `system` 前缀缓存）；
+   - 模型在闲聊 JSON 中可选附带 `sticker_id`（宁缺毋滥，严肃/退单/无合适候选填 `null`）；
+   - 后端确定性硬闸门：文字回复须先经独立审查 `approved=True` 且未改写、校验 `sticker_id` 必须命中本轮候选白名单、且通过会话轮次+时间双重冷却（默认 4 轮 + 600s）后，才在文字回复确认 `accepted` 送达后通过既有受控 `/send-sticker` 通道补发，失败记 WARN trace 不阻塞主文字回复。

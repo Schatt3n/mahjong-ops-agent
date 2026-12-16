@@ -1,0 +1,241 @@
+"""微信私聊闲聊场景的表情包动态召回（Sticker RAG）与冷却频控。
+
+职责边界：
+- 数据源为本机只读 SQLite 索引（``wechat_sticker_index``），按文件元信息缓存索引；
+- 每轮按当前来话毫秒级召回最贴合的 Top-K 候选表情注入动态消息，不污染系统前缀缓存；
+- 仅返回实际命中语境的候选（无命中返回空列表），绝不硬塞无关表情；
+- 后端确定性校验白名单归属、会话冷却轮数与冷却时间，防止模型幻觉编造 ID 或刷屏。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .owner_style_profile import _extract_terms
+
+STICKER_INDEX_DB_ENV_VAR = "MAHJONG_WECHAT_STICKER_INDEX_DB_PATH"
+DEFAULT_STICKER_INDEX_DB_PATH = Path("data/agent_runtime.stickers.sqlite3")
+_STICKER_ID_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
+_DEFAULT_TOP_K = 3
+_MIN_SCORE_THRESHOLD = 1.6
+
+
+@dataclass(slots=True, frozen=True)
+class _IndexedSticker:
+    """单条已启用并完成词项切分的收藏表情语用记录。"""
+
+    sticker_id: str
+    meaning: str
+    suitable_contexts: tuple[str, ...]
+    avoid_contexts: tuple[str, ...]
+    weighted_terms: dict[str, float]
+
+    def to_candidate_dict(self) -> dict[str, Any]:
+        """投影为注入当前轮动态上下文的紧凑候选结构，控制额外 token 开销。"""
+        return {
+            "sticker_id": self.sticker_id,
+            "meaning": self.meaning,
+            "avoid": list(self.avoid_contexts[:2]),
+        }
+
+
+@dataclass(slots=True)
+class _StickerLibraryIndex:
+    """按文件版本缓存的表情包内存检索索引与 IDF 表。"""
+
+    stickers: tuple[_IndexedSticker, ...]
+    idf: dict[str, float]
+
+
+_INDEX_CACHE: dict[tuple[str, int, int], _StickerLibraryIndex] = {}
+
+
+def resolve_sticker_index_db_path(env_value: str | None = None) -> Path | None:
+    """解析本机表情包语用索引 SQLite 路径；默认指向 ``data/agent_runtime.stickers.sqlite3``。"""
+    raw = os.getenv(STICKER_INDEX_DB_ENV_VAR, "") if env_value is None else env_value
+    cleaned = str(raw or "").strip()
+    target = Path(cleaned).expanduser() if cleaned else DEFAULT_STICKER_INDEX_DB_PATH
+    return target if target.is_file() else None
+
+
+def _parse_json_str_list(raw: Any, *, limit: int = 6) -> tuple[str, ...]:
+    """安全解析 SQLite 中以 JSON 数组存放的适用/禁忌场景列表。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    items = [" ".join(str(x).strip().split())[:120] for x in parsed if isinstance(x, str) and x.strip()]
+    return tuple(items[:limit])
+
+
+def _load_sticker_index(db_path: Path | None) -> _StickerLibraryIndex | None:
+    """按文件元信息加载并缓存启用中的表情包语用索引，数据库异常时安全降级为 ``None``。"""
+    if db_path is None:
+        return None
+    try:
+        resolved = db_path.expanduser()
+        stat_result = resolved.stat()
+    except OSError:
+        return None
+    if not resolved.is_file():
+        return None
+    cache_key = (str(resolved), stat_result.st_mtime_ns, stat_result.st_size)
+    cached = _INDEX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    rows: list[tuple[Any, ...]] = []
+    try:
+        with sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, timeout=2.0) as conn:
+            rows = conn.execute(
+                "SELECT sticker_id, meaning, suitable_contexts, avoid_contexts "
+                "FROM wechat_sticker_index WHERE enabled = 1"
+            ).fetchall()
+    except sqlite3.Error:
+        return None
+
+    indexed: list[_IndexedSticker] = []
+    doc_freq: dict[str, int] = {}
+    for sticker_id, meaning, suitable_raw, avoid_raw in rows:
+        sid = str(sticker_id or "").strip()
+        meaning_text = " ".join(str(meaning or "").strip().split())[:200]
+        if not sid or not _STICKER_ID_RE.fullmatch(sid) or not meaning_text:
+            continue
+        suitable = _parse_json_str_list(suitable_raw)
+        avoid = _parse_json_str_list(avoid_raw)
+
+        # 适用场景权重高于纯画面释义，让情绪和关系语境更容易精准命中。
+        weighted: dict[str, float] = {}
+        for field_text, weight in ((" ".join(suitable), 3.0), (meaning_text, 2.0)):
+            for term in _extract_terms(field_text):
+                if weight > weighted.get(term, 0.0):
+                    weighted[term] = weight
+        for term in weighted:
+            doc_freq[term] = doc_freq.get(term, 0) + 1
+        indexed.append(
+            _IndexedSticker(
+                sticker_id=sid,
+                meaning=meaning_text,
+                suitable_contexts=suitable,
+                avoid_contexts=avoid,
+                weighted_terms=weighted,
+            )
+        )
+
+    total = max(1, len(indexed))
+    idf = {term: math.log((total + 1.0) / (freq + 0.5)) + 1.0 for term, freq in doc_freq.items()}
+    index = _StickerLibraryIndex(stickers=tuple(indexed), idf=idf)
+    if len(_INDEX_CACHE) > 16:
+        _INDEX_CACHE.clear()
+    _INDEX_CACHE[cache_key] = index
+    return index
+
+
+def retrieve_sticker_candidates(
+    db_path: Path | None,
+    query: str,
+    *,
+    top_k: int = _DEFAULT_TOP_K,
+    min_score: float = _MIN_SCORE_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """按当前来话动态召回最契合的 Top-K 收藏表情候选；无明显语境命中时返回空列表。"""
+    if db_path is None or top_k <= 0:
+        return []
+    index = _load_sticker_index(db_path)
+    if index is None or not index.stickers:
+        return []
+    query_terms = _extract_terms(query)
+    if not query_terms:
+        return []
+
+    scored: list[tuple[float, int, _IndexedSticker]] = []
+    for idx, sticker in enumerate(index.stickers):
+        score = 0.0
+        for term in query_terms:
+            weight = sticker.weighted_terms.get(term)
+            if weight:
+                gram_bonus = 2.2 if len(term) >= 2 else 0.5
+                score += weight * gram_bonus * index.idf.get(term, 1.0)
+        if score >= min_score:
+            norm = math.sqrt(max(6, len(sticker.weighted_terms)))
+            scored.append((score / norm, -idx, sticker))
+
+    if not scored:
+        return []
+    scored.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+    return [item.to_candidate_dict() for _, _, item in scored[:top_k]]
+
+
+class StickerCooldownTracker:
+    """按会话控制自动发表情包的冷却频率（最小轮数 + 最小时间间隔），防止刷屏。"""
+
+    def __init__(self, *, min_turns: int = 4, min_seconds: float = 600.0) -> None:
+        self.min_turns = max(0, int(min_turns))
+        self.min_seconds = max(0.0, float(min_seconds))
+        self._lock = threading.Lock()
+        self._turns_since_sent: dict[str, int] = {}
+        self._last_sent_at: dict[str, float] = {}
+
+    def record_turn(self, conversation_id: str) -> None:
+        """记录该会话完成一轮闲聊，推进轮次冷却计数。"""
+        with self._lock:
+            if conversation_id in self._turns_since_sent:
+                self._turns_since_sent[conversation_id] += 1
+
+    def can_send(self, conversation_id: str, *, now_ts: float | None = None) -> bool:
+        """判断当前会话是否已过轮次与时间双重冷却，允许附带表情包。"""
+        now_value = time.monotonic() if now_ts is None else float(now_ts)
+        with self._lock:
+            last_ts = self._last_sent_at.get(conversation_id)
+            if last_ts is None:
+                return True
+            turns = self._turns_since_sent.get(conversation_id, 0)
+            if turns < self.min_turns:
+                return False
+            if (now_value - last_ts) < self.min_seconds:
+                return False
+            return True
+
+    def mark_sent(self, conversation_id: str, *, now_ts: float | None = None) -> None:
+        """在表情包实际发出后重置该会话的冷却计数与时间戳。"""
+        now_value = time.monotonic() if now_ts is None else float(now_ts)
+        with self._lock:
+            self._turns_since_sent[conversation_id] = 0
+            self._last_sent_at[conversation_id] = now_value
+
+
+def validate_selected_sticker(
+    selected_id: Any,
+    candidates: list[dict[str, Any]],
+) -> str:
+    """校验模型选出的 sticker_id 确实命中本轮候选白名单；不合法或未选返回空串。"""
+    if not isinstance(selected_id, str):
+        return ""
+    cleaned = selected_id.strip()
+    if not cleaned or not _STICKER_ID_RE.fullmatch(cleaned):
+        return ""
+    allowed = {str(item.get("sticker_id") or "").strip() for item in candidates if isinstance(item, dict)}
+    return cleaned if cleaned in allowed else ""
+
+
+__all__ = [
+    "DEFAULT_STICKER_INDEX_DB_PATH",
+    "STICKER_INDEX_DB_ENV_VAR",
+    "StickerCooldownTracker",
+    "resolve_sticker_index_db_path",
+    "retrieve_sticker_candidates",
+    "validate_selected_sticker",
+]
