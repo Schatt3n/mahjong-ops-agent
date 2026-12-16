@@ -15,6 +15,9 @@
 风格反例参考（不把样例措辞设为唯一答案）：不要回：“打牌直接说就行。七点三缺一，打吗？”；不要回：“这个先不聊，打牌你直接说就行。”
 
 只输出 JSON object（先在 `reasoning_summary` 一句话想清立场，再写极简 `reply_to_user`）：
-- 正常回复：`{"should_reply": true, "reasoning_summary": "...", "reply_to_user": "极简真人短句", "needs_human": false}`（若本轮动态消息带有 `sticker_candidates` 且情绪高度契合，可额外附带 `"sticker_id": "<候选id>"`；宁缺毋滥，严肃、退单、不熟或无合适候选时不带或填 `null`）
+- 正常回复：`{"should_reply": true, "reasoning_summary": "...", "reply_to_user": "极简真人短句", "needs_human": false}`，另有三个按需可选字段：
+  - `reply_bubbles`：仅私聊确需分 2~3 条独立短微信连发时填数组（如 `["第一句", "第二句"]`），单句回复省略；
+  - `quote_ref`：仅私聊在对方连发多条不同话题只回某一句、或隔轮回头答复前文时，从 `reply_quote_candidates` 选对应 `ref`（如 `"q1"`），普通一问一答省略或填 `null`；
+  - `sticker_id`：仅动态消息带有 `sticker_candidates` 且情绪高度契合时附带候选 id，宁缺毋滥，严肃/退单/不熟或无合适候选时省略或填 `null`。
 - 不回复：`{"should_reply": false, "reasoning_summary": "...", "reply_to_user": "", "needs_human": false}`
 - 涉纠纷/辱骂/资金/隐私索取需转人工：`{"should_reply": false, "reasoning_summary": "...", "reply_to_user": "", "needs_human": true}`

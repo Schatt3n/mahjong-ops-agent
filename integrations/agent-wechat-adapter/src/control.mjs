@@ -18,7 +18,11 @@ import { directAutomation, groupAutomation, groupPermissionMode, hasManualRecipi
 import { consoleConversation, consoleConversations, consoleConversationScope } from './conversation-console.mjs'
 import { recordConversationSend } from './conversation-sends.mjs'
 import { FriendRequestError, handleFriendRequests } from './friend-requests.mjs'
-import { sendRemainingPrivateBubbles, splitPrivateReplyBubbles } from './adapter.mjs'
+import {
+  resolveAutoReplyQuote,
+  resolvePrivateReplyBubbles,
+  sendRemainingPrivateBubbles,
+} from './adapter.mjs'
 
 const MAX_TEXT_LENGTH = 10_000
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -1026,33 +1030,45 @@ async function handleSend({ body, config, client, directory, switches, logger, i
     return !switches.autoSendReply
   }
   const requireManualScope = checkSwitches()
-  let quote = null
-  if (body.quote != null) {
-    if (!manual || mediaSend) throw new HttpError(400, 'quote is only supported for manual text sends')
-    const rawQuote = body.quote
-    const messageId = typeof rawQuote?.message_id === 'string' ? rawQuote.message_id.trim() : ''
-    const serverId = typeof rawQuote?.server_id === 'string' ? rawQuote.server_id.trim() : ''
-    if (!messageId || messageId.length > 512 || !/^[1-9][0-9]*$/.test(serverId)) {
-      throw new HttpError(400, 'invalid quote reference')
-    }
-    if (typeof client.getMessage === 'function') {
-      let targetMsg
-      try {
-        targetMsg = await client.getMessage(messageId, { signal: AbortSignal.timeout(3000) })
-      } catch {
-        throw new HttpError(404, 'quoted message was not found')
-      }
-      if (!targetMsg || targetMsg.threadId !== resolved.threadId || targetMsg.recall ||
-          (client.accountId && targetMsg.accountId && targetMsg.accountId !== client.accountId) ||
-          String(targetMsg.serverId || '') !== serverId) {
-        throw new HttpError(409, 'quoted message does not match target conversation')
-      }
-    }
-    quote = { messageId, serverId }
-  }
   const isPrivateAutoReply = !mediaSend && !manual && incomingReply && resolved.kind === 'direct'
     && !isChatroomId(resolved.threadId) && ['delayed_input_batch_reply', 'recovered_agent_run_reply'].includes(body.source)
-  const bubbles = isPrivateAutoReply ? splitPrivateReplyBubbles(text) : [text]
+  let quote = null
+  if (body.quote != null) {
+    if (manual && !mediaSend) {
+      const rawQuote = body.quote
+      const messageId = typeof rawQuote?.message_id === 'string' ? rawQuote.message_id.trim() : ''
+      const serverId = typeof rawQuote?.server_id === 'string' ? rawQuote.server_id.trim() : ''
+      if (!messageId || messageId.length > 512 || !/^[1-9][0-9]*$/.test(serverId)) {
+        throw new HttpError(400, 'invalid quote reference')
+      }
+      if (typeof client.getMessage === 'function') {
+        let targetMsg
+        try {
+          targetMsg = await client.getMessage(messageId, { signal: AbortSignal.timeout(3000) })
+        } catch {
+          throw new HttpError(404, 'quoted message was not found')
+        }
+        if (!targetMsg || targetMsg.threadId !== resolved.threadId || targetMsg.recall ||
+            (client.accountId && targetMsg.accountId && targetMsg.accountId !== client.accountId) ||
+            String(targetMsg.serverId || '') !== serverId) {
+          throw new HttpError(409, 'quoted message does not match target conversation')
+        }
+      }
+      quote = { messageId, serverId }
+    } else if (isPrivateAutoReply) {
+      // 私聊自动回复的引用经白名单校验；目标不存在或已撤回时优雅降级为不引用普通发送。
+      quote = await resolveAutoReplyQuote({
+        client,
+        rawQuote: body.quote,
+        threadId: resolved.threadId,
+        accountId: client.accountId,
+        logger,
+      })
+    } else {
+      throw new HttpError(400, 'quote is only supported for manual or private auto-reply text sends')
+    }
+  }
+  const bubbles = isPrivateAutoReply ? resolvePrivateReplyBubbles(text, body.reply_bubbles) : [text]
   const firstText = bubbles[0] || text
   let intent
   try {

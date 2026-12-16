@@ -395,6 +395,14 @@ def tool_result_from_payload(payload: dict[str, Any]) -> ToolResult:
 
 
 def runtime_result_from_payload(payload: dict[str, Any]) -> AgentRuntimeResult:
+    raw_bubbles = payload.get("reply_bubbles")
+    reply_bubbles = [item.strip() for item in raw_bubbles if isinstance(item, str) and item.strip()] if isinstance(raw_bubbles, list) else []
+    raw_quote = payload.get("reply_quote")
+    reply_quote = (
+        {"message_id": str(raw_quote["message_id"]), "server_id": str(raw_quote["server_id"])}
+        if isinstance(raw_quote, dict) and raw_quote.get("message_id") and raw_quote.get("server_id")
+        else None
+    )
     return AgentRuntimeResult(
         trace_id=str(payload.get("trace_id") or ""),
         conversation_id=str(payload.get("conversation_id") or ""),
@@ -411,6 +419,8 @@ def runtime_result_from_payload(payload: dict[str, Any]) -> AgentRuntimeResult:
             for item in payload.get("state_transitions") or []
             if isinstance(item, dict)
         ],
+        reply_bubbles=reply_bubbles,
+        reply_quote=reply_quote,
     )
 
 

@@ -36,6 +36,7 @@ from .message_context import (
     build_message_reference_contract,
     resolve_quoted_message_context,
 )
+from .outbound_reply_plan import build_reply_quote_candidates
 from .owner_style_profile import owner_system_prompt, retrieve_owner_style_examples
 from .relationship_context import build_relationship_context
 from .sanitization import project_verified_input_window, sanitize_current_message_for_context
@@ -376,6 +377,11 @@ class AgentContextBuilder:
             top_k=4,
             scene_hint="麻将 组局 房态" if private_visibility else "群聊",
         )
+        reply_quote_candidates, _ = (
+            build_reply_quote_candidates(self.store, message)
+            if private_visibility
+            else ([], {})
+        )
         payload = {
             "runtime": "mahjong_agent_runtime",
             "trace_id": trace_id,
@@ -419,6 +425,13 @@ class AgentContextBuilder:
             ),
             **({"owner_conversation_context": conversation.owner_conversation_context}
                if conversation.owner_conversation_context else {}),
+            **({
+                "reply_quote_candidates": reply_quote_candidates,
+                "reply_quote_contract": (
+                    "仅私聊确需指明回应某条特定消息时（如对方连发多条不同话题只回某一句、隔轮回前文）"
+                    "才填 quote_ref（值为候选 ref 如 q1）；普通紧接一问一答一律留空不引用。"
+                ),
+            } if reply_quote_candidates else {}),
             **({
                 "owner_style_references": owner_style_references,
                 "owner_style_references_contract": (

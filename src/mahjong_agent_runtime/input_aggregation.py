@@ -135,6 +135,20 @@ def aggregate_pending_input_batch(
         if len(forwarded) > 1:
             metadata[FORWARDED_SOURCE]["truncated"] = True
         metadata[FORWARDED_ONLY] = not independent_text
+    native_message_refs = []
+    for fragment in fragments:
+        frag_meta = fragment.get("metadata") if isinstance(fragment.get("metadata"), dict) else {}
+        frag_ref = frag_meta.get("native_message_ref")
+        if (
+            isinstance(frag_ref, dict)
+            and isinstance(frag_ref.get("message_id"), str)
+            and isinstance(frag_ref.get("server_id"), str)
+        ):
+            native_message_refs.append({
+                "message_id": frag_ref["message_id"],
+                "server_id": frag_ref["server_id"],
+                "text": str(fragment.get("text") or ""),
+            })
     metadata["input_window"] = {
         "batch_id": batch.batch_id,
         "batch_version": batch.version,
@@ -148,6 +162,7 @@ def aggregate_pending_input_batch(
             }
             for item in fragments
         ],
+        **({"native_message_refs": native_message_refs} if native_message_refs else {}),
         "quiet_period_elapsed": bool(quiet_period_elapsed),
         "quiet_deadline": batch.quiet_deadline.isoformat(),
         "trigger": trigger,

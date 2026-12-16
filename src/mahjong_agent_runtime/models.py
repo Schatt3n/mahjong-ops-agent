@@ -1017,6 +1017,8 @@ class AgentAction:
     objective_plan: list[dict[str, Any]] = field(default_factory=list)
     plan_revision_reason: str = ""
     reply_to_user: str = ""
+    reply_bubbles: list[str] = field(default_factory=list)
+    quote_ref: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     needs_human: bool = False
     stop_reason: dict[str, Any] = field(default_factory=dict)
@@ -1071,6 +1073,12 @@ class AgentAction:
             ],
             plan_revision_reason=str(payload.get("plan_revision_reason") or ""),
             reply_to_user=str(payload.get("reply_to_user") or ""),
+            reply_bubbles=[
+                item.strip()
+                for item in (payload.get("reply_bubbles") or [])
+                if isinstance(item, str) and item.strip()
+            ] if isinstance(payload.get("reply_bubbles"), list) else [],
+            quote_ref=str(payload.get("quote_ref") or "").strip() if isinstance(payload.get("quote_ref"), str) else "",
             response_mode=str(payload.get("response_mode") or "reply"),
             silence_reason=str(payload.get("silence_reason") or ""),
             tool_calls=calls,
@@ -1099,6 +1107,10 @@ class AgentAction:
         }
         if self.self_assessment is not None:
             payload["self_assessment"] = self.self_assessment.to_dict()
+        if self.reply_bubbles:
+            payload["reply_bubbles"] = list(self.reply_bubbles)
+        if self.quote_ref:
+            payload["quote_ref"] = self.quote_ref
         return payload
 
 
@@ -1113,10 +1125,12 @@ class AgentRuntimeResult:
     actions: list[AgentAction] = field(default_factory=list)
     tool_results: list[ToolResult] = field(default_factory=list)
     state_transitions: list[StateTransition] = field(default_factory=list)
+    reply_bubbles: list[str] = field(default_factory=list)
+    reply_quote: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """转换为只包含可序列化字段的字典表示。"""
-        return {
+        payload: dict[str, Any] = {
             "trace_id": self.trace_id,
             "conversation_id": self.conversation_id,
             "final_reply": self.final_reply,
@@ -1125,3 +1139,11 @@ class AgentRuntimeResult:
             "tool_results": [item.to_dict() for item in self.tool_results],
             "state_transitions": [item.to_dict() for item in self.state_transitions],
         }
+        if self.reply_bubbles:
+            payload["reply_bubbles"] = list(self.reply_bubbles)
+        if isinstance(self.reply_quote, dict) and self.reply_quote.get("message_id") and self.reply_quote.get("server_id"):
+            payload["reply_quote"] = {
+                "message_id": str(self.reply_quote["message_id"]),
+                "server_id": str(self.reply_quote["server_id"]),
+            }
+        return payload

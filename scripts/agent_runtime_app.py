@@ -89,6 +89,13 @@ from mahjong_agent_runtime import (  # noqa: E402
     is_background_input_dispatch,
     next_waiting_expiry_due,
 )
+from mahjong_agent_runtime.domains.context_builders.outbound_reply_plan import (  # noqa: E402
+    build_reply_quote_candidates,
+    compose_reply_text,
+    extract_native_message_ref,
+    reconcile_approved_bubbles,
+    resolve_selected_quote,
+)
 from mahjong_agent_runtime.domains.context_builders.owner_style_profile import (  # noqa: E402
     owner_system_prompt,
     resolve_owner_style_profile_path,
@@ -1169,7 +1176,17 @@ def _channel_reply_for_delivery(route_result: dict | None) -> dict:
     if isinstance(agent_result, dict):
         text = agent_result.get("final_reply")
         if isinstance(text, str) and text.strip():
-            reply["agent_result"] = {"final_reply": text}
+            projected: dict[str, Any] = {"final_reply": text}
+            raw_bubbles = agent_result.get("reply_bubbles")
+            if isinstance(raw_bubbles, list) and raw_bubbles:
+                projected["reply_bubbles"] = [item for item in raw_bubbles if isinstance(item, str) and item.strip()]
+            raw_quote = agent_result.get("reply_quote")
+            if isinstance(raw_quote, dict) and raw_quote.get("message_id") and raw_quote.get("server_id"):
+                projected["reply_quote"] = {
+                    "message_id": str(raw_quote["message_id"]),
+                    "server_id": str(raw_quote["server_id"]),
+                }
+            reply["agent_result"] = projected
     scoped = result.get("scoped_group_reply")
     if isinstance(scoped, dict) and isinstance(scoped.get("text"), str) and scoped["text"].strip():
         reply["scoped_group_reply"] = {key: scoped.get(key) for key in ("room_id", "source_message_id", "text")}
@@ -1654,9 +1671,18 @@ def build_wechaty_message_metadata(
         if channel == "agent-wechat" and not self_message and isinstance(source, dict)
         else {}
     )
+    native_msg_ref = (
+        extract_native_message_ref(
+            raw_observation,
+            fallback_message_id=str(payload.get("source_message_id") or payload.get("message_id") or ""),
+        )
+        if channel == "agent-wechat" and not self_message and not bool(payload.get("is_room"))
+        else None
+    )
     return {
         **sanitize_user_message_metadata(metadata),
         **native_reply_source,
+        **({"native_message_ref": native_msg_ref} if native_msg_ref else {}),
         "channel": channel,
         "platform_name": str(payload.get("platform_name") or channel),
         **({"agent_wechat_account": str(payload.get("agent_wechat_account") or ""),
@@ -2741,6 +2767,8 @@ def build_wechaty_casual_chat_payload(
             "field_types": {
                 "should_reply": "boolean",
                 "reply_to_user": "string; empty when should_reply=false",
+                "reply_bubbles": "optional array of 2..3 short strings; 仅私聊确需分 2~3 条独立气泡连发时填写，单句回复省略",
+                "quote_ref": "optional string|null; 仅私聊确需指明回应某条特定消息时填写 reply_quote_candidates 中的 ref（如 q1），普通一问一答省略或填 null",
                 "reasoning_summary": "string",
                 "needs_human": "boolean",
             },
@@ -2778,15 +2806,23 @@ def parse_wechaty_casual_chat_response(raw_response: str) -> tuple[dict, list[st
         errors.append("reasoning_summary must be string")
     if "needs_human" in payload and not isinstance(payload.get("needs_human"), bool):
         errors.append("needs_human must be boolean")
-    if payload.get("should_reply") and not str(payload.get("reply_to_user") or "").strip():
+    composed_reply, valid_bubbles = compose_reply_text(
+        str(payload.get("reply_to_user") or ""),
+        payload.get("reply_bubbles"),
+    )
+    if payload.get("should_reply") and not composed_reply:
         errors.append("should_reply=true requires non-empty reply_to_user")
-    if not payload.get("should_reply") and str(payload.get("reply_to_user") or "").strip():
+    if not payload.get("should_reply") and composed_reply:
         errors.append("should_reply=false requires empty reply_to_user")
     raw_sticker_id = payload.get("sticker_id")
     sticker_id = str(raw_sticker_id).strip() if isinstance(raw_sticker_id, str) else ""
+    raw_quote_ref = payload.get("quote_ref")
+    quote_ref = str(raw_quote_ref).strip() if isinstance(raw_quote_ref, str) else ""
     return {
         "should_reply": bool(payload.get("should_reply")),
-        "reply_to_user": str(payload.get("reply_to_user") or "").strip(),
+        "reply_to_user": composed_reply,
+        "reply_bubbles": valid_bubbles,
+        "quote_ref": quote_ref,
         "reasoning_summary": str(payload.get("reasoning_summary") or ""),
         "needs_human": bool(payload.get("needs_human")),
         "sticker_id": sticker_id,
@@ -2901,6 +2937,13 @@ def handle_wechaty_casual_chat(
         is_private_casual = not bool((message.metadata or {}).get("is_room")) and not message.conversation_id.startswith(
             ("group:", "wechaty:room:")
         )
+        quote_candidates, quote_ref_map = (
+            build_reply_quote_candidates(runtime.store, message)
+            if is_private_casual
+            else ([], {})
+        )
+        if quote_candidates:
+            context_payload["reply_quote_candidates"] = quote_candidates
         sticker_candidates: list[dict[str, Any]] = []
         if (
             is_private_casual
@@ -3101,6 +3144,8 @@ def handle_wechaty_casual_chat(
             objective_status="completed",
             reasoning_summary=reply_payload["reasoning_summary"],
             reply_to_user=reply_payload["reply_to_user"],
+            reply_bubbles=list(reply_payload.get("reply_bubbles") or []),
+            quote_ref=str(reply_payload.get("quote_ref") or ""),
             tool_calls=[],
             needs_human=False,
             stop_reason={
@@ -3136,6 +3181,8 @@ def handle_wechaty_casual_chat(
             tool_results.append(review_result)
             runtime.trace_recorder.record(trace_id, "tool_result", review_result.to_dict())
             runtime.store.append_tool_turn(message.conversation_id, json.dumps([review_result.to_dict()], ensure_ascii=False), trace_id)
+        approved_bubbles: list[str] = []
+        selected_quote: dict[str, str] | None = None
         if review_result is None:
             runtime.trace_recorder.record(
                 trace_id,
@@ -3146,6 +3193,16 @@ def handle_wechaty_casual_chat(
         elif bool(review_result.result.get("approved")) and review_result.error is None:
             final_reply = reply_payload["reply_to_user"]
             action.reply_to_user = final_reply
+            approved_bubbles = reconcile_approved_bubbles(
+                final_reply,
+                list(reply_payload.get("reply_bubbles") or []),
+                allow_multi_bubble=is_private_casual,
+            )
+            selected_quote = (
+                resolve_selected_quote(reply_payload.get("quote_ref"), quote_ref_map)
+                if is_private_casual
+                else None
+            )
             selected_sticker_id = validate_selected_sticker(
                 reply_payload.get("sticker_id"),
                 sticker_candidates,
@@ -3233,6 +3290,8 @@ def handle_wechaty_casual_chat(
             status="superseded" if runtime.store.conversation_version(message.conversation_id) != source_version else "completed",
             actions=actions,
             tool_results=tool_results,
+            reply_bubbles=approved_bubbles if final_reply else [],
+            reply_quote=selected_quote if final_reply else None,
         )
         runtime.store.remember_message_result(message_key, result)
         return result
@@ -6599,6 +6658,19 @@ def deliver_delayed_wechaty_reply(
                           else wechat_reply_binding(metadata))
         send_timeout = (env_float("MAHJONG_AGENT_WECHAT_DEFERRED_REPLY_TIMEOUT_SECONDS", 90.0) if is_native_adapter
                         else env_float("MAHJONG_WECHATY_OUTBOUND_TIMEOUT_SECONDS", 3.0))
+        raw_reply_bubbles = result.get("reply_bubbles")
+        reply_bubbles_payload = (
+            {"reply_bubbles": raw_reply_bubbles}
+            if is_native_adapter and isinstance(raw_reply_bubbles, list) and len(raw_reply_bubbles) >= 2
+            else {}
+        )
+        raw_reply_quote = result.get("reply_quote")
+        reply_quote_payload = (
+            {"quote": raw_reply_quote}
+            if (is_native_adapter and isinstance(raw_reply_quote, dict)
+                and raw_reply_quote.get("message_id") and raw_reply_quote.get("server_id"))
+            else {}
+        )
         runtime.trace_recorder.record(trace_id, "delayed_reply_delivery_started", delivery_evidence)
         response = request_local_json(
             "/send",
@@ -6609,6 +6681,8 @@ def deliver_delayed_wechaty_reply(
                 "source_trace_id": reply_trace_id,
                 "source_message_id": aggregate.message_id,
                 **target_binding,
+                **reply_bubbles_payload,
+                **reply_quote_payload,
                 **({"native_reply_source": native_source} if native_source is not None else {}),
                 **({"runtime_wait_origin_source": metadata.get("source_message_id")}
                     if metadata.get("_trusted_puppet_wait_reply") is True else {}),
@@ -6837,6 +6911,7 @@ def deliver_recovered_agent_result(
         )
         return
     target = str(metadata.get("reply_target_id") or message.sender_id).strip()
+    is_native_recovered = metadata.get("channel") == "agent-wechat"
     response = request_local_json(
         "/send",
         payload={
@@ -6846,8 +6921,13 @@ def deliver_recovered_agent_result(
             "source_trace_id": run_state.trace_id,
             "source_message_id": f"agent-run-recovery:{run_state.run_id}",
             **wechat_reply_binding(metadata),
+            **({"reply_bubbles": list(result.reply_bubbles)}
+               if is_native_recovered and len(result.reply_bubbles) >= 2 else {}),
+            **({"quote": dict(result.reply_quote)}
+               if is_native_recovered and isinstance(result.reply_quote, dict)
+               and result.reply_quote.get("message_id") and result.reply_quote.get("server_id") else {}),
             **({"native_reply_source": metadata["native_reply_source"]}
-                if metadata.get("channel") == "agent-wechat" and "native_reply_source" in metadata else {}),
+                if is_native_recovered and "native_reply_source" in metadata else {}),
             **({"runtime_wait_origin_source": metadata.get("source_message_id")}
                 if metadata.get("_trusted_puppet_wait_reply") is True else {}),
         },

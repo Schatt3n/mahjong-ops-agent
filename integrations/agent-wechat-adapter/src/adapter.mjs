@@ -34,6 +34,17 @@ export function extractFinalReply(result) {
   return typeof candidate === 'string' ? candidate.trim() : ''
 }
 
+/** 从 Runtime 响应提取私聊结构化出站规划（文本、可选多气泡数组与可选引用）。 */
+export function extractPrivateReplyPlan(result) {
+  const agentResult = result?.route_result?.agent_result
+  const text = typeof agentResult?.final_reply === 'string' ? agentResult.final_reply.trim() : ''
+  const replyBubbles = Array.isArray(agentResult?.reply_bubbles) ? agentResult.reply_bubbles : null
+  const replyQuote = agentResult?.reply_quote && typeof agentResult.reply_quote === 'object'
+    ? agentResult.reply_quote
+    : null
+  return { text, replyBubbles, replyQuote }
+}
+
 /** 关联经审查的同一条群消息，外发前再读授权。服务器 ID 保留原始字符串精度。 */
 async function scopedGroupReplyRequest(accountId, payload, result, policyPath, rule = null) {
   const raw = payload?.payload
@@ -112,15 +123,56 @@ export async function postAgentRaw(endpoint, token, payload, {
 }
 
 /** 通过上游事件游标跟随消息，并在 Runtime 与上游之间交接进出站请求。 */
-/** 仅在私聊明确分成 2~3 段短句（非清单）时拆成多气泡连发，其余原样单气泡发出。 */
-export function splitPrivateReplyBubbles(text) {
+/**
+ * 按结构化 ``reply_bubbles`` 数组解析私聊多气泡；未显式提供合法数组时原样单气泡发出。
+ *
+ * 仅接受 2~3 条非清单短句（每条不超过 60 字），不再靠文本中的换行符猜测拆分意图。
+ */
+export function resolvePrivateReplyBubbles(text, explicitBubbles = null) {
   const raw = String(text || '').trim()
-  if (!raw || !raw.includes('\n')) return raw ? [raw] : []
-  const lines = raw.split(/\r?\n+/).map((line) => line.trim()).filter(Boolean)
-  if (lines.length < 2 || lines.length > 3) return [raw]
-  // 结构化列表（如带编号或项目符号）保留为单条消息，避免拆散阅读结构。
-  if (lines.some((line) => /^(?:[-*•]|\d+[.、）)])/.test(line) || line.length > 60)) return [raw]
-  return lines
+  if (!raw) return []
+  if (!Array.isArray(explicitBubbles)) return [raw]
+  const cleaned = []
+  for (const item of explicitBubbles) {
+    if (typeof item !== 'string') return [raw]
+    const trimmed = item.trim()
+    if (trimmed) cleaned.push(trimmed)
+  }
+  if (cleaned.length < 2 || cleaned.length > 3) return [raw]
+  // 结构化列表（如带编号或项目符号）或单条过长文本保留单气泡，避免破坏阅读结构。
+  if (cleaned.some((line) => /^(?:[-*•]|\d+[.、）)])/.test(line) || line.length > 60)) return [raw]
+  return cleaned
+}
+
+/**
+ * 校验自动回复携带的私聊引用目标；格式不合法、跨会话或目标已撤回时静默降级为不引用。
+ */
+export async function resolveAutoReplyQuote({ client, rawQuote, threadId, accountId, logger }) {
+  if (!rawQuote || typeof rawQuote !== 'object') return null
+  const messageId = typeof rawQuote.message_id === 'string' ? rawQuote.message_id.trim() : ''
+  const serverId = typeof rawQuote.server_id === 'string' ? rawQuote.server_id.trim() : ''
+  if (!messageId || messageId.length > 512 || !/^[1-9][0-9]*$/.test(serverId)) return null
+  if (typeof client?.getMessage === 'function') {
+    let targetMsg
+    try {
+      targetMsg = await client.getMessage(messageId, { signal: AbortSignal.timeout(3000) })
+    } catch (error) {
+      logger?.warn?.(`auto-reply quote lookup failed; fallback to plain send: ${error?.message || error}`)
+      return null
+    }
+    const activeAccount = accountId || client.accountId
+    if (
+      !targetMsg
+      || targetMsg.threadId !== threadId
+      || targetMsg.recall
+      || (activeAccount && targetMsg.accountId && targetMsg.accountId !== activeAccount)
+      || String(targetMsg.serverId || '') !== serverId
+    ) {
+      logger?.warn?.(`auto-reply quote mismatch or recalled for thread=${threadId}; fallback to plain send`)
+      return null
+    }
+  }
+  return { messageId, serverId }
 }
 
 /** 在私聊多气泡连发之间等待有界间隔，模拟真人分段打字节奏。 */
@@ -456,6 +508,7 @@ export class AgentWechatAdapter {
     if (typeof threadId !== 'string' || !threadId) return null
     let request
     let scopedGroupReply
+    let privatePlan = null
     if (payload?.is_room || isChatroomId(threadId)) {
       const groupPolicy = await this.client.contactPolicy()
       const rule = groupPermissionRule(groupPolicy, threadId)
@@ -468,9 +521,9 @@ export class AgentWechatAdapter {
       )
       if (request) scopedGroupReply = { receivedAt: payload.payload.createdAt, legacy: !explicitGroupReply }
     } else {
-      const finalReply = extractFinalReply(result)
-      if (!finalReply) return null
-      request = { threadId, text: finalReply }
+      privatePlan = extractPrivateReplyPlan(result)
+      if (!privatePlan.text) return null
+      request = { threadId, text: privatePlan.text }
     }
     if (!request || !this.switches.sendChannelEnabled || !this.switches.autoSendReply) return null
     const sourceMessageId = String(payload?.source_message_id || payload?.message_id || '')
@@ -481,11 +534,23 @@ export class AgentWechatAdapter {
     try {
       const idempotencyKey = replyIdempotencyKey(sourceMessageId)
       const isPrivateText = !scopedGroupReply && !payload?.is_room && !isChatroomId(threadId)
-      const bubbles = isPrivateText ? splitPrivateReplyBubbles(request.text) : [request.text]
+      const bubbles = isPrivateText
+        ? resolvePrivateReplyBubbles(request.text, privatePlan?.replyBubbles)
+        : [request.text]
+      const quote = isPrivateText && privatePlan?.replyQuote
+        ? await resolveAutoReplyQuote({
+            client: this.client,
+            rawQuote: privatePlan.replyQuote,
+            threadId,
+            accountId: this.account?.id,
+            logger: this.logger,
+          })
+        : null
       const intent = await this.client.sendText({
         ...request,
         text: bubbles[0],
         idempotencyKey,
+        ...(quote ? { quote } : {}),
         ...(scopedGroupReply ? { scopedGroupReply, incomingReply: true } : {}),
         ...(payload.native_reply_source ? { replySource: payload.native_reply_source } : {}),
       })

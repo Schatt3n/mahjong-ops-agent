@@ -18,6 +18,12 @@ from ..customer_visible_contract import (
     CUSTOMER_EXECUTION_FAILURE_REPLY,
     customer_visible_contract_snapshot,
 )
+from ..domains.context_builders.outbound_reply_plan import (
+    build_reply_quote_candidates,
+    is_private_conversation,
+    reconcile_approved_bubbles,
+    resolve_selected_quote,
+)
 from ..hooks import HookManager
 from ..models import AgentAction, AgentRuntimeResult, ToolResult, UserMessage
 from ..progress import ProgressMonitor
@@ -357,8 +363,8 @@ class AgentLoop:
             runtime_status=runtime_status,
         )
 
-    @staticmethod
     def _result(
+        self,
         *,
         message: UserMessage,
         trace_id: str,
@@ -377,6 +383,18 @@ class AgentLoop:
             if not result.deduplicated
             for transition in result.state_transitions
         )
+        reply_bubbles: list[str] = []
+        reply_quote: dict[str, str] | None = None
+        if final_reply.strip() and actions and is_private_conversation(message):
+            last_action = actions[-1]
+            reply_bubbles = reconcile_approved_bubbles(
+                final_reply,
+                last_action.reply_bubbles,
+                allow_multi_bubble=True,
+            )
+            if last_action.quote_ref:
+                _, quote_ref_map = build_reply_quote_candidates(self.store, message)
+                reply_quote = resolve_selected_quote(last_action.quote_ref, quote_ref_map)
         return AgentRuntimeResult(
             trace_id=trace_id,
             conversation_id=message.conversation_id,
@@ -385,6 +403,8 @@ class AgentLoop:
             actions=actions,
             tool_results=tool_results,
             state_transitions=transitions,
+            reply_bubbles=reply_bubbles,
+            reply_quote=reply_quote,
         )
 
     def fresh_turn_budgets(self) -> TurnBudgets:

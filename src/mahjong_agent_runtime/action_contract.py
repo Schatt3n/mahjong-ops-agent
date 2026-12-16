@@ -12,6 +12,7 @@ import json
 from typing import Any
 
 from .customer_visible_contract import CUSTOMER_EXECUTION_FAILURE_REPLY
+from .domains.context_builders.outbound_reply_plan import compose_reply_text
 
 from .models import AgentAction, ToolResult
 
@@ -288,6 +289,20 @@ def normalize_action_contract(
                 )
             normalized_plan.append(step)
         normalized["objective_plan"] = normalized_plan
+    # 模型用 reply_bubbles 表达私聊多气泡时，同步拼合为 reply_to_user，保证审查与过滤覆盖全部内容。
+    if "reply_bubbles" in normalized and isinstance(normalized.get("reply_bubbles"), list):
+        composed_reply, valid_bubbles = compose_reply_text(
+            str(normalized.get("reply_to_user") or ""),
+            normalized.get("reply_bubbles"),
+        )
+        if valid_bubbles:
+            if normalized.get("reply_to_user") != composed_reply:
+                normalized["reply_to_user"] = composed_reply
+            normalized["reply_bubbles"] = valid_bubbles
+        else:
+            if not str(normalized.get("reply_to_user") or "").strip() and composed_reply:
+                normalized["reply_to_user"] = composed_reply
+            normalized.pop("reply_bubbles", None)
     stop_reason = normalized.get("stop_reason")
     tool_calls = normalized.get("tool_calls")
     reply = normalized.get("reply_to_user")
