@@ -27,6 +27,13 @@ from .owner_voice_harvester import (
     _is_safe_text,
     _is_writable_local_overlay,
 )
+from .proactive_outreach import (
+    OutreachBatchManager,
+    build_proactive_outreach_batch,
+    execute_outreach_batch,
+    format_outreach_batch_for_owner,
+    parse_owner_outreach_approval,
+)
 
 SELF_CHAT_ROUTER_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "owner_self_chat_router.md"
 SELF_CHAT_ACK_PREFIX = "[旁路]"
@@ -35,6 +42,7 @@ _PAUSE_AUTO_COMMANDS = frozenset({"停", "/停", "暂停", "/暂停", "暂停自
 _RESUME_AUTO_COMMANDS = frozenset({"恢复", "/恢复", "开启自动回复", "恢复自动回复", "开自动回复"})
 _EMERGENCY_STOP_COMMANDS = frozenset({"全停", "急停", "/急停", "关闭发送", "总闸关"})
 _STATUS_COMMANDS = frozenset({"状态", "/状态", "查状态", "在线状态"})
+_OUTREACH_TRIGGER_RE = re.compile(r"^(?:/?摇人|主动问打牌|主动摇人)(?:\s+(.*))?$")
 _URL_ONLY_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
 
 
@@ -113,6 +121,10 @@ def handle_owner_self_chat_command(
     set_auto_send: Callable[[bool], bool],
     set_send_channel: Callable[[bool], bool],
     get_health: Callable[[], dict[str, Any]],
+    outreach_manager: OutreachBatchManager | None = None,
+    get_allowed_recipients: Callable[[], list[dict[str, str]]] | None = None,
+    send_outreach_dm: Callable[[str, str, str], bool] | None = None,
+    outreach_delay_range: tuple[float, float] = (2.0, 4.0),
     current_time: datetime | None = None,
 ) -> SelfChatSidecarResult:
     """处理老板在微信自聊或 ``filehelper`` 发出的消息；无关内容静默忽略，执行成功后返回极简确认。"""
@@ -156,6 +168,55 @@ def handle_owner_self_chat_command(
             action="status",
             ack_text=f"{SELF_CHAT_ACK_PREFIX} 在线 | 自动回复:{auto_on} | 总闸:{send_on} | 语料:{sample_count}条",
         )
+
+    # 1.5 主动摇人触发与一键批复（仅在接入 outreach_manager 时启用）。
+    if outreach_manager is not None:
+        outreach_match = _OUTREACH_TRIGGER_RE.match(raw)
+        if outreach_match:
+            custom_hint = str(outreach_match.group(1) or "").strip()
+            recipients = get_allowed_recipients() if callable(get_allowed_recipients) else None
+            batch, reason = build_proactive_outreach_batch(
+                store=store,
+                manager=outreach_manager,
+                allowed_recipients=recipients,
+                custom_hint=custom_hint,
+                current_time=current_time,
+            )
+            if batch is None:
+                reason_zh = {
+                    "quiet_hours": "当前为深夜免打扰时段（23:00-10:00），暂不主动摇人",
+                    "no_candidates": "当前没有可发送的熟客候选名单",
+                    "all_filtered_by_safety_guards": "当前熟客均在冷却期、已在局内、避嫌或备注暂不可打",
+                }.get(reason, "暂无合适摇人候选")
+                return SelfChatSidecarResult(action="outreach_empty", ack_text=f"{SELF_CHAT_ACK_PREFIX} {reason_zh}")
+            return SelfChatSidecarResult(
+                action="outreach_proposed",
+                ack_text=format_outreach_batch_for_owner(batch),
+            )
+
+        pending_batch = outreach_manager.get_pending(current_time=current_time)
+        if pending_batch is not None:
+            approval, indices = parse_owner_outreach_approval(raw)
+            if approval == "cancel":
+                outreach_manager.set_pending(None)
+                return SelfChatSidecarResult(action="outreach_cancelled", ack_text=f"{SELF_CHAT_ACK_PREFIX} 已取消本次摇人")
+            if approval in {"send_all", "send_selected"} and callable(send_outreach_dm):
+                stats = execute_outreach_batch(
+                    batch=pending_batch,
+                    selected_indices=indices if approval == "send_selected" else None,
+                    manager=outreach_manager,
+                    send_dm=send_outreach_dm,
+                    min_delay_seconds=outreach_delay_range[0],
+                    max_delay_seconds=outreach_delay_range[1],
+                    current_time=current_time,
+                )
+                names = "、".join(stats["sent_names"])
+                ack = (
+                    f"{SELF_CHAT_ACK_PREFIX} 已主动问候 {stats['sent_count']} 人（{names}）"
+                    if stats["sent_count"]
+                    else f"{SELF_CHAT_ACK_PREFIX} 本次未能成功发送，请检查开关或白名单"
+                )
+                return SelfChatSidecarResult(action="outreach_sent", ack_text=ack)
 
     # 2. 自然语言项目旁路指令（仅在配置了 LLM 时执行）。
     if llm_client is None or len(raw) < 4:

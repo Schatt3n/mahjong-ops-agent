@@ -108,12 +108,17 @@ from mahjong_agent_runtime.domains.context_builders.sticker_rag import (  # noqa
     roll_sticker_send_dice,
     validate_selected_sticker,
 )
+from mahjong_agent_runtime.domains.group_vibe_banter import (  # noqa: E402
+    GroupVibeCooldownTracker,
+    evaluate_group_vibe_banter,
+)
 from mahjong_agent_runtime.domains.memory_consolidation import AsyncMemoryConsolidator  # noqa: E402
 from mahjong_agent_runtime.domains.owner_self_chat_sidecar import (  # noqa: E402
     handle_owner_self_chat_command,
     is_owner_self_chat_thread,
 )
 from mahjong_agent_runtime.domains.owner_voice_harvester import AsyncOwnerVoiceHarvester  # noqa: E402
+from mahjong_agent_runtime.domains.proactive_outreach import OutreachBatchManager  # noqa: E402
 from mahjong_agent_runtime.llm import (  # noqa: E402
     auxiliary_api_key, auxiliary_api_protocol, auxiliary_response_format, completion_diagnostics, default_base_url,
     is_completion_transport_timeout, llm_conversation_scope,
@@ -244,6 +249,13 @@ CUSTOMER_MEMORY_CONSOLIDATOR = AsyncMemoryConsolidator(
 OWNER_VOICE_HARVESTER = AsyncOwnerVoiceHarvester(
     min_interval_seconds=float(os.getenv("MAHJONG_OWNER_VOICE_HARVEST_MIN_INTERVAL_SECONDS", "60.0") or "60.0"),
     min_turns_between_runs=int(os.getenv("MAHJONG_OWNER_VOICE_HARVEST_MIN_TURNS", "4") or "4"),
+)
+GROUP_VIBE_COOLDOWN = GroupVibeCooldownTracker(
+    min_seconds=float(os.getenv("MAHJONG_GROUP_VIBE_COOLDOWN_SECONDS", "1200.0") or "1200.0"),
+    min_messages_between=int(os.getenv("MAHJONG_GROUP_VIBE_MIN_MESSAGES", "3") or "3"),
+)
+PROACTIVE_OUTREACH_MANAGER = OutreachBatchManager(
+    cooldown_hours=float(os.getenv("MAHJONG_PROACTIVE_OUTREACH_COOLDOWN_HOURS", "24.0") or "24.0"),
 )
 DEFAULT_WECHATY_AGENT_WHITELIST: set[str] = set()
 WECHAT_DISPLAY_QUOTE_PATTERN = re.compile(
@@ -4581,20 +4593,109 @@ def reviewed_agent_wechat_group_reply(message: UserMessage, *, runtime: AgentRun
     return text
 
 
+def _reviewed_group_vibe_banter_reply(
+    payload: dict,
+    message: UserMessage,
+    *,
+    runtime: AgentRuntime,
+    trace_id: str,
+    room_id: str,
+) -> str:
+    """在托管群非组局闲聊时受控评估 1 句活人暖场接梗；只用公开群消息并须过公开审查。"""
+    if not env_bool("MAHJONG_GROUP_VIBE_BANTER_ENABLED", False):
+        return ""
+    GROUP_VIBE_COOLDOWN.record_group_message(room_id)
+    if not GROUP_VIBE_COOLDOWN.can_banter(room_id):
+        return ""
+    recent_public: list[dict[str, str]] = []
+    for turn in runtime.store.recent_turns(message.conversation_id, limit=10):
+        content = str(getattr(turn, "content", "") or "").strip()
+        if not content:
+            continue
+        sender = "店长" if turn.role == ConversationRole.ASSISTANT else "群友"
+        recent_public.append({"sender": sender, "text": content})
+    board_state = runtime.store.get_group_board_state(room_id) if hasattr(runtime.store, "get_group_board_state") else None
+    board_summary = str(getattr(board_state, "rendered_text", "") or "")
+    try:
+        with llm_conversation_scope(f"group-vibe:{room_id}"):
+            outcome = evaluate_group_vibe_banter(
+                llm_client=runtime.llm_client,
+                room_id=room_id,
+                current_text=message.text,
+                recent_public_messages=recent_public,
+                board_summary=board_summary,
+                cooldown=GROUP_VIBE_COOLDOWN,
+                trace_id=trace_id,
+            )
+    except Exception as exc:
+        runtime.trace_recorder.record(trace_id, "group_vibe_banter_failed", {"error": str(exc)}, level="WARN")
+        return ""
+    if not outcome.get("should_reply") or not outcome.get("reply_to_user"):
+        return ""
+    text = str(outcome["reply_to_user"]).strip()
+    public_message = UserMessage(
+        conversation_id=message.conversation_id,
+        sender_id="group_participant",
+        sender_name="群成员",
+        text=message.text,
+        message_id=message.message_id,
+    )
+    action = AgentAction(
+        goal="在托管群轻松接一句活跃气氛",
+        objective_status="completed",
+        reasoning_summary=str(outcome.get("reasoning_summary") or ""),
+        reply_to_user=text,
+        tool_calls=[],
+        needs_human=False,
+        stop_reason={"can_stop": True, "why": "单句群聊暖场等待公开内容审查。", "pending_work": [], "depends_on_tool_results": False},
+    )
+    review = runtime.action_processor.review_customer_visible_content(
+        message=public_message,
+        trace_id=trace_id,
+        action=action,
+        review_items=[{"item_id": "group.vibe", "source": "scoped_group_reply", "text": text, "recipient_id": message.conversation_id, "recipient_name": ""}],
+        context_payload={
+            "current_message": message.text,
+            "public_group": True,
+            "verified_business_actions": [],
+            "reply_scope": "仅可一句轻松暖场接梗，严禁暴露私聊、隐私或承诺优惠/席位。",
+        },
+        turn_budget=TokenBudget(
+            max_tokens_per_call=runtime.token_budget.max_tokens_per_call,
+            max_calls_per_turn=runtime.review_token_budget.max_calls_per_turn,
+        ),
+        review_scope="group_auto_reply",
+    )
+    if review is None or review.error is not None or not review.result.get("approved") or review.result.get("needs_human"):
+        return ""
+    if customer_visible_text_contract_violations(text):
+        return ""
+    GROUP_VIBE_COOLDOWN.mark_sent(room_id)
+    runtime.trace_recorder.record(trace_id, "group_vibe_banter_approved", {"room_id": room_id, "reply": text})
+    return text
+
+
 def build_agent_wechat_scoped_group_reply(payload: dict, message: UserMessage, *,
                                         runtime: AgentRuntime, trace_id: str) -> tuple[dict, dict]:
     """为已授权的这条群消息生成独立回执，只携带公开审查通过的话术。"""
     topic_context = agent_wechat_group_reply_topic(payload, message, runtime=runtime, trace_id=trace_id)
     intent = topic_context.get("intent")
     decision = {"category": intent or "uncertain", "source": "group_topic"}
+    room_id = _wechaty_room_identity(payload)[0]
     # 公开话术只确认或澄清，不能把托管任务的私聊和工具结果加入群回复。
     if intent not in AGENT_WECHAT_GROUP_BUSINESS_INTENTS:
+        banter = _reviewed_group_vibe_banter_reply(payload, message, runtime=runtime, trace_id=trace_id, room_id=room_id)
+        if banter:
+            return {"room_id": room_id, "source_message_id": payload["source_message_id"], "text": banter}, {
+                "category": "group_vibe_banter",
+                "source": "group_vibe_banter",
+            }
         runtime.trace_recorder.record(trace_id, "agent_wechat_group_reply_skipped", {
             "intent": intent, "reason": "no_business_intent" if intent else "topic_classification_failed",
         })
         return {}, decision
     text = reviewed_agent_wechat_group_reply(message, runtime=runtime, trace_id=trace_id, topic_context=topic_context)
-    return ({"room_id": _wechaty_room_identity(payload)[0],
+    return ({"room_id": room_id,
              "source_message_id": payload["source_message_id"], "text": text} if text else {}), decision
 
 
@@ -4701,6 +4802,40 @@ def _dispatch_owner_self_chat_sidecar(
                 except Exception:
                     return {}
 
+            def _get_allowed_recipients() -> list[dict[str, str]]:
+                try:
+                    policy = request_local_json("/contact-policy", timeout_seconds=3.0)
+                    out: list[dict[str, str]] = []
+                    for entry in (policy.get("recipients") or []):
+                        if isinstance(entry, dict):
+                            cid = str(entry.get("id") or entry.get("thread_id") or "").strip()
+                            name = str(entry.get("displayName") or entry.get("name") or cid).strip()
+                            if cid and not cid.endswith("@chatroom"):
+                                out.append({"customer_id": cid, "display_name": name})
+                        elif isinstance(entry, str) and entry.strip() and not entry.endswith("@chatroom"):
+                            out.append({"customer_id": entry.strip(), "display_name": entry.strip()})
+                    return out
+                except Exception:
+                    return []
+
+            def _send_outreach_dm(customer_id: str, msg_text: str, idem_key: str) -> bool:
+                try:
+                    resp = request_local_json(
+                        "/send",
+                        payload={
+                            "to": customer_id,
+                            "target_type": "contact",
+                            "exact_target": True,
+                            "text": msg_text,
+                            "source": "human_approved_invite",
+                            "source_trace_id": f"{trace_id}:{idem_key}",
+                        },
+                        timeout_seconds=12.0,
+                    )
+                    return bool(resp.get("ok"))
+                except Exception:
+                    return False
+
             llm = runtime.llm_client if isinstance(runtime.llm_client, OpenAICompatibleAgentClient) else None
             outcome = handle_owner_self_chat_command(
                 text=text,
@@ -4711,6 +4846,9 @@ def _dispatch_owner_self_chat_sidecar(
                 set_auto_send=lambda en: _set_switch("/auto-send", en),
                 set_send_channel=lambda en: _set_switch("/send-channel", en),
                 get_health=_get_health,
+                outreach_manager=PROACTIVE_OUTREACH_MANAGER,
+                get_allowed_recipients=_get_allowed_recipients,
+                send_outreach_dm=_send_outreach_dm,
             )
             try:
                 if outcome.ack_text:

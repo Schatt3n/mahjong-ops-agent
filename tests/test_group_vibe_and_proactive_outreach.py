@@ -1,0 +1,194 @@
+"""受控群聊活人暖场、脱敏评测集与私聊主动摇人凑局引擎单元测试。"""
+
+from __future__ import annotations
+
+import json
+import unittest
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from mahjong_agent_runtime.domains.group_vibe_banter import (
+    GroupVibeCooldownTracker,
+    evaluate_group_vibe_banter,
+    precheck_group_vibe_candidate,
+)
+from mahjong_agent_runtime.domains.owner_self_chat_sidecar import handle_owner_self_chat_command
+from mahjong_agent_runtime.domains.proactive_outreach import (
+    OutreachBatchManager,
+    build_proactive_outreach_batch,
+    is_quiet_hours,
+    parse_owner_outreach_approval,
+)
+from mahjong_agent_runtime.models import CustomerProfile, CustomerRelationship, Game, GameParticipant, GameStatus
+from mahjong_agent_runtime.stores.memory import InMemoryAgentStore
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+
+class _StubLLM:
+    """与 AgentLLMClient.complete 真实签名一致的桩模型。"""
+
+    def __init__(self, content: str) -> None:
+        self._content = content
+        self.call_count = 0
+
+    def complete(self, messages, *, trace_id: str, timeout_seconds: float) -> str:
+        del messages, trace_id, timeout_seconds
+        self.call_count += 1
+        return self._content
+
+
+class GroupVibeAndOutreachTests(unittest.TestCase):
+    """覆盖群聊暖场边界与主动摇人防骚扰、冷却、记忆、避嫌与手机端批复闭环。"""
+
+    def test_dataset_is_valid_and_sanitized(self) -> None:
+        dataset_path = Path("eval/datasets/group_chat_vibe_and_boundary_v1.json")
+        data = json.loads(dataset_path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(data["cases"]), 6)
+        raw = dataset_path.read_text(encoding="utf-8")
+        self.assertNotIn("联胜路", raw)
+        self.assertNotIn("wxid_", raw)
+
+    def test_group_vibe_precheck_and_cooldown(self) -> None:
+        self.assertEqual(precheck_group_vibe_candidate("@群友己 码发出来，我扫")[0], False)
+        self.assertEqual(precheck_group_vibe_candidate("[Message recalled]")[0], False)
+        self.assertEqual(precheck_group_vibe_candidate("有没有帅气的小哥哥")[0], True)
+
+        cooldown = GroupVibeCooldownTracker(min_seconds=1200.0, min_messages_between=3)
+        stub = _StubLLM(
+            json.dumps(
+                {
+                    "should_reply": True,
+                    "reasoning_summary": "群友调侃店里帅哥，轻松接一句活跃气氛",
+                    "reply_to_user": "我们店不都是帅哥嘛[抠鼻]",
+                },
+                ensure_ascii=False,
+            )
+        )
+        res1 = evaluate_group_vibe_banter(
+            llm_client=stub,
+            room_id="room-1@chatroom",
+            current_text="有没有帅气的小哥哥",
+            recent_public_messages=[{"sender": "店长", "text": "3. 6点一块无烟371，三娘局"}],
+            cooldown=cooldown,
+        )
+        self.assertTrue(res1["should_reply"])
+        self.assertEqual(res1["reply_to_user"], "我们店不都是帅哥嘛[抠鼻]")
+        cooldown.mark_sent("room-1@chatroom")
+
+        # 冷却期内绝不再次调模型或连刷。
+        res2 = evaluate_group_vibe_banter(
+            llm_client=stub,
+            room_id="room-1@chatroom",
+            current_text="还得会喂牌才行",
+            recent_public_messages=[],
+            cooldown=cooldown,
+        )
+        self.assertFalse(res2["should_reply"])
+        self.assertEqual(res2["reason"], "cooldown_active")
+        self.assertEqual(stub.call_count, 1)
+
+    def test_proactive_outreach_filters_quiet_hours_memory_avoid_and_cooldown(self) -> None:
+        self.assertTrue(is_quiet_hours(datetime(2026, 12, 17, 23, 30, tzinfo=TZ)))
+        self.assertTrue(is_quiet_hours(datetime(2026, 12, 17, 8, 0, tzinfo=TZ)))
+        self.assertFalse(is_quiet_hours(datetime(2026, 12, 17, 17, 30, tzinfo=TZ)))
+
+        store = InMemoryAgentStore()
+        for cid, name in [
+            ("wxid_in_game", "已在局内"),
+            ("wxid_trip", "出差熟客"),
+            ("wxid_avoid", "避嫌熟客"),
+            ("wxid_good_1", "可约张三"),
+            ("wxid_good_2", "可约李四"),
+        ]:
+            store.customers[cid] = CustomerProfile(customer_id=cid, display_name=name)
+
+        # 构造一个 3 缺 1 的 forming 缺口桌。
+        game = Game(
+            game_id="game_gap_1",
+            conversation_id="wechaty:contact:wxid_in_game",
+            requirement={"stake_level": "0.5", "smoking_policy": "non_smoking"},
+            planned_start_at=datetime(2026, 12, 17, 19, 0, tzinfo=TZ),
+            seats_total=4,
+            status=GameStatus.FORMING,
+            participants=[
+                GameParticipant(customer_id="wxid_in_game", display_name="已在局内", seat_count=3, status="joined")
+            ],
+        )
+        store.games[game.game_id] = game
+
+        # 熟客长期记忆标记出差中，必须自动跳过。
+        store.add_customer_memory_fact(
+            customer_id="wxid_trip",
+            content="这周去上海出差，期间晚上不打牌",
+            tier="episodic",
+            category="status",
+            source_role="customer",
+        )
+        # 避嫌关系，必须自动跳过。
+        store.customer_relationships["wxid_avoid:wxid_in_game"] = CustomerRelationship(
+            customer_a_id="wxid_avoid",
+            customer_b_id="wxid_in_game",
+            avoid_playing=True,
+        )
+
+        manager = OutreachBatchManager(cooldown_hours=24.0)
+        afternoon = datetime(2026, 12, 17, 17, 30, tzinfo=TZ)
+
+        # 1. 手机端在 filehelper 发「摇人」生成待批复清单。
+        r_prop = handle_owner_self_chat_command(
+            text="摇人",
+            store=store,
+            llm_client=None,
+            overlay_path=None,
+            resolve_contact=lambda _: [],
+            set_auto_send=lambda _: True,
+            set_send_channel=lambda _: True,
+            get_health=lambda: {},
+            outreach_manager=manager,
+            current_time=afternoon,
+        )
+        self.assertEqual(r_prop.action, "outreach_proposed")
+        self.assertIn("可约张三", r_prop.ack_text)
+        self.assertIn("可约李四", r_prop.ack_text)
+        self.assertNotIn("出差熟客", r_prop.ack_text)
+        self.assertNotIn("避嫌熟客", r_prop.ack_text)
+        self.assertNotIn("已在局内", r_prop.ack_text)
+
+        # 2. 老板手机回「发 1」只发第 1 条，完成后返回极简确认，且第 1 人进入 24h 冷却。
+        sent_log: list[tuple[str, str]] = []
+        r_send = handle_owner_self_chat_command(
+            text="发 1",
+            store=store,
+            llm_client=None,
+            overlay_path=None,
+            resolve_contact=lambda _: [],
+            set_auto_send=lambda _: True,
+            set_send_channel=lambda _: True,
+            get_health=lambda: {},
+            outreach_manager=manager,
+            send_outreach_dm=lambda cid, txt, key: (sent_log.append((cid, txt)) or True),
+            outreach_delay_range=(0.0, 0.0),
+            current_time=afternoon,
+        )
+        self.assertEqual(r_send.action, "outreach_sent")
+        self.assertEqual(len(sent_log), 1)
+        self.assertEqual(sent_log[0][0], "wxid_good_1")
+        self.assertTrue(manager.is_in_cooldown("wxid_good_1", current_time=afternoon))
+        self.assertFalse(manager.is_in_cooldown("wxid_good_2", current_time=afternoon))
+
+        # 3. 深夜免打扰时段发「摇人」必须被硬拦截。
+        batch_night, reason_night = build_proactive_outreach_batch(
+            store=store,
+            manager=manager,
+            current_time=datetime(2026, 12, 17, 23, 30, tzinfo=TZ),
+        )
+        self.assertIsNone(batch_night)
+        self.assertEqual(reason_night, "quiet_hours")
+        self.assertEqual(parse_owner_outreach_approval("发 1, 3"), ("send_selected", [1, 3]))
+        self.assertEqual(parse_owner_outreach_approval("算了"), ("cancel", []))
+
+
+if __name__ == "__main__":
+    unittest.main()

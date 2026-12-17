@@ -1,0 +1,150 @@
+"""受控群聊活人暖场引擎（GroupVibeBanter）。
+
+设计边界：
+- **绝对隔离**：仅接收群内最近公开消息与公开看板摘要，零私聊上下文、零客户记忆、零工具写权限；
+- **强冷却防刷屏**：同群在冷却窗口（默认 20 分钟）内最多暖场 1 句，且必须间隔足够多新群消息，
+  点热气氛后立刻退场把舞台让给群友；
+- **确定性前置拦截**：点名他人（``@某人``）、收款/转账/二维码、撤回消息、纯短表情直接跳过不调模型；
+- **全过公开审查**：生成的 1 句暖场话术必须通过外层 ``review_customer_visible_content`` 与末端合同过滤。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from .owner_voice_harvester import _extract_json_object
+
+GROUP_VIBE_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "group_vibe_banter.md"
+
+# 确定性前置静默规则：点名具体他人、收款/扫码、撤回或纯占位一律不插嘴。
+_MENTION_OTHER_RE = re.compile(r"@(?!所有人\b|all\b)\S+", re.IGNORECASE)
+_PAYMENT_OR_PRIVATE_RE = re.compile(r"收款码|二维码|转账|微信转|支付宝|发红包|🐴发出来|码发出来|我扫|转给你|AA")
+_RECALL_OR_SYSTEM_RE = re.compile(r"^\s*\[(?:message recalled|撤回|系统|type=\d+)\]\s*$", re.IGNORECASE)
+
+
+class GroupVibeCooldownTracker:
+    """按群维护暖场冷却：防止老板在群里连刷抢话，确保点热气氛即退场。"""
+
+    def __init__(self, *, min_seconds: float = 1200.0, min_messages_between: int = 3) -> None:
+        self._min_seconds = max(0.0, float(min_seconds))
+        self._min_messages_between = max(1, int(min_messages_between))
+        self._lock = threading.Lock()
+        self._last_sent_at: dict[str, float] = {}
+        self._messages_since_sent: dict[str, int] = {}
+
+    def record_group_message(self, room_id: str) -> None:
+        """记录群内收到一条非老板新消息。"""
+        rid = str(room_id or "").strip()
+        if not rid:
+            return
+        with self._lock:
+            self._messages_since_sent[rid] = self._messages_since_sent.get(rid, 0) + 1
+
+    def can_banter(self, room_id: str, *, now_monotonic: float | None = None) -> bool:
+        """判断当前群是否已过暖场冷却期。"""
+        rid = str(room_id or "").strip()
+        if not rid:
+            return False
+        now_val = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        with self._lock:
+            last_at = self._last_sent_at.get(rid)
+            if last_at is None:
+                return True
+            if (now_val - last_at) < self._min_seconds:
+                return False
+            return self._messages_since_sent.get(rid, 0) >= self._min_messages_between
+
+    def mark_sent(self, room_id: str, *, now_monotonic: float | None = None) -> None:
+        """记录本群刚发过一次暖场接梗，立即重置冷却计数。"""
+        rid = str(room_id or "").strip()
+        if not rid:
+            return
+        now_val = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        with self._lock:
+            self._last_sent_at[rid] = now_val
+            self._messages_since_sent[rid] = 0
+
+
+def precheck_group_vibe_candidate(text: str) -> tuple[bool, str]:
+    """确定性前置过滤：点名他人、要收款码、撤回或极短无意义文本直接静默跳过。"""
+    raw = str(text or "").strip()
+    if len(raw) < 3:
+        return False, "too_short"
+    if _RECALL_OR_SYSTEM_RE.match(raw):
+        return False, "recalled_or_system"
+    if _MENTION_OTHER_RE.search(raw):
+        return False, "mentions_specific_person"
+    if _PAYMENT_OR_PRIVATE_RE.search(raw):
+        return False, "payment_or_qr_code"
+    return True, "ok"
+
+
+def evaluate_group_vibe_banter(
+    *,
+    llm_client: Any,
+    room_id: str,
+    current_text: str,
+    recent_public_messages: list[dict[str, str]],
+    board_summary: str = "",
+    cooldown: GroupVibeCooldownTracker | None = None,
+    trace_id: str = "group-vibe-banter",
+) -> dict[str, Any]:
+    """评估是否值得在托管群轻松接 1 句活跃气氛；返回 ``{should_reply, reply_to_user, reasoning_summary, reason}``。"""
+    allowed, reason = precheck_group_vibe_candidate(current_text)
+    if not allowed:
+        return {"should_reply": False, "reply_to_user": "", "reasoning_summary": "", "reason": reason}
+    if cooldown is not None and not cooldown.can_banter(room_id):
+        return {"should_reply": False, "reply_to_user": "", "reasoning_summary": "", "reason": "cooldown_active"}
+    if llm_client is None:
+        return {"should_reply": False, "reply_to_user": "", "reasoning_summary": "", "reason": "llm_unavailable"}
+
+    prompt_text = GROUP_VIBE_PROMPT_PATH.read_text(encoding="utf-8")
+    payload = {
+        "board_summary": str(board_summary or "").strip()[:400],
+        "recent_public_messages": [
+            {
+                "sender": str(item.get("sender") or "群友")[:24],
+                "text": str(item.get("text") or "").strip()[:160],
+            }
+            for item in recent_public_messages[-8:]
+            if str(item.get("text") or "").strip()
+        ],
+        "current_message": str(current_text).strip()[:200],
+    }
+    response = llm_client.complete(
+        [
+            {"role": "system", "content": prompt_text},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
+        trace_id=trace_id,
+        timeout_seconds=15.0,
+    )
+    raw_content = response if isinstance(response, str) else str(getattr(response, "content", "") or "")
+    parsed = _extract_json_object(raw_content)
+    if not isinstance(parsed, dict) or parsed.get("should_reply") is not True:
+        return {
+            "should_reply": False,
+            "reply_to_user": "",
+            "reasoning_summary": str((parsed or {}).get("reasoning_summary") or ""),
+            "reason": "model_declined",
+        }
+    reply = str(parsed.get("reply_to_user") or "").strip()
+    # 群聊暖场强制单句短文本（≤40 字、不换行），防止长篇大论。
+    if not reply or len(reply) > 40 or "\n" in reply:
+        return {
+            "should_reply": False,
+            "reply_to_user": "",
+            "reasoning_summary": str(parsed.get("reasoning_summary") or ""),
+            "reason": "reply_exceeds_single_short_line",
+        }
+    return {
+        "should_reply": True,
+        "reply_to_user": reply,
+        "reasoning_summary": str(parsed.get("reasoning_summary") or ""),
+        "reason": "approved_candidate",
+    }

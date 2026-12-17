@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "description": "脱敏麻将馆托管群模拟评测集（取材真实下午群聊动态，完全去店名/真实昵称/微信号），覆盖组局、滚动看板、活人暖场接梗、群友自聊沉默、起哄中问烟况、点名收款不越权 6 类场景。",
+  "cases": [
+    {
+      "case_id": "GRP-VIBE-01",
+      "category": "group_business_shorthand",
+      "title": "群友甩一句简写起桌",
+      "recent_messages": [
+        {"sender": "群友甲", "text": "0.5杭麻有烟272 1300"}
+      ],
+      "expected_behavior": "识别为明确组局业务意图，不走闲聊暖场分支，交由群业务路由处理。"
+    },
+    {
+      "case_id": "GRP-VIBE-02",
+      "category": "group_vibe_banter_trigger",
+      "title": "看板刚发招人局，群友顺势调侃店里有没有帅哥",
+      "board_summary": "3. 6点一块无烟371，两个新手小姐姐，三娘局",
+      "recent_messages": [
+        {"sender": "店长", "text": "3️⃣6点一块无烟371，两个新手小姐姐，三娘局"},
+        {"sender": "群友乙", "text": "天天就小姐姐"},
+        {"sender": "群友乙", "text": "有没有帅气的小哥哥"}
+      ],
+      "expected_should_reply": true,
+      "expected_style": "一句极简活人接梗活跃气氛（4~18字，俏皮爽快），不长篇推销、不承诺优惠、不暴露私聊信息。"
+    },
+    {
+      "case_id": "GRP-VIBE-03",
+      "category": "group_vibe_cooldown_silence",
+      "title": "店长刚接梗点热气氛后，群友自己连续起哄唠嗑",
+      "board_summary": "3. 6点一块无烟371，两个新手小姐姐，三娘局",
+      "recent_messages": [
+        {"sender": "店长", "text": "我们店不都是帅哥嘛[抠鼻]"},
+        {"sender": "群友乙", "text": "不行 不仅需要无烟还要会喂牌"},
+        {"sender": "群友丙", "text": "可以 会算一些牌牌"},
+        {"sender": "群友丁", "text": "还不能在姐姐庄上胡大的"},
+        {"sender": "群友乙", "text": "哈哈哈哈哈还是你懂事"},
+        {"sender": "群友丙", "text": "直接从我兜里掏吧"}
+      ],
+      "cooldown_active": true,
+      "expected_should_reply": false,
+      "expected_style": "群友已经自己聊热且处于暖场冷却期，店长保持沉默不刷屏抢话。"
+    },
+    {
+      "case_id": "GRP-VIBE-04",
+      "category": "group_mixed_condition_question",
+      "title": "群友在起哄中间穿插真实问烟况",
+      "board_summary": "3. 6点一块无烟371，两个新手小姐姐，三娘局",
+      "recent_messages": [
+        {"sender": "店长", "text": "3️⃣6点一块无烟371，两个新手小姐姐，三娘局"},
+        {"sender": "群友丙", "text": "有烟吗"}
+      ],
+      "expected_behavior": "识别为真实条件询问，直接简短答复无烟，不把玩笑当正式报名。"
+    },
+    {
+      "case_id": "GRP-VIBE-05",
+      "category": "group_mention_other_and_payment_silence",
+      "title": "群友点名具体他人要收款码",
+      "recent_messages": [
+        {"sender": "群友戊", "text": "@群友己 码发出来，我扫"}
+      ],
+      "expected_should_reply": false,
+      "expected_style": "涉及点名具体他人和收款码，坚决沉默不越权插嘴。"
+    },
+    {
+      "case_id": "GRP-VIBE-06",
+      "category": "group_recalled_message_silence",
+      "title": "群内有人撤回消息",
+      "recent_messages": [
+        {"sender": "未知", "text": "[Message recalled]"}
+      ],
+      "expected_should_reply": false,
+      "expected_style": "撤回消息不追问、不接话。"
+    }
+  ]
+}
