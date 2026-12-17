@@ -14,6 +14,7 @@ from ...models import (
     ConversationCheckpoint,
     ConversationTaskContext,
     ConversationTurn,
+    CustomerMemoryFact,
     CustomerProfile,
     CustomerRelationship,
     Game,
@@ -34,6 +35,7 @@ from .agent_runs import InMemoryAgentRunStoreMixin
 from .channel_observations import InMemoryChannelObservationsStoreMixin
 from .conversation import InMemoryConversationStoreMixin
 from .customer import InMemoryCustomerStoreMixin
+from .customer_memory import InMemoryCustomerMemoryStoreMixin
 from .drafts import InMemoryDraftsStoreMixin
 from .friend_request_drafts import InMemoryFriendRequestDraftsStoreMixin
 from .games import InMemoryGamesStoreMixin
@@ -54,6 +56,7 @@ class InMemoryAgentStore(
     InMemoryAgentRunStoreMixin,
     InMemoryChannelObservationsStoreMixin,
     InMemoryCustomerStoreMixin,
+    InMemoryCustomerMemoryStoreMixin,
     InMemoryRoomsStoreMixin,
     InMemoryConversationStoreMixin,
     InMemoryTaskMemoryStoreMixin,
@@ -97,6 +100,7 @@ class InMemoryAgentStore(
     message_results: dict[str, AgentRuntimeResult] = field(default_factory=dict)
     message_references: dict[str, MessageReference] = field(default_factory=dict)
     task_memories: dict[str, TaskMemory] = field(default_factory=dict)
+    customer_memory_facts: dict[str, CustomerMemoryFact] = field(default_factory=dict)
     pending_memory_candidates: dict[str, PendingMemoryCandidate] = field(default_factory=dict)
     pending_input_batches: dict[str, PendingInputBatch] = field(default_factory=dict)
     scheduled_tasks: dict[str, ScheduledAgentTask] = field(default_factory=dict)

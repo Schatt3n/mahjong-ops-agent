@@ -623,6 +623,60 @@ class PendingMemoryCandidate:
 
 
 @dataclass(slots=True)
+class CustomerMemoryFact:
+    """按单个熟客隔离的原子化长期记忆事实（L2 核心卡 / L3 长期事件事实库）。
+
+    不变量：
+    - 严格按 ``customer_id`` 强隔离，任何查询都不得返回其他客户的记忆；
+    - 权威分级为 ``owner_confirmed > customer > agent``，用于防止前后口径打架；
+    - 临时近况/约定携带 ``expires_at``，到期自动失效；被新事实更新时标 ``superseded`` 并记录 ``superseded_by``。
+    """
+
+    fact_id: str
+    customer_id: str
+    tier: str  # core | episodic
+    category: str  # preference | status | commitment | owner_statement | background
+    content: str
+    source_role: str = "customer"  # owner_confirmed | customer | agent
+    source_message_id: str = ""
+    valid_from: str = ""
+    expires_at: datetime | None = None
+    status: str = "active"  # active | superseded | expired
+    superseded_by: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=now)
+    updated_at: datetime = field(default_factory=now)
+
+    def is_expired_at(self, current: datetime | None = None) -> bool:
+        """判断本条记忆在给定时间点是否已过期。"""
+        if self.status == "expired":
+            return True
+        if self.expires_at is None:
+            return False
+        ref = current or now()
+        return self.expires_at <= ref
+
+    def to_dict(self) -> dict[str, Any]:
+        """转换为可序列化字典表示。"""
+        return {
+            "fact_id": self.fact_id,
+            "customer_id": self.customer_id,
+            "tier": self.tier,
+            "category": self.category,
+            "content": self.content,
+            "source_role": self.source_role,
+            "source_message_id": self.source_message_id,
+            "valid_from": self.valid_from,
+            "expires_at": self.expires_at.isoformat() if self.expires_at is not None else None,
+            "status": self.status,
+            "superseded_by": self.superseded_by,
+            "metadata": dict(self.metadata),
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+@dataclass(slots=True)
 class GameParticipant:
     """局中的一个席位承诺，独立记录联系人、人数和确认状态。"""
 

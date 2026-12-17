@@ -14,6 +14,7 @@ from .administration import SQLiteAdministrationStoreMixin
 from .channel_observations import SQLiteChannelObservationsStoreMixin
 from .conversation import SQLiteConversationStoreMixin
 from .customer import SQLiteCustomerStoreMixin
+from .customer_memory import SQLiteCustomerMemoryStoreMixin
 from .drafts import SQLiteDraftsStoreMixin
 from .friend_request_drafts import SQLiteFriendRequestDraftsStoreMixin
 from .game_mutations import SQLiteGameMutationsStoreMixin
@@ -39,6 +40,7 @@ class SQLiteAgentStore(
     SQLiteAccessorsStoreMixin,
     SQLiteChannelObservationsStoreMixin,
     SQLiteCustomerStoreMixin,
+    SQLiteCustomerMemoryStoreMixin,
     SQLiteRoomsStoreMixin,
     SQLiteConversationStoreMixin,
     SQLiteTaskMemoryStoreMixin,

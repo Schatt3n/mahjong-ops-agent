@@ -382,6 +382,14 @@ class AgentContextBuilder:
             if private_visibility
             else ([], {})
         )
+        customer_memory_facts = (
+            self.store.customer_memory_context(message.sender_id, query=str(message.text or ""))
+            if private_visibility and hasattr(self.store, "customer_memory_context")
+            else {"core_facts": [], "recalled_facts": [], "total_active_count": 0}
+        )
+        has_customer_memory_facts = bool(
+            customer_memory_facts.get("core_facts") or customer_memory_facts.get("recalled_facts")
+        )
         payload = {
             "runtime": "mahjong_agent_runtime",
             "trace_id": trace_id,
@@ -425,6 +433,13 @@ class AgentContextBuilder:
             ),
             **({"owner_conversation_context": conversation.owner_conversation_context}
                if conversation.owner_conversation_context else {}),
+            **({
+                "customer_memory_facts": customer_memory_facts,
+                "customer_memory_facts_contract": (
+                    "customer_memory_facts 仅属于当前私聊客户（core_facts 为常驻核心记忆，recalled_facts 为按当前话题动态召回的近期事实）。"
+                    "权威优先级：owner_confirmed（老板本人亲口确认）> customer > agent；绝不推翻老板已确认口径，已记住的事实勿重复追问，严禁泄露给其他客户。"
+                ),
+            } if has_customer_memory_facts else {}),
             **({
                 "reply_quote_candidates": reply_quote_candidates,
                 "reply_quote_contract": (

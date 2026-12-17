@@ -108,6 +108,7 @@ from mahjong_agent_runtime.domains.context_builders.sticker_rag import (  # noqa
     roll_sticker_send_dice,
     validate_selected_sticker,
 )
+from mahjong_agent_runtime.domains.memory_consolidation import AsyncMemoryConsolidator  # noqa: E402
 from mahjong_agent_runtime.llm import (  # noqa: E402
     auxiliary_api_key, auxiliary_api_protocol, auxiliary_response_format, completion_diagnostics, default_base_url,
     is_completion_transport_timeout, llm_conversation_scope,
@@ -230,6 +231,10 @@ WECHATY_CASUAL_CHAT_PROMPT_PATH = (
 CASUAL_STICKER_COOLDOWN = StickerCooldownTracker(
     min_turns=int(os.getenv("MAHJONG_WECHATY_CASUAL_STICKER_COOLDOWN_TURNS", "4") or "4"),
     min_seconds=float(os.getenv("MAHJONG_WECHATY_CASUAL_STICKER_COOLDOWN_SECONDS", "600.0") or "600.0"),
+)
+CUSTOMER_MEMORY_CONSOLIDATOR = AsyncMemoryConsolidator(
+    min_interval_seconds=float(os.getenv("MAHJONG_CUSTOMER_MEMORY_MIN_INTERVAL_SECONDS", "45.0") or "45.0"),
+    min_turns_between_runs=int(os.getenv("MAHJONG_CUSTOMER_MEMORY_MIN_TURNS", "2") or "2"),
 )
 DEFAULT_WECHATY_AGENT_WHITELIST: set[str] = set()
 WECHAT_DISPLAY_QUOTE_PATTERN = re.compile(
@@ -1211,6 +1216,27 @@ def _confirm_delivered_private_game_offer(
     return None
 
 
+def _schedule_customer_memory_consolidation(
+    runtime: AgentRuntime,
+    *,
+    conversation_id: str,
+    customer_id: str,
+    force: bool = False,
+) -> None:
+    """在私聊回合或老板插话后后台异步触发熟客长期记忆抽取与合并，零阻塞主回复。"""
+    if not env_bool("MAHJONG_CUSTOMER_MEMORY_CONSOLIDATION_ENABLED", True):
+        return
+    if not isinstance(runtime.llm_client, OpenAICompatibleAgentClient):
+        return
+    CUSTOMER_MEMORY_CONSOLIDATOR.schedule(
+        store=runtime.store,
+        llm_client=runtime.llm_client,
+        conversation_id=conversation_id,
+        customer_id=customer_id,
+        force=force,
+    )
+
+
 def _deliver_casual_sticker_if_selected(
     runtime: AgentRuntime,
     *,
@@ -1325,6 +1351,11 @@ def deliver_queued_channel_reply(runtime: AgentRuntime, observation: dict) -> No
         ) is False:
             runtime.store.mark_assistant_reply_delivered(conversation_id, trace_id=trace_id)
         if state == "accepted" and not observation["is_room"]:
+            _schedule_customer_memory_consolidation(
+                runtime,
+                conversation_id=conversation_id,
+                customer_id=observation["sender_id"],
+            )
             _deliver_casual_sticker_if_selected(
                 runtime,
                 conversation_id=conversation_id,
@@ -2468,11 +2499,14 @@ def _wechaty_auxiliary_context(
             )
         )
     ]
+    recent_items = []
+    for turn in (visible[-limit:] if limit else []):
+        item = turn_payload_for_context(turn, max_content_chars=_turn_max_chars(turn))
+        if (turn.metadata or {}).get("reply_author") == "owner":
+            item["owner_confirmed"] = True
+        recent_items.append(item)
     return {
-        "recent_conversation": [
-            turn_payload_for_context(turn, max_content_chars=_turn_max_chars(turn))
-            for turn in (visible[-limit:] if limit else [])
-        ],
+        "recent_conversation": recent_items,
         "sender_profile": profile.to_model_context() if profile else None,
         "active_games": [public_game_lookup_projection(game.to_dict()) for game in games],
     }
@@ -2742,12 +2776,37 @@ def build_wechaty_casual_chat_payload(
     context = _wechaty_auxiliary_context(runtime, message, limit=recent_limit, delivered_only=native_private)
     context_builder = getattr(runtime, "context_builder", None)
     member_reference = context_builder.member_dm_reference(message) if context_builder is not None else None
+    is_private_msg = (
+        message.metadata.get("is_room") is not True
+        and not message.conversation_id.startswith(("group:", "wechaty:room:"))
+    )
+    customer_memory = (
+        runtime.store.customer_memory_context(message.sender_id, query=str(message.text or ""))
+        if is_private_msg and hasattr(runtime.store, "customer_memory_context")
+        else {"core_facts": [], "recalled_facts": [], "total_active_count": 0}
+    )
+    has_customer_memory = bool(customer_memory.get("core_facts") or customer_memory.get("recalled_facts"))
+    current_dt = max(now(), message.sent_at)
     return {
         "runtime": "mahjong_agent_runtime",
         "task": "wechaty_casual_chat_reply",
+        "current_time": {
+            "iso": current_dt.isoformat(),
+            "date": current_dt.date().isoformat(),
+            "weekday": ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][current_dt.weekday()],
+            "hour_minute": current_dt.strftime("%H:%M"),
+        },
         "current_message": sanitize_current_message_for_context(message.to_dict()),
         "input_gate_decision": gate_decision,
         **({"member_dm_reference": member_reference} if member_reference else {}),
+        **({
+            "customer_memory_facts": customer_memory,
+            "customer_memory_facts_contract": (
+                "customer_memory_facts 是当前私聊熟客的个人记忆（core_facts 常驻，recalled_facts 按当前话题动态召回）。"
+                "权威优先级：owner_confirmed（老板本人手机手打消息）> customer > agent；"
+                "严禁推翻老板刚亲口确认过的话，也不要重复追问已记住的事实。"
+            ),
+        } if has_customer_memory else {}),
         **context,
         "policy": {
             "purpose": "只处理未进入麻将运营主流程的闲聊或非运营消息。",
@@ -3294,6 +3353,12 @@ def handle_wechaty_casual_chat(
             reply_quote=selected_quote if final_reply else None,
         )
         runtime.store.remember_message_result(message_key, result)
+        if final_reply and is_private_casual:
+            _schedule_customer_memory_consolidation(
+                runtime,
+                conversation_id=message.conversation_id,
+                customer_id=message.sender_id,
+            )
         return result
 
 
@@ -4511,7 +4576,7 @@ def persist_wechat_owner_reply(runtime: AgentRuntime, *, channel: str, thread_id
     # 原生发送可先收到服务端回执，再异步生成本地消息 ID。服务端 ID 贯穿两个阶段。
     owner_message_id = f"agent-wechat:server:{server_id}" if channel == "agent-wechat" and server_id else source_id
     customer_id = bridge_contact_scope(bridge_account) + thread_id
-    return runtime.store.record_owner_reply(
+    recorded = runtime.store.record_owner_reply(
         f"{native_conversation_namespace(channel)}:contact:{customer_id}",
         customer_id=customer_id,
         turn=ConversationTurn(
@@ -4529,6 +4594,14 @@ def persist_wechat_owner_reply(runtime: AgentRuntime, *, channel: str, thread_id
             occurred_at=occurred_at,
         ),
     )
+    if recorded and text.strip():
+        _schedule_customer_memory_consolidation(
+            runtime,
+            conversation_id=f"{native_conversation_namespace(channel)}:contact:{customer_id}",
+            customer_id=customer_id,
+            force=True,
+        )
+    return recorded
 
 
 def record_agent_wechat_self_message(runtime: AgentRuntime, payload: dict, *, trace_id: str) -> dict:
@@ -6721,6 +6794,12 @@ def deliver_delayed_wechaty_reply(
         elif offer_receipt:
             _confirm_delivered_private_game_offer(runtime, result, conversation_id=batch.conversation_id,
                                                   sender_id=batch.sender_id, trace_id=reply_trace_id, text=reply)
+        if delivery["sent"]:
+            _schedule_customer_memory_consolidation(
+                runtime,
+                conversation_id=batch.conversation_id,
+                customer_id=batch.sender_id,
+            )
         runtime.trace_recorder.record(
             trace_id,
             "delayed_reply_delivered" if delivery["sent"] else "delayed_reply_delivery_failed",

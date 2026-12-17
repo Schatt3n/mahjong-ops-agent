@@ -252,6 +252,24 @@ class SQLiteSchemaStoreMixin:
                 expires_at TEXT NOT NULL,
                 matched_game_id TEXT
             );
+            CREATE TABLE IF NOT EXISTS customer_memory_facts(
+                fact_id TEXT PRIMARY KEY,
+                customer_id TEXT NOT NULL,
+                tier TEXT NOT NULL DEFAULT 'episodic',
+                category TEXT NOT NULL DEFAULT 'background',
+                content TEXT NOT NULL,
+                source_role TEXT NOT NULL DEFAULT 'customer',
+                source_message_id TEXT NOT NULL DEFAULT '',
+                valid_from TEXT NOT NULL DEFAULT '',
+                expires_at TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                superseded_by TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_customer_memory_facts_customer_status
+                ON customer_memory_facts(customer_id, status, updated_at DESC);
             CREATE TABLE IF NOT EXISTS runtime_badcases(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 badcase_id TEXT NOT NULL,
