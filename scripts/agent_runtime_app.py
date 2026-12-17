@@ -4988,10 +4988,18 @@ def route_channel_raw_to_agent(
                             or (not valid_wechat_group_id(room_id) and not agent_wechat_self_message(payload)))
             reason, step = "group_permission_observe_only", "agent_wechat_group_permission_observed"
         else:
-            observe_only = agent_wechat_private_observe_only(
-                raw_id, raw.get("account_id"), conversation_matches=(
-                    conversation == f"{namespace}:contact:{raw_id}"
-                ),
+            is_owner_self_sidecar = (
+                agent_wechat_self_message(payload)
+                and is_owner_self_chat_thread(str(raw_id or ""), own_username=str(payload.get("sender_id") or ""))
+            )
+            observe_only = (
+                False
+                if is_owner_self_sidecar
+                else agent_wechat_private_observe_only(
+                    raw_id, raw.get("account_id"), conversation_matches=(
+                        conversation == f"{namespace}:contact:{raw_id}"
+                    ),
+                )
             )
             reason, step = "private_contact_observe_only", "agent_wechat_private_contact_observed"
         if observe_only:
