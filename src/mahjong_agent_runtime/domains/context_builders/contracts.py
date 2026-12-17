@@ -48,6 +48,7 @@ def output_contract() -> dict[str, Any]:
             "reply_to_user": "string; 主 Agent 直接生成的最终客户可见回复，不依赖后续润色；显式静默时为空",
             "reply_bubbles": "optional array of 2..3 short strings; 仅私聊确需分 2~3 条独立气泡连发时填写，单句回复省略",
             "quote_ref": "optional string|null; 仅私聊需指明回应某条特定历史/碎片消息时填写 reply_quote_candidates 中的 ref（如 q1），普通一问一答省略或填 null",
+            "sticker_id": "optional string|null; 当动态上下文提供 sticker_candidates 时，结合对方身份、性格与当前场景自主选择 1 个最对味的合法 sticker_id，不合拍时省略或填 null",
             "response_mode": "optional reply|silent; default reply",
             "silence_reason": "required non-empty string when response_mode=silent",
             "tool_calls": "array",

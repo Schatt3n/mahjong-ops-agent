@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -40,6 +41,7 @@ from .outbound_reply_plan import build_reply_quote_candidates
 from .owner_style_profile import owner_system_prompt, retrieve_owner_style_examples
 from .relationship_context import build_relationship_context
 from .sanitization import project_verified_input_window, sanitize_current_message_for_context
+from .sticker_rag import resolve_sticker_index_db_path, retrieve_sticker_candidates
 from .tool_results import tool_result_for_context
 from .task_recovery import recover_referenced_task_contexts
 from .task_facts import checkpoint_for_model_context, project_explicit_task_facts
@@ -382,6 +384,14 @@ class AgentContextBuilder:
             if private_visibility
             else ([], {})
         )
+        sticker_enabled = os.getenv("MAHJONG_WECHATY_CASUAL_STICKER_RAG_ENABLED", "true").strip().lower() not in {
+            "0", "false", "no", "off",
+        }
+        sticker_candidates = (
+            retrieve_sticker_candidates(resolve_sticker_index_db_path(), str(message.text or ""))
+            if private_visibility and sticker_enabled
+            else []
+        )
         customer_memory_facts = (
             self.store.customer_memory_context(message.sender_id, query=str(message.text or ""))
             if private_visibility and hasattr(self.store, "customer_memory_context")
@@ -447,6 +457,13 @@ class AgentContextBuilder:
                     "才填 quote_ref（值为候选 ref 如 q1）；普通紧接一问一答一律留空不引用。"
                 ),
             } if reply_quote_candidates else {}),
+            **({
+                "sticker_candidates": sticker_candidates,
+                "sticker_contract": (
+                    "结合对方身份/熟络度、性格（参考对话与 customer_memory_facts）和当前场景，"
+                    "自主判断是否在 sticker_id 附带 1 个最对味的白名单表情包；合拍就发，不合拍就留空。"
+                ),
+            } if sticker_candidates else {}),
             **({
                 "owner_style_references": owner_style_references,
                 "owner_style_references_contract": (

@@ -1073,6 +1073,7 @@ class AgentAction:
     reply_to_user: str = ""
     reply_bubbles: list[str] = field(default_factory=list)
     quote_ref: str = ""
+    sticker_id: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     needs_human: bool = False
     stop_reason: dict[str, Any] = field(default_factory=dict)
@@ -1133,6 +1134,7 @@ class AgentAction:
                 if isinstance(item, str) and item.strip()
             ] if isinstance(payload.get("reply_bubbles"), list) else [],
             quote_ref=str(payload.get("quote_ref") or "").strip() if isinstance(payload.get("quote_ref"), str) else "",
+            sticker_id=str(payload.get("sticker_id") or "").strip() if isinstance(payload.get("sticker_id"), str) else "",
             response_mode=str(payload.get("response_mode") or "reply"),
             silence_reason=str(payload.get("silence_reason") or ""),
             tool_calls=calls,
@@ -1165,6 +1167,8 @@ class AgentAction:
             payload["reply_bubbles"] = list(self.reply_bubbles)
         if self.quote_ref:
             payload["quote_ref"] = self.quote_ref
+        if self.sticker_id:
+            payload["sticker_id"] = self.sticker_id
         return payload
 
 
@@ -1181,6 +1185,7 @@ class AgentRuntimeResult:
     state_transitions: list[StateTransition] = field(default_factory=list)
     reply_bubbles: list[str] = field(default_factory=list)
     reply_quote: dict[str, str] | None = None
+    sticker_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """转换为只包含可序列化字段的字典表示。"""
@@ -1200,4 +1205,6 @@ class AgentRuntimeResult:
                 "message_id": str(self.reply_quote["message_id"]),
                 "server_id": str(self.reply_quote["server_id"]),
             }
+        if self.sticker_id:
+            payload["sticker_id"] = self.sticker_id
         return payload

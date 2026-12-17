@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .context_builders.sticker_rag import validate_selected_sticker
 from .owner_voice_harvester import _extract_json_object
 
 GROUP_VIBE_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "group_vibe_banter.md"
@@ -92,18 +93,20 @@ def evaluate_group_vibe_banter(
     recent_public_messages: list[dict[str, str]],
     board_summary: str = "",
     cooldown: GroupVibeCooldownTracker | None = None,
+    sticker_candidates: list[dict[str, Any]] | None = None,
     trace_id: str = "group-vibe-banter",
 ) -> dict[str, Any]:
-    """评估是否值得在托管群轻松接 1 句活跃气氛；返回 ``{should_reply, reply_to_user, reasoning_summary, reason}``。"""
+    """评估是否值得在托管群轻松接 1 句活跃气氛；返回 ``{should_reply, reply_to_user, sticker_id, reasoning_summary, reason}``。"""
     allowed, reason = precheck_group_vibe_candidate(current_text)
     if not allowed:
-        return {"should_reply": False, "reply_to_user": "", "reasoning_summary": "", "reason": reason}
+        return {"should_reply": False, "reply_to_user": "", "sticker_id": "", "reasoning_summary": "", "reason": reason}
     if cooldown is not None and not cooldown.can_banter(room_id):
-        return {"should_reply": False, "reply_to_user": "", "reasoning_summary": "", "reason": "cooldown_active"}
+        return {"should_reply": False, "reply_to_user": "", "sticker_id": "", "reasoning_summary": "", "reason": "cooldown_active"}
     if llm_client is None:
-        return {"should_reply": False, "reply_to_user": "", "reasoning_summary": "", "reason": "llm_unavailable"}
+        return {"should_reply": False, "reply_to_user": "", "sticker_id": "", "reasoning_summary": "", "reason": "llm_unavailable"}
 
     prompt_text = GROUP_VIBE_PROMPT_PATH.read_text(encoding="utf-8")
+    candidates = [item for item in (sticker_candidates or []) if isinstance(item, dict)]
     payload = {
         "board_summary": str(board_summary or "").strip()[:400],
         "recent_public_messages": [
@@ -115,6 +118,7 @@ def evaluate_group_vibe_banter(
             if str(item.get("text") or "").strip()
         ],
         "current_message": str(current_text).strip()[:200],
+        **({"sticker_candidates": candidates} if candidates else {}),
     }
     response = llm_client.complete(
         [
@@ -130,6 +134,7 @@ def evaluate_group_vibe_banter(
         return {
             "should_reply": False,
             "reply_to_user": "",
+            "sticker_id": "",
             "reasoning_summary": str((parsed or {}).get("reasoning_summary") or ""),
             "reason": "model_declined",
         }
@@ -139,12 +144,15 @@ def evaluate_group_vibe_banter(
         return {
             "should_reply": False,
             "reply_to_user": "",
+            "sticker_id": "",
             "reasoning_summary": str(parsed.get("reasoning_summary") or ""),
             "reason": "reply_exceeds_single_short_line",
         }
+    selected_sticker_id = validate_selected_sticker(parsed.get("sticker_id"), candidates) if candidates else ""
     return {
         "should_reply": True,
         "reply_to_user": reply,
+        "sticker_id": selected_sticker_id,
         "reasoning_summary": str(parsed.get("reasoning_summary") or ""),
         "reason": "approved_candidate",
     }

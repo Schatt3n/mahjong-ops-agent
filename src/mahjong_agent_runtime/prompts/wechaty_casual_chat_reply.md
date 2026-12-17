@@ -18,6 +18,6 @@
 - 正常回复：`{"should_reply": true, "reasoning_summary": "...", "reply_to_user": "极简真人短句", "needs_human": false}`，另有三个按需可选字段：
   - `reply_bubbles`：仅私聊确需分 2~3 条独立短微信连发时填数组（如 `["第一句", "第二句"]`），单句回复省略；
   - `quote_ref`：仅私聊在对方连发多条不同话题只回某一句、或隔轮回头答复前文时，从 `reply_quote_candidates` 选对应 `ref`（如 `"q1"`），普通一问一答省略或填 `null`；
-  - `sticker_id`：仅动态消息带有 `sticker_candidates` 且情绪高度契合时附带候选 id，宁缺毋滥，严肃/退单/不熟或无合适候选时省略或填 `null`。
+  - `sticker_id`：当动态消息带有 `sticker_candidates` 时，结合对方身份、性格（参考上下文与 `customer_memory_facts`）及当前聊天场景自主挑选 1 个最对味的候选 id，合拍就带，不合拍就省略或填 `null`。
 - 不回复：`{"should_reply": false, "reasoning_summary": "...", "reply_to_user": "", "needs_human": false}`
 - 涉纠纷/辱骂/资金/隐私索取需转人工：`{"should_reply": false, "reasoning_summary": "...", "reply_to_user": "", "needs_human": true}`

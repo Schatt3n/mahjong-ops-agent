@@ -19,6 +19,8 @@
 {
   "should_reply": true,
   "reasoning_summary": "一句话说明为什么接或不接",
-  "reply_to_user": "极简1句群内接梗（should_reply=false 时为空串）"
+  "reply_to_user": "极简1句群内接梗（should_reply=false 时为空串）",
+  "sticker_id": null
 }
 ```
+- `sticker_id` 为可选字段：当输入带有 `sticker_candidates` 时，结合群聊公开场景、群友身份/性格与当下气氛自主决定是否附带 1 个最对味的候选 ID；合拍就带，不合拍就省略或填 `null`。

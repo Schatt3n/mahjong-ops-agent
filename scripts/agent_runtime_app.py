@@ -239,8 +239,8 @@ WECHATY_CASUAL_CHAT_PROMPT_PATH = (
     SRC / "mahjong_agent_runtime" / "prompts" / "wechaty_casual_chat_reply.md"
 )
 CASUAL_STICKER_COOLDOWN = StickerCooldownTracker(
-    min_turns=int(os.getenv("MAHJONG_WECHATY_CASUAL_STICKER_COOLDOWN_TURNS", "4") or "4"),
-    min_seconds=float(os.getenv("MAHJONG_WECHATY_CASUAL_STICKER_COOLDOWN_SECONDS", "600.0") or "600.0"),
+    min_turns=int(os.getenv("MAHJONG_WECHATY_CASUAL_STICKER_COOLDOWN_TURNS", "2") or "2"),
+    min_seconds=float(os.getenv("MAHJONG_WECHATY_CASUAL_STICKER_COOLDOWN_SECONDS", "180.0") or "180.0"),
 )
 CUSTOMER_MEMORY_CONSOLIDATOR = AsyncMemoryConsolidator(
     min_interval_seconds=float(os.getenv("MAHJONG_CUSTOMER_MEMORY_MIN_INTERVAL_SECONDS", "45.0") or "45.0"),
@@ -1246,12 +1246,13 @@ def _schedule_owner_voice_harvest(
     """后台异步触发老板语料、微信内点评与用户反应的自动沉淀旁路，零阻塞主回复。"""
     if not env_bool("MAHJONG_OWNER_VOICE_AUTO_HARVEST_ENABLED", True):
         return
-    if not isinstance(runtime.llm_client, OpenAICompatibleAgentClient):
+    llm_client = getattr(runtime, "llm_client", None)
+    if not isinstance(llm_client, OpenAICompatibleAgentClient):
         return
     OWNER_VOICE_HARVESTER.schedule(
         store=runtime.store,
-        llm_client=runtime.llm_client,
-        overlay_path=runtime.owner_style_profile_path,
+        llm_client=llm_client,
+        overlay_path=getattr(runtime, "owner_style_profile_path", None),
         conversation_id=conversation_id,
         force=force,
     )
@@ -1265,12 +1266,13 @@ def _schedule_customer_memory_consolidation(
     force: bool = False,
 ) -> None:
     """在私聊回合或老板插话后后台异步触发熟客长期记忆抽取与合并，零阻塞主回复。"""
+    llm_client = getattr(runtime, "llm_client", None)
     if env_bool("MAHJONG_CUSTOMER_MEMORY_CONSOLIDATION_ENABLED", True) and isinstance(
-        runtime.llm_client, OpenAICompatibleAgentClient
+        llm_client, OpenAICompatibleAgentClient
     ):
         CUSTOMER_MEMORY_CONSOLIDATOR.schedule(
             store=runtime.store,
-            llm_client=runtime.llm_client,
+            llm_client=llm_client,
             conversation_id=conversation_id,
             customer_id=customer_id,
             force=force,
@@ -1285,17 +1287,20 @@ def _deliver_casual_sticker_if_selected(
     recipient_id: str,
     trace_id: str,
     raw_payload: dict[str, Any],
+    explicit_sticker_id: str = "",
+    target_type: str = "direct",
 ) -> None:
-    """在私聊文字回复确认送达后，受控补发经 Sticker RAG 与冷却校验的收藏表情。"""
+    """在私聊（闲聊/主业务）或托管群暖场文字回复确认送达后，受控补发经白名单与冷却校验的收藏表情。"""
     if not recipient_id or not env_bool("MAHJONG_WECHATY_CASUAL_STICKER_RAG_ENABLED", True):
         return
-    sticker_id = ""
-    for turn in reversed(runtime.store.recent_turns(conversation_id, limit=20)):
-        if turn.role == ConversationRole.ASSISTANT and turn.trace_id == trace_id:
-            candidate = turn.metadata.get("sticker_id")
-            if isinstance(candidate, str) and candidate.strip():
-                sticker_id = candidate.strip()
-            break
+    sticker_id = str(explicit_sticker_id or "").strip()
+    if not sticker_id and target_type == "direct":
+        for turn in reversed(runtime.store.recent_turns(conversation_id, limit=20)):
+            if turn.role == ConversationRole.ASSISTANT and turn.trace_id == trace_id:
+                candidate = turn.metadata.get("sticker_id")
+                if isinstance(candidate, str) and candidate.strip():
+                    sticker_id = candidate.strip()
+                break
     if not sticker_id or not CASUAL_STICKER_COOLDOWN.can_send(conversation_id):
         return
     binding = {key: raw_payload.get(key) for key in BRIDGE_BINDING_FIELDS if raw_payload.get(key)}
@@ -1305,7 +1310,7 @@ def _deliver_casual_sticker_if_selected(
             "/send-sticker",
             payload={
                 "to": recipient_id,
-                "target_type": "direct",
+                "target_type": target_type,
                 "exact_target": True,
                 "source_trace_id": f"{trace_id}:sticker",
                 "sticker_id": sticker_id,
@@ -1320,14 +1325,14 @@ def _deliver_casual_sticker_if_selected(
         runtime.trace_recorder.record(
             trace_id,
             "agent_wechat_casual_sticker_delivered",
-            {"sticker_id": sticker_id, "ok": ok, "status": status},
+            {"sticker_id": sticker_id, "target_type": target_type, "ok": ok, "status": status},
             level="INFO" if ok else "WARN",
         )
     except Exception as exc:
         runtime.trace_recorder.record(
             trace_id,
             "agent_wechat_casual_sticker_failed",
-            {"sticker_id": sticker_id, "error_type": type(exc).__name__, "error": str(exc)},
+            {"sticker_id": sticker_id, "target_type": target_type, "error_type": type(exc).__name__, "error": str(exc)},
             level="WARN",
         )
 
@@ -1397,13 +1402,45 @@ def deliver_queued_channel_reply(runtime: AgentRuntime, observation: dict) -> No
                 conversation_id=conversation_id,
                 customer_id=observation["sender_id"],
             )
+            agent_result_payload = evidence.get("route_result", {}).get("agent_result")
+            explicit_sticker = (
+                str(agent_result_payload.get("sticker_id") or "").strip()
+                if isinstance(agent_result_payload, dict)
+                else ""
+            )
             _deliver_casual_sticker_if_selected(
                 runtime,
                 conversation_id=conversation_id,
                 recipient_id=str(observation.get("sender_id") or "").strip(),
                 trace_id=trace_id,
                 raw_payload=evidence.get("raw_payload") if isinstance(evidence.get("raw_payload"), dict) else {},
+                explicit_sticker_id=explicit_sticker,
+                target_type="direct",
             )
+            CASUAL_STICKER_COOLDOWN.record_turn(conversation_id)
+        elif state == "accepted" and observation["is_room"]:
+            scoped_payload = evidence.get("route_result", {}).get("scoped_group_reply")
+            group_sticker = (
+                str(scoped_payload.get("sticker_id") or "").strip()
+                if isinstance(scoped_payload, dict)
+                else ""
+            )
+            group_room_id = (
+                str(scoped_payload.get("room_id") or "").strip()
+                if isinstance(scoped_payload, dict)
+                else ""
+            )
+            if group_sticker and group_room_id:
+                _deliver_casual_sticker_if_selected(
+                    runtime,
+                    conversation_id=conversation_id,
+                    recipient_id=group_room_id,
+                    trace_id=trace_id,
+                    raw_payload=evidence.get("raw_payload") if isinstance(evidence.get("raw_payload"), dict) else {},
+                    explicit_sticker_id=group_sticker,
+                    target_type="group",
+                )
+            CASUAL_STICKER_COOLDOWN.record_turn(conversation_id)
     runtime.trace_recorder.record(observation["trace_id"], "agent_wechat_ingress_reply_completed", {
         "delivery_state": state,
         **rejection,
@@ -3314,19 +3351,20 @@ def handle_wechaty_casual_chat(
             )
             dice_roll: int | None = None
             if selected_sticker_id:
-                dice_min = env_int("MAHJONG_WECHATY_CASUAL_STICKER_DICE_MIN", 4)
-                dice_passed, dice_roll = roll_sticker_send_dice(min_roll=dice_min)
-                if not dice_passed:
-                    runtime.trace_recorder.record(
-                        trace_id,
-                        "casual_chat_sticker_dice_skipped",
-                        {
-                            "sticker_id": selected_sticker_id,
-                            "dice_roll": dice_roll,
-                            "dice_min": dice_min,
-                        },
-                    )
-                    selected_sticker_id = ""
+                dice_min = env_int("MAHJONG_WECHATY_CASUAL_STICKER_DICE_MIN", 1)
+                if dice_min > 1:
+                    dice_passed, dice_roll = roll_sticker_send_dice(min_roll=dice_min)
+                    if not dice_passed:
+                        runtime.trace_recorder.record(
+                            trace_id,
+                            "casual_chat_sticker_dice_skipped",
+                            {
+                                "sticker_id": selected_sticker_id,
+                                "dice_roll": dice_roll,
+                                "dice_min": dice_min,
+                            },
+                        )
+                        selected_sticker_id = ""
             reply_meta = {
                 "delivery_status": "pending_operator_send",
                 "message_type": "casual_chat",
@@ -4600,13 +4638,13 @@ def _reviewed_group_vibe_banter_reply(
     runtime: AgentRuntime,
     trace_id: str,
     room_id: str,
-) -> str:
-    """在托管群非组局闲聊时受控评估 1 句活人暖场接梗；只用公开群消息并须过公开审查。"""
+) -> tuple[str, str]:
+    """在托管群非组局闲聊时受控评估 1 句活人暖场接梗与可选表情包；只用公开群消息并须过公开审查。"""
     if not env_bool("MAHJONG_GROUP_VIBE_BANTER_ENABLED", False):
-        return ""
+        return "", ""
     GROUP_VIBE_COOLDOWN.record_group_message(room_id)
     if not GROUP_VIBE_COOLDOWN.can_banter(room_id):
-        return ""
+        return "", ""
     recent_public: list[dict[str, str]] = []
     for turn in runtime.store.recent_turns(message.conversation_id, limit=10):
         content = str(getattr(turn, "content", "") or "").strip()
@@ -4616,6 +4654,15 @@ def _reviewed_group_vibe_banter_reply(
         recent_public.append({"sender": sender, "text": content})
     board_state = runtime.store.get_group_board_state(room_id) if hasattr(runtime.store, "get_group_board_state") else None
     board_summary = str(getattr(board_state, "rendered_text", "") or "")
+    sticker_candidates: list[dict[str, Any]] = []
+    if (
+        env_bool("MAHJONG_WECHATY_CASUAL_STICKER_RAG_ENABLED", True)
+        and CASUAL_STICKER_COOLDOWN.can_send(message.conversation_id)
+    ):
+        sticker_candidates = retrieve_sticker_candidates(
+            resolve_sticker_index_db_path(),
+            str(message.text or ""),
+        )
     try:
         with llm_conversation_scope(f"group-vibe:{room_id}"):
             outcome = evaluate_group_vibe_banter(
@@ -4625,14 +4672,16 @@ def _reviewed_group_vibe_banter_reply(
                 recent_public_messages=recent_public,
                 board_summary=board_summary,
                 cooldown=GROUP_VIBE_COOLDOWN,
+                sticker_candidates=sticker_candidates,
                 trace_id=trace_id,
             )
     except Exception as exc:
         runtime.trace_recorder.record(trace_id, "group_vibe_banter_failed", {"error": str(exc)}, level="WARN")
-        return ""
+        return "", ""
     if not outcome.get("should_reply") or not outcome.get("reply_to_user"):
-        return ""
+        return "", ""
     text = str(outcome["reply_to_user"]).strip()
+    selected_sticker_id = str(outcome.get("sticker_id") or "").strip()
     public_message = UserMessage(
         conversation_id=message.conversation_id,
         sender_id="group_participant",
@@ -4645,6 +4694,7 @@ def _reviewed_group_vibe_banter_reply(
         objective_status="completed",
         reasoning_summary=str(outcome.get("reasoning_summary") or ""),
         reply_to_user=text,
+        sticker_id=selected_sticker_id,
         tool_calls=[],
         needs_human=False,
         stop_reason={"can_stop": True, "why": "单句群聊暖场等待公开内容审查。", "pending_work": [], "depends_on_tool_results": False},
@@ -4667,12 +4717,16 @@ def _reviewed_group_vibe_banter_reply(
         review_scope="group_auto_reply",
     )
     if review is None or review.error is not None or not review.result.get("approved") or review.result.get("needs_human"):
-        return ""
+        return "", ""
     if customer_visible_text_contract_violations(text):
-        return ""
+        return "", ""
     GROUP_VIBE_COOLDOWN.mark_sent(room_id)
-    runtime.trace_recorder.record(trace_id, "group_vibe_banter_approved", {"room_id": room_id, "reply": text})
-    return text
+    runtime.trace_recorder.record(
+        trace_id,
+        "group_vibe_banter_approved",
+        {"room_id": room_id, "reply": text, **({"sticker_id": selected_sticker_id} if selected_sticker_id else {})},
+    )
+    return text, selected_sticker_id
 
 
 def build_agent_wechat_scoped_group_reply(payload: dict, message: UserMessage, *,
@@ -4684,9 +4738,16 @@ def build_agent_wechat_scoped_group_reply(payload: dict, message: UserMessage, *
     room_id = _wechaty_room_identity(payload)[0]
     # 公开话术只确认或澄清，不能把托管任务的私聊和工具结果加入群回复。
     if intent not in AGENT_WECHAT_GROUP_BUSINESS_INTENTS:
-        banter = _reviewed_group_vibe_banter_reply(payload, message, runtime=runtime, trace_id=trace_id, room_id=room_id)
+        banter, banter_sticker = _reviewed_group_vibe_banter_reply(
+            payload, message, runtime=runtime, trace_id=trace_id, room_id=room_id
+        )
         if banter:
-            return {"room_id": room_id, "source_message_id": payload["source_message_id"], "text": banter}, {
+            return {
+                "room_id": room_id,
+                "source_message_id": payload["source_message_id"],
+                "text": banter,
+                **({"sticker_id": banter_sticker} if banter_sticker else {}),
+            }, {
                 "category": "group_vibe_banter",
                 "source": "group_vibe_banter",
             }
@@ -5128,7 +5189,10 @@ def route_channel_raw_to_agent(
         else:
             is_owner_self_sidecar = (
                 agent_wechat_self_message(payload)
-                and is_owner_self_chat_thread(str(raw_id or ""), own_username=str(payload.get("sender_id") or ""))
+                and is_owner_self_chat_thread(
+                    str(raw_id or ""),
+                    own_username=str(raw.get("account_id") or os.getenv("MAHJONG_AGENT_WECHAT_ACCOUNT") or ""),
+                )
             )
             observe_only = (
                 False

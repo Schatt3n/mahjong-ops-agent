@@ -1,9 +1,9 @@
-"""微信私聊闲聊场景的表情包动态召回（Sticker RAG）与冷却频控。
+"""微信私聊与托管群表情包候选供给（小库全量直给 / 大库动态召回）与冷却频控。
 
 职责边界：
 - 数据源为本机只读 SQLite 索引（``wechat_sticker_index``），按文件元信息缓存索引；
-- 每轮按当前来话毫秒级召回最贴合的 Top-K 候选表情注入动态消息，不污染系统前缀缓存；
-- 仅返回实际命中语境的候选（无命中返回空列表），绝不硬塞无关表情；
+- 启用表情数在紧凑目录阈值内（默认 ≤40）时全量直给模型，由大模型结合完整多轮语境自主挑选，
+  避免词面 TF-IDF 漏掉潜台词；超过阈值时自动回退为按当前来话毫秒级召回 Top-K 候选；
 - 后端确定性校验白名单归属、会话冷却轮数与冷却时间，防止模型幻觉编造 ID 或刷屏。
 """
 
@@ -28,6 +28,7 @@ DEFAULT_STICKER_INDEX_DB_PATH = Path("data/agent_runtime.stickers.sqlite3")
 _STICKER_ID_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
 _DEFAULT_TOP_K = 3
 _MIN_SCORE_THRESHOLD = 1.6
+_FULL_CATALOG_MAX_SIZE = 40
 
 
 @dataclass(slots=True, frozen=True)
@@ -41,10 +42,11 @@ class _IndexedSticker:
     weighted_terms: dict[str, float]
 
     def to_candidate_dict(self) -> dict[str, Any]:
-        """投影为注入当前轮动态上下文的紧凑候选结构，控制额外 token 开销。"""
+        """投影为注入当前轮动态上下文的紧凑候选结构，附带适用与禁忌语境供模型自主决策。"""
         return {
             "sticker_id": self.sticker_id,
             "meaning": self.meaning,
+            "suitable": list(self.suitable_contexts[:2]),
             "avoid": list(self.avoid_contexts[:2]),
         }
 
@@ -151,13 +153,20 @@ def retrieve_sticker_candidates(
     *,
     top_k: int = _DEFAULT_TOP_K,
     min_score: float = _MIN_SCORE_THRESHOLD,
+    full_catalog_max_size: int = _FULL_CATALOG_MAX_SIZE,
 ) -> list[dict[str, Any]]:
-    """按当前来话动态召回最契合的 Top-K 收藏表情候选；无明显语境命中时返回空列表。"""
+    """获取本轮可供模型自主挑选的启用表情候选。
+
+    小库（启用数 ≤ ``full_catalog_max_size``）直接全量返回，避免词面检索漏掉潜台词与多轮情绪；
+    大库（启用数 > ``full_catalog_max_size``）自动回退为按当前来话 TF-IDF 动态召回 Top-K。
+    """
     if db_path is None or top_k <= 0:
         return []
     index = _load_sticker_index(db_path)
     if index is None or not index.stickers:
         return []
+    if full_catalog_max_size > 0 and len(index.stickers) <= full_catalog_max_size:
+        return [item.to_candidate_dict() for item in index.stickers]
     query_terms = _extract_terms(query)
     if not query_terms:
         return []
@@ -183,7 +192,7 @@ def retrieve_sticker_candidates(
 class StickerCooldownTracker:
     """按会话控制自动发表情包的冷却频率（最小轮数 + 最小时间间隔），防止刷屏。"""
 
-    def __init__(self, *, min_turns: int = 4, min_seconds: float = 600.0) -> None:
+    def __init__(self, *, min_turns: int = 2, min_seconds: float = 180.0) -> None:
         self.min_turns = max(0, int(min_turns))
         self.min_seconds = max(0.0, float(min_seconds))
         self._lock = threading.Lock()

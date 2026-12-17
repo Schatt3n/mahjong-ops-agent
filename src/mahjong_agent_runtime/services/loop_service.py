@@ -24,6 +24,11 @@ from ..domains.context_builders.outbound_reply_plan import (
     reconcile_approved_bubbles,
     resolve_selected_quote,
 )
+from ..domains.context_builders.sticker_rag import (
+    resolve_sticker_index_db_path,
+    retrieve_sticker_candidates,
+    validate_selected_sticker,
+)
 from ..hooks import HookManager
 from ..models import AgentAction, AgentRuntimeResult, ToolResult, UserMessage
 from ..progress import ProgressMonitor
@@ -385,6 +390,7 @@ class AgentLoop:
         )
         reply_bubbles: list[str] = []
         reply_quote: dict[str, str] | None = None
+        selected_sticker_id = ""
         if final_reply.strip() and actions and is_private_conversation(message):
             last_action = actions[-1]
             reply_bubbles = reconcile_approved_bubbles(
@@ -395,6 +401,12 @@ class AgentLoop:
             if last_action.quote_ref:
                 _, quote_ref_map = build_reply_quote_candidates(self.store, message)
                 reply_quote = resolve_selected_quote(last_action.quote_ref, quote_ref_map)
+            if last_action.sticker_id:
+                sticker_candidates = retrieve_sticker_candidates(
+                    resolve_sticker_index_db_path(),
+                    str(message.text or ""),
+                )
+                selected_sticker_id = validate_selected_sticker(last_action.sticker_id, sticker_candidates)
         return AgentRuntimeResult(
             trace_id=trace_id,
             conversation_id=message.conversation_id,
@@ -405,6 +417,7 @@ class AgentLoop:
             state_transitions=transitions,
             reply_bubbles=reply_bubbles,
             reply_quote=reply_quote,
+            sticker_id=selected_sticker_id,
         )
 
     def fresh_turn_budgets(self) -> TurnBudgets:

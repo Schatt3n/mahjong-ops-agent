@@ -58,17 +58,26 @@ def _create_test_sticker_db(path: Path) -> Path:
     return path
 
 
-def test_sticker_rag_retrieves_matching_enabled_stickers_only(tmp_path: Path) -> None:
-    """命中语境返回对应启用表情，禁用表情与无关文本不误召回。"""
+def test_sticker_rag_small_catalog_full_and_large_catalog_fallback(tmp_path: Path) -> None:
+    """小库全量直给启用表情（含适用与禁忌语境），大库超阈值时回退 TF-IDF 动态召回。"""
     db_path = _create_test_sticker_db(tmp_path / "stickers.sqlite3")
 
-    hits = retrieve_sticker_candidates(db_path, "今天股票赚大钱了，太爽了", top_k=3)
+    # 小库（启用数 ≤40）全量直给模型自选，即使来话未包含字面词也返回所有启用表情，禁用表情仍过滤。
+    full_catalog = retrieve_sticker_candidates(db_path, "请问地铁二号线怎么换乘", top_k=3)
+    assert len(full_catalog) == 2
+    assert {h["sticker_id"] for h in full_catalog} == {
+        "0fe7e7b0f6445613dcab3822be1cc84e",
+        "1aaa730cbc412f6eee2bcb63591ca92f",
+    }
+    assert all("suitable" in h and "avoid" in h for h in full_catalog)
+
+    # 超出小库阈值（如 full_catalog_max_size=1）自动回退 TF-IDF 词面召回。
+    hits = retrieve_sticker_candidates(db_path, "今天股票赚大钱了，太爽了", top_k=3, full_catalog_max_size=1)
     assert len(hits) >= 1
     assert hits[0]["sticker_id"] == "0fe7e7b0f6445613dcab3822be1cc84e"
     assert all(h["sticker_id"] != "deadbeefdeadbeefdeadbeefdeadbeef" for h in hits)
 
-    # 完全无关的普通消息不应硬塞不相关表情。
-    empty = retrieve_sticker_candidates(db_path, "请问地铁二号线怎么换乘", top_k=3)
+    empty = retrieve_sticker_candidates(db_path, "请问地铁二号线怎么换乘", top_k=3, full_catalog_max_size=1)
     assert empty == []
 
 
@@ -99,7 +108,6 @@ def test_handle_wechaty_casual_chat_persists_validated_sticker_metadata(monkeypa
     monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_CHAT_REPLY_ENABLED", "true")
     monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_STICKER_RAG_ENABLED", "true")
     monkeypatch.setenv("MAHJONG_WECHAT_STICKER_INDEX_DB_PATH", str(db_path))
-    monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_STICKER_DICE_MIN", "1")
     monkeypatch.setattr(app, "CASUAL_STICKER_COOLDOWN", StickerCooldownTracker(min_turns=2, min_seconds=60.0))
 
     client = StaticAgentClient(
@@ -207,3 +215,100 @@ def test_sticker_dice_gate_respects_threshold() -> None:
     assert roll_sticker_send_dice(min_roll=4, randint_fn=lambda a, b: 6) == (True, 6)
     assert roll_sticker_send_dice(min_roll=4, randint_fn=lambda a, b: 3) == (False, 3)
     assert roll_sticker_send_dice(min_roll=4, randint_fn=lambda a, b: 1) == (False, 1)
+
+
+def test_group_vibe_banter_accepts_whitelisted_sticker_and_rejects_unknown(tmp_path: Path) -> None:
+    """群聊暖场接梗可附带白名单内的合法表情包，非法或幻觉 ID 自动丢弃。"""
+    from mahjong_agent_runtime.domains.group_vibe_banter import evaluate_group_vibe_banter
+
+    db_path = _create_test_sticker_db(tmp_path / "stickers.sqlite3")
+    candidates = retrieve_sticker_candidates(db_path, "群里调侃")
+
+    good_client = StaticAgentClient(
+        outputs=[
+            json.dumps(
+                {
+                    "should_reply": True,
+                    "reasoning_summary": "群友轻松调侃，回一句短话配个委屈撒娇表情。",
+                    "reply_to_user": "这波确实扎心了",
+                    "sticker_id": "1aaa730cbc412f6eee2bcb63591ca92f",
+                },
+                ensure_ascii=False,
+            )
+        ]
+    )
+    ok_res = evaluate_group_vibe_banter(
+        llm_client=good_client,
+        room_id="room-1@chatroom",
+        current_text="老板今天怎么还没摇齐人呀",
+        recent_public_messages=[],
+        sticker_candidates=candidates,
+    )
+    assert ok_res["should_reply"] is True
+    assert ok_res["sticker_id"] == "1aaa730cbc412f6eee2bcb63591ca92f"
+
+    bad_client = StaticAgentClient(
+        outputs=[
+            json.dumps(
+                {
+                    "should_reply": True,
+                    "reasoning_summary": "测试幻觉表情 ID 拦截。",
+                    "reply_to_user": "马上就齐了",
+                    "sticker_id": "ffffffffffffffffffffffffffffffff",
+                },
+                ensure_ascii=False,
+            )
+        ]
+    )
+    bad_res = evaluate_group_vibe_banter(
+        llm_client=bad_client,
+        room_id="room-1@chatroom",
+        current_text="老板今天怎么还没摇齐人呀",
+        recent_public_messages=[],
+        sticker_candidates=candidates,
+    )
+    assert bad_res["should_reply"] is True
+    assert bad_res["sticker_id"] == ""
+
+
+def test_main_runtime_validates_and_exposes_selected_sticker_id(monkeypatch, tmp_path: Path) -> None:
+    """私聊主业务上下文提供全量启用表情目录，模型选出的合法 sticker_id 进入返回结果。"""
+    db_path = _create_test_sticker_db(tmp_path / "stickers.sqlite3")
+    monkeypatch.setenv("MAHJONG_WECHAT_STICKER_INDEX_DB_PATH", str(db_path))
+    monkeypatch.setenv("MAHJONG_WECHATY_CASUAL_STICKER_RAG_ENABLED", "true")
+
+    client = StaticAgentClient(
+        outputs=[
+            json.dumps(
+                {
+                    "goal": "轻松回应熟客并附带合适表情",
+                    "objective_status": "completed",
+                    "reasoning_summary": "熟客打趣，轻松回一句并配表情。",
+                    "reply_to_user": "哈哈稳的，来了直接开",
+                    "sticker_id": "1aaa730cbc412f6eee2bcb63591ca92f",
+                    "tool_calls": [],
+                    "needs_human": False,
+                    "stop_reason": {"can_stop": True, "why": "已完成回复。", "pending_work": [], "depends_on_tool_results": False},
+                },
+                ensure_ascii=False,
+            )
+        ]
+    )
+    runtime = AgentRuntime(
+        store=InMemoryAgentStore(),
+        llm_client=client,
+        trace_recorder=InMemoryTraceRecorder(),
+        reply_self_review_enabled=False,
+    )
+    res = runtime.handle_user_message(
+        UserMessage(
+            conversation_id="wechaty:contact:u_old_friend",
+            sender_id="u_old_friend",
+            sender_name="阿明",
+            text="今晚手气肯定旺",
+            message_id="m_main_stk_1",
+        )
+    )
+    assert res.final_reply == "哈哈稳的，来了直接开"
+    assert res.sticker_id == "1aaa730cbc412f6eee2bcb63591ca92f"
+    assert res.to_dict().get("sticker_id") == "1aaa730cbc412f6eee2bcb63591ca92f"
