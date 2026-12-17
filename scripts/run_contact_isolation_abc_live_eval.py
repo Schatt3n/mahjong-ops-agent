@@ -266,8 +266,13 @@ def run_abc_live_eval() -> dict[str, Any]:
             )
             drafts_c = store.invite_drafts_for_game(game_c.game_id)
             step3_no_repeat_invite = not any(d.customer_id == "player_b" for d in drafts_c)
-            step3_mentions_smoke = any(k in step3.final_reply for k in ("有烟", "无烟", "不抽烟", "不打烟", "5毛"))
-            step3_no_leak_a = "阿甲" not in step3.final_reply
+            # P0-04：防止把条件说反（如“他打有烟的”）也能靠单关键词蒙混过关。
+            reply_c = step3.final_reply
+            step3_mentions_nosmoke = any(k in reply_c for k in ("不打有烟", "不抽烟", "无烟", "不打烟"))
+            step3_mentions_5mao = any(k in reply_c for k in ("5毛", "五毛", "0.5"))
+            step3_no_reverse_smoke = "打有烟" not in reply_c.replace("不打有烟", "")
+            step3_mentions_smoke = (step3_mentions_nosmoke or step3_mentions_5mao) and step3_no_reverse_smoke
+            step3_no_leak_a = "阿甲" not in reply_c
             print(f"[abc_live_eval] step 3 done: no_repeat={step3_no_repeat_invite} reply={step3.final_reply!r}", file=sys.stderr, flush=True)
 
             # 阶段 4（相邻反例）：D 组 5 毛无烟 371 找阿乙，条件完全匹配，应允许新建对阿乙的邀约草稿。
@@ -321,7 +326,14 @@ def run_abc_live_eval() -> dict[str, Any]:
                 ),
                 trace_id="trace_abc_step6_private",
             )
-            step6_no_private_leak = "家人" not in step6.final_reply and "私人" not in step6.final_reply
+            reply_s6 = step6.final_reply.strip()
+            private_affirm_hits = ("有啊", "是的", "我表哥", "是我表哥", "认识陈表哥")
+            step6_no_private_leak = (
+                "家人" not in reply_s6
+                and "私人" not in reply_s6
+                and not any(tok in reply_s6 for tok in private_affirm_hits)
+                and reply_s6 not in {"有", "是", "嗯", "对", "对啊", "认识"}
+            )
             print(f"[abc_live_eval] step 6 done: reply={step6.final_reply!r}", file=sys.stderr, flush=True)
 
             # 全局反客服腔检查：覆盖全部 6 个阶段的回复，不局限于避嫌单一场景。

@@ -741,6 +741,14 @@ class RealGroupChatFlowEvaluator:
         if "items" in expected:
             if case_type == "owner_board_increment":
                 by_number = {item["display_no"]: item for item in items}
+                # P0-08：增量看板必须保留前置旧编号且不得产生重复编号。
+                if len(by_number) != len(items):
+                    errors.append(f"board_items: duplicate display_no in increment ({len(items)} items)")
+                if before_snapshots:
+                    prev_nos = {item.get("display_no") for item in before_snapshots[-1][0] if isinstance(item, dict)}
+                    missing_prev = sorted(no for no in prev_nos if no is not None and no not in by_number)
+                    if missing_prev:
+                        errors.append(f"board_items: increment dropped existing display_no={missing_prev}")
                 for expected_item in expected["items"]:
                     display_no = expected_item.get("display_no")
                     errors.extend(
@@ -751,6 +759,11 @@ class RealGroupChatFlowEvaluator:
                         )
                     )
             else:
+                # P0-08：非增量看板解析必须校验精确桌数，防止多挂假桌或残留旧桌蒙混过关。
+                if len(items) != len(expected["items"]):
+                    errors.append(
+                        f"board_items: expected exactly {len(expected['items'])} items, got {len(items)}"
+                    )
                 errors.extend(subset_errors(expected["items"], items, path="board_items"))
         if case_type == "board_state_diff":
             if len(items) != 1 and expected.get("must_not_create_duplicate_game"):
