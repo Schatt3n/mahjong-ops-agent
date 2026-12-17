@@ -1131,12 +1131,16 @@ def test_handle_wechaty_casual_chat_reviews_reply_before_return(monkeypatch, tmp
     generation, review = (call["messages"] for call in client.calls)
     main = runtime.context_builder.build(message, trace_id="trace_main").messages
     interaction = app.WECHATY_CASUAL_CHAT_PROMPT_PATH.with_name("owner_interaction.md").read_text(encoding="utf-8").strip()
-    for system in (generation[0]["content"], main[0]["content"].partition("【主 Agent 请求合同】")[0]):
-        assert system.count(interaction) == 1
-        assert ("【本店老板口吻档案】" in system) == with_profile
-        assert (habit in system) == with_profile
-        if with_profile:
-            assert system.index(interaction) < system.index(habit)
+    casual_system = generation[0]["content"]
+    main_system = main[0]["content"].partition("【主 Agent 请求合同】")[0]
+    # 主流程保留完整麻将馆互动规则与老板习惯；纯闲聊（style_mode="casual"）剔除麻将业务杂音。
+    assert main_system.count(interaction) == 1
+    assert interaction not in casual_system
+    assert ("【本店老板口吻档案】" in main_system) == with_profile
+    assert (habit in main_system) == with_profile
+    assert habit not in casual_system
+    if with_profile:
+        assert main_system.index(interaction) < main_system.index(habit)
     assert all(habit not in item["content"] for item in [generation[-1], main[-1], *review])
 
     # 同一会话换来话后，变化只体现在动态消息，静态前缀可直接复用。
