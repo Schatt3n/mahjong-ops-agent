@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ...retrieval import LocalSearchDocument, rank_documents_fts5
+
 OWNER_STYLE_PROFILE_ENV_VAR = "MAHJONG_WECHAT_OWNER_STYLE_PROFILE_PATH"
 _PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
 _INTERACTION_PATH = _PROMPTS_DIR / "owner_interaction.md"
@@ -50,6 +52,8 @@ class _IndexedStyleExample:
     bad: str
     tags: tuple[str, ...]
     weighted_terms: dict[str, float]
+    domain: str = ""
+    source: str = "base"
 
     def to_reference_dict(self) -> dict[str, str]:
         """投影为注入当前轮上下文的紧凑字典，控制每轮附加 token 开销。"""
@@ -168,6 +172,16 @@ def _build_index_from_dict(data: dict[str, Any]) -> _StyleLibraryIndex:
                 bad=bad,
                 tags=tags,
                 weighted_terms=weighted,
+                domain=(
+                    raw_domain
+                    if (raw_domain := _clean_text(entry.get("domain"), limit=20).lower()) in {"casual", "business"}
+                    else ""
+                ),
+                source=(
+                    raw_source
+                    if (raw_source := _clean_text(entry.get("_source"), limit=20).lower()) in {"overlay", "base"}
+                    else "base"
+                ),
             )
         )
 
@@ -214,7 +228,7 @@ def _merge_style_profiles(base: dict[str, Any] | None, overlay: dict[str, Any]) 
                 seen_good.add(good)
                 if scenario:
                     seen_scenario.add(scenario)
-                out.append(entry)
+                out.append({**entry, "_source": "overlay" if is_overlay else "base"})
         return out
 
     overlay_static = overlay.get("static_examples") if isinstance(overlay.get("static_examples"), list) else None
@@ -226,6 +240,11 @@ def _merge_style_profiles(base: dict[str, Any] | None, overlay: dict[str, Any]) 
         "tone_rules": _merge_str_list(overlay.get("tone_rules"), base.get("tone_rules")),
         "examples": _merge_examples(overlay.get("examples"), base.get("examples")),
     }
+    # 性格多维底色以本机 Overlay 为主（未配置时继承通用底座）。
+    if isinstance(overlay.get("persona_dimensions"), list):
+        merged["persona_dimensions"] = list(overlay["persona_dimensions"])
+    elif isinstance(base.get("persona_dimensions"), list):
+        merged["persona_dimensions"] = list(base["persona_dimensions"])
     if overlay_static is not None or base_static is not None:
         merged["static_examples"] = _merge_examples(
             overlay_static if overlay_static is not None else overlay.get("examples"),
@@ -286,28 +305,97 @@ def _get_style_index(path: Path | None) -> _StyleLibraryIndex | None:
     return index
 
 
-def _render_profile_dict(data: dict[str, Any]) -> str:
-    """把合法的口吻档案渲染为静态系统参考段；样本过多时只放少量底色样例以守住前缀缓存大小。"""
+_CASUAL_TAGS = frozenset({"闲聊", "日常", "吐槽", "互损", "调侃", "怀疑AI", "段子", "反损", "不扯打牌"})
+_BUSINESS_TAGS = frozenset({"查局", "组局", "371", "满房", "包间", "改时间", "退局", "避嫌", "档位", "订房", "催局", "邀约", "等桌"})
+
+
+def _is_pure_casual_example(example: _IndexedStyleExample) -> bool:
+    """按显式结构化字段（``domain`` 或纯闲聊 ``tags``）判断样例是否属于闲聊池，不做词面猜词。"""
+    if example.domain == "casual":
+        return True
+    if example.domain == "business":
+        return False
+    tag_set = set(example.tags)
+    if tag_set & _BUSINESS_TAGS:
+        return False
+    return bool(tag_set & _CASUAL_TAGS)
+
+
+def _is_pure_casual_entry_dict(entry: dict[str, Any]) -> bool:
+    """按显式 ``domain`` 或纯闲聊 ``tags`` 判断原始档案样例字典是否进入闲聊静态底色。"""
+    raw_domain = _clean_text(entry.get("domain"), limit=20).lower()
+    if raw_domain == "casual":
+        return True
+    if raw_domain == "business":
+        return False
+    raw_tags = entry.get("tags")
+    tag_set = {cleaned for item in (raw_tags if isinstance(raw_tags, list) else []) if (cleaned := _clean_text(item, limit=30))}
+    if tag_set & _BUSINESS_TAGS:
+        return False
+    return bool(tag_set & _CASUAL_TAGS)
+
+
+def _extract_persona_dimensions(data: dict[str, Any]) -> list[str]:
+    """解析可选的多维性格底色（只表达性格维度与流露语境，不锁死固定话术）。"""
+    raw = data.get("persona_dimensions")
+    if not isinstance(raw, list):
+        return []
+    lines: list[str] = []
+    for item in raw[:6]:
+        if isinstance(item, str):
+            cleaned = _clean_text(item, limit=180)
+            if cleaned:
+                lines.append(cleaned)
+        elif isinstance(item, dict):
+            trait = _clean_text(item.get("trait"), limit=32)
+            guidance = _clean_text(item.get("guidance"), limit=160)
+            if trait and guidance:
+                lines.append(f"{trait}：{guidance}")
+            elif guidance:
+                lines.append(guidance)
+    return lines
+
+
+def _render_profile_dict(data: dict[str, Any], *, style_mode: str = "full") -> str:
+    """把合法的口吻档案渲染为静态系统参考段；``casual`` 模式只渲染多维性格与纯闲聊样例。"""
+    casual_only = style_mode == "casual"
+    persona_dims = _extract_persona_dimensions(data)
     raw_habits = data.get("habits")
-    habits = [
-        cleaned
-        for item in (raw_habits if isinstance(raw_habits, list) else [])
-        if (cleaned := _clean_text(item))
-    ][:_MAX_HABITS]
+    habits = (
+        []
+        if casual_only
+        else [
+            cleaned
+            for item in (raw_habits if isinstance(raw_habits, list) else [])
+            if (cleaned := _clean_text(item))
+        ][:_MAX_HABITS]
+    )
 
     raw_tone_rules = data.get("tone_rules")
-    tone_rules = [
-        cleaned
-        for item in (raw_tone_rules if isinstance(raw_tone_rules, list) else [])
-        if (cleaned := _clean_text(item))
-    ][:_MAX_TONE_RULES]
+    tone_rules = (
+        []
+        if casual_only
+        else [
+            cleaned
+            for item in (raw_tone_rules if isinstance(raw_tone_rules, list) else [])
+            if (cleaned := _clean_text(item))
+        ][:_MAX_TONE_RULES]
+    )
 
     raw_static = data.get("static_examples")
-    source_examples = raw_static if isinstance(raw_static, list) else data.get("examples")
+    source_examples = (
+        data.get("examples")
+        if casual_only
+        else (raw_static if isinstance(raw_static, list) else data.get("examples"))
+    )
     examples: list[str] = []
     if isinstance(source_examples, list):
-        for entry in source_examples[:_STATIC_EXAMPLES]:
+        for entry in source_examples:
+            if len(examples) >= (_STATIC_EXAMPLES if not casual_only else 4):
+                break
             if not isinstance(entry, dict):
+                continue
+            if casual_only and not _is_pure_casual_entry_dict(entry):
                 continue
             scenario = _clean_text(entry.get("scenario"), limit=80)
             good = _clean_text(entry.get("good"), limit=160)
@@ -322,13 +410,23 @@ def _render_profile_dict(data: dict[str, Any]) -> str:
                 parts.append(f"避免：{bad}")
             examples.append("；".join(parts))
 
-    if not habits and not tone_rules and not examples:
+    if not persona_dims and not habits and not tone_rules and not examples:
         return ""
 
-    lines = [
-        "\n\n【本店老板口吻档案】",
-        "以下习惯与样例仅用于学习本门店平时微信聊天的底色、短句节奏与亲近感，务必因地制宜：结合当前顾客的熟络度、对方来话语气和当下话题灵活调整分寸，不要对所有人都生搬硬套同一种口吻；绝不能改变业务事实、权限边界、隐私限制或工具回执，也切勿把样例中的时间、人数、玩法、档位或昵称带入当前对话。",
-    ]
+    if casual_only:
+        lines = [
+            "\n\n【日常微信口吻与多维性格】",
+            "根据对方熟络度、当下话题和情绪自然切换不同性格维度，像真实朋友一样自由接话，绝不生搬硬套固定句式，也不要强行扯回麻将或门店：",
+        ]
+    else:
+        lines = [
+            "\n\n【本店老板口吻档案】",
+            "以下习惯与样例仅用于学习本门店平时微信聊天的底色、短句节奏与亲近感，务必因地制宜：结合当前顾客的熟络度、对方来话语气和当下话题灵活调整分寸，不要对所有人都生搬硬套同一种口吻；绝不能改变业务事实、权限边界、隐私限制或工具回执，也切勿把样例中的时间、人数、玩法、档位或昵称带入当前对话。",
+        ]
+    if persona_dims:
+        lines.append("性格多维底色（按话题与熟络度自然流露，不套模板）：")
+        for item in persona_dims:
+            lines.append(f"- {item}")
     if habits:
         lines.append("常用表达习惯：")
         for item in habits:
@@ -344,7 +442,7 @@ def _render_profile_dict(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def render_owner_style_profile_section(path: Path | None) -> str:
+def render_owner_style_profile_section(path: Path | None, *, style_mode: str = "full") -> str:
     """读取并融合通用底座与本机口吻档案，渲染为附加到系统提示词末尾的静态参考段。
 
     当路径未设置、文件不存在、JSON 非法或缺少有效内容时返回空串，确保运行时安全降级。
@@ -352,13 +450,14 @@ def render_owner_style_profile_section(path: Path | None) -> str:
     cache_key, payload = _load_profile_payload_and_key(path)
     if cache_key is None or payload is None:
         return ""
-    cached = _RENDER_CACHE.get(cache_key)
+    mode_key = (*cache_key, style_mode)
+    cached = _RENDER_CACHE.get(mode_key)
     if cached is not None:
         return cached
-    rendered = _render_profile_dict(payload)
-    if len(_RENDER_CACHE) > 32:
+    rendered = _render_profile_dict(payload, style_mode=style_mode)
+    if len(_RENDER_CACHE) > 64:
         _RENDER_CACHE.clear()
-    _RENDER_CACHE[cache_key] = rendered
+    _RENDER_CACHE[mode_key] = rendered
     return rendered
 
 
@@ -368,11 +467,13 @@ def retrieve_owner_style_examples(
     *,
     top_k: int = _DEFAULT_RETRIEVE_TOP_K,
     scene_hint: str = "",
+    domain: str = "all",
 ) -> list[dict[str, str]]:
-    """按当前顾客来话与场景提示，从本地风格样本库毫秒级动态召回最相关的 Top-K 口吻参考。
+    """按当前顾客来话与场景提示，基于统一 FTS5 引擎毫秒级动态召回 Top-K 口吻参考。
 
-    只返回与当前语境最贴合的紧凑对照字典，注入当前轮动态消息而不破坏系统前缀缓存；
-    当档案不存在或库为空时安全返回空列表。
+    - ``domain="casual"`` 严格仅在纯日常闲聊池内召回（绝不混入麻将组局/邀约样本）；
+    - 本机个人样本位于合并列表靠前位置，给予温和优先权重以更贴合老板真实口吻；
+    - 当档案不存在或库为空时安全返回空列表。
     """
     if path is None or top_k <= 0:
         return []
@@ -380,37 +481,44 @@ def retrieve_owner_style_examples(
     if index is None or not index.examples:
         return []
 
+    pool = (
+        [item for item in index.examples if _is_pure_casual_example(item)]
+        if domain == "casual"
+        else list(index.examples)
+    )
+    if not pool:
+        return []
+
     query_text = " ".join(part.strip() for part in (query, scene_hint) if part and part.strip())
-    query_terms = _extract_terms(query_text)
-    if not query_terms:
-        return [item.to_reference_dict() for item in index.examples[: min(2, top_k)]]
+    if not query_text:
+        return [item.to_reference_dict() for item in pool[: min(2, top_k)]]
 
-    scored: list[tuple[float, int, _IndexedStyleExample]] = []
-    for idx, example in enumerate(index.examples):
-        score = 0.0
-        for term in query_terms:
-            weight = example.weighted_terms.get(term)
-            if weight:
-                # 2-gram/3-gram 精准短语命中给予更高区分度，单字命中作为弱召回兜底。
-                gram_bonus = 2.2 if len(term) >= 2 else 0.6
-                score += weight * gram_bonus * index.idf.get(term, 1.0)
-        if score > 0.0:
-            # 轻度长度归一化，避免超长样本靠堆词占便宜。
-            norm = math.sqrt(max(4, len(example.weighted_terms)))
-            scored.append((score / norm, -idx, example))
-
-    if not scored:
-        return [item.to_reference_dict() for item in index.examples[: min(2, top_k)]]
-
-    scored.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
-    return [item.to_reference_dict() for _, _, item in scored[:top_k]]
+    docs: list[LocalSearchDocument] = []
+    for idx, example in enumerate(pool):
+        # 显式按样本来源加权：本机个人 Overlay 样本优先于仓库通用底座。
+        personal_boost = 1.15 if example.source == "overlay" else 1.0
+        docs.append(
+            LocalSearchDocument(
+                doc_id=f"style_{idx}",
+                text=f"{example.customer_said} {example.scenario} {example.good}",
+                tags=" ".join(example.tags),
+                weight=personal_boost,
+                payload=example,
+            )
+        )
+    hits = rank_documents_fts5(query_text, docs, top_k=top_k, recency_half_life_days=0.0)
+    if hits:
+        return [hit.payload.to_reference_dict() for hit in hits if isinstance(hit.payload, _IndexedStyleExample)]
+    return [item.to_reference_dict() for item in pool[: min(2, top_k)]]
 
 
-def owner_system_prompt(prompt_path: Path, profile_path: Path | None) -> str:
-    """只拼接静态文本以复用前缀缓存，来话、关系、实时处境和动态风格召回由各入口动态消息提供。"""
+def owner_system_prompt(prompt_path: Path, profile_path: Path | None, *, style_mode: str = "full") -> str:
+    """只拼接静态文本以复用前缀缓存；``style_mode="casual"`` 过滤麻将业务噪音。"""
     task = prompt_path.read_text(encoding="utf-8")
+    if style_mode == "casual":
+        return task + render_owner_style_profile_section(profile_path, style_mode="casual")
     interaction = _INTERACTION_PATH.read_text(encoding="utf-8").strip()
-    return f"{task}\n\n{interaction}" + render_owner_style_profile_section(profile_path)
+    return f"{task}\n\n{interaction}" + render_owner_style_profile_section(profile_path, style_mode="full")
 
 
 __all__ = [

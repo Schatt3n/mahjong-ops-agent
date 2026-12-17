@@ -223,3 +223,54 @@ def test_default_base_profile_loads_out_of_box_and_merges_with_local_overlay(mon
     # 本机未覆盖的通用麻将场景（如换档问局）仍能从仓库底座动态召回。
     merged_hits = retrieve_owner_style_examples(overlay, "五毛的还有吗", top_k=2)
     assert merged_hits and "一块" in merged_hits[0]["good"]
+
+
+def test_casual_style_mode_filters_mahjong_noise_and_supports_persona_dimensions(tmp_path: Path) -> None:
+    """闲聊模式应过滤麻将组局噪音、渲染多维性格底色，并仅在纯日常池内召回。"""
+    from mahjong_agent_runtime.domains.context_builders.owner_style_profile import (
+        render_owner_style_profile_section,
+        retrieve_owner_style_examples,
+    )
+
+    profile = tmp_path / "casual-persona.json"
+    profile.write_text(
+        json.dumps(
+            {
+                "version": 3,
+                "persona_dimensions": [
+                    {"trait": "探索欲与好奇心", "guidance": "遇到不懂的新鲜事会自然好奇追问咋赚钱。"},
+                    {"trait": "幽默与接梗快", "guidance": "讲段子从生活里随手取材，不硬编麻将梗。"},
+                ],
+                "habits": [
+                    "查到三缺一直接报缺口。",
+                    "微信聊天简短自然。",
+                ],
+                "examples": [
+                    {
+                        "scenario": "熟客查局",
+                        "customer_said": "今晚七点有三缺一吗",
+                        "good": "有，七点三缺一，来吗？",
+                        "tags": ["查局", "三缺一"],
+                    },
+                    {
+                        "scenario": "朋友怀疑是不是AI",
+                        "customer_said": "不是，到底是不是ai啊",
+                        "good": "？我不是人难道是鬼啊[捂脸]",
+                        "tags": ["闲聊", "怀疑AI"],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    casual_section = render_owner_style_profile_section(profile, style_mode="casual")
+    assert "探索欲与好奇心" in casual_section
+    assert "幽默与接梗快" in casual_section
+    assert "三缺一" not in casual_section
+    assert "凑一桌" not in casual_section
+
+    casual_hits = retrieve_owner_style_examples(profile, "不是，到底是不是ai啊", top_k=4, domain="casual")
+    assert casual_hits
+    assert "鬼啊" in casual_hits[0]["good"]
+    assert all("三缺一" not in item["good"] and "邀约" not in item.get("scenario", "") for item in casual_hits)

@@ -2989,7 +2989,8 @@ def handle_wechaty_casual_chat(
             runtime.owner_style_profile_path,
             str(message.text or ""),
             top_k=4,
-            scene_hint="闲聊 熟客",
+            scene_hint="日常 闲聊",
+            domain="casual",
         )
         if style_refs:
             context_payload["owner_style_references"] = style_refs
@@ -3016,7 +3017,11 @@ def handle_wechaty_casual_chat(
             )
             if sticker_candidates:
                 context_payload["sticker_candidates"] = sticker_candidates
-        prompt = owner_system_prompt(WECHATY_CASUAL_CHAT_PROMPT_PATH, runtime.owner_style_profile_path)
+        prompt = owner_system_prompt(
+            WECHATY_CASUAL_CHAT_PROMPT_PATH,
+            runtime.owner_style_profile_path,
+            style_mode="casual",
+        )
         messages = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps(context_payload, ensure_ascii=False, sort_keys=True)},
