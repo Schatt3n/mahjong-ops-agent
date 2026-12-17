@@ -949,6 +949,8 @@ async function handleSend({ body, config, client, directory, switches, adapter, 
       idempotencyKey,
       manual: true,
       requireManualScope: false,
+      ownerSelfAck: true,
+      ownerSelfUsername: ownUsername,
     })
     const state = await client.waitForSend(intent.id, { timeoutMs: config.sendWaitTimeoutMs })
     const payload = statePayload(state || intent)

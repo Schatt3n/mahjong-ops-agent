@@ -319,7 +319,7 @@ export class AgentWechatClient {
   /** 提交文本外发；同一 Idempotency-Key 重放会返回原始结果。 */
   async sendText({ threadId, text, idempotencyKey, quote = null, mentions = null, replySource = null,
     manual = false, requireManualScope = false, scopedGroupReply = null, incomingReply = false,
-    legacyManagedGroupReply = false }) {
+    legacyManagedGroupReply = false, ownerSelfAck = false, ownerSelfUsername = '' }) {
     if (!idempotencyKey) throw new Error('idempotencyKey is required')
     if (replySource && await this.checkForOwnerReply(threadId, replySource)) {
       throw new UpstreamError('owner already replied', { status: 409, code: 'owner_already_replied' })
@@ -327,9 +327,14 @@ export class AgentWechatClient {
     const body = { threadId, text }
     if (quote) body.quote = quote
     if (mentions) body.mentions = mentions
-    await this.#checkSendPermission(threadId, manual, () => requireManualScope, {
-      scopedGroupReply, incomingReply: incomingReply || Boolean(replySource), legacyManagedGroupReply,
-    })
+    const isVerifiedSelfAck = ownerSelfAck === true && (
+      threadId === 'filehelper' || (Boolean(ownerSelfUsername) && threadId === ownerSelfUsername)
+    )
+    if (!isVerifiedSelfAck) {
+      await this.#checkSendPermission(threadId, manual, () => requireManualScope, {
+        scopedGroupReply, incomingReply: incomingReply || Boolean(replySource), legacyManagedGroupReply,
+      })
+    }
     return this.request(`/v1/accounts/${encodeURIComponent(this.accountId)}/sends`, {
       method: 'POST',
       headers: { 'Idempotency-Key': idempotencyKey },
