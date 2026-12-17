@@ -21,16 +21,16 @@ from mahjong_agent_runtime.stores.sqlite import SQLiteAgentStore
 
 
 class _StubLLMClient:
-    """确定性桩模型客户端，用于验证记忆抽取与冲突合并流程。"""
+    """确定性桩模型客户端，与 AgentLLMClient.complete 真实签名严格对齐。"""
 
     def __init__(self, content: str) -> None:
         self._content = content
         self.calls: list[list[dict]] = []
 
-    def complete(self, *, messages, budget, trace_id, step_index):
-        del budget, trace_id, step_index
+    def complete(self, messages, *, trace_id: str, timeout_seconds: float) -> str:
+        del trace_id, timeout_seconds
         self.calls.append(messages)
-        return SimpleNamespace(content=self._content)
+        return self._content
 
 
 class LocalFtsSearchTests(unittest.TestCase):

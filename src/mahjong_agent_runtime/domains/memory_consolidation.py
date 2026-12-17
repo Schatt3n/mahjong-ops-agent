@@ -17,7 +17,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ..budget import TokenBudget
 from ..models import ConversationRole, CustomerMemoryFact, now
 from ..stores.customer_memory_common import (
     VALID_MEMORY_CATEGORIES,
@@ -216,15 +215,15 @@ def consolidate_customer_memory(
         "recent_turns": dialogue,
     }
     response = llm_client.complete(
-        messages=[
+        [
             {"role": "system", "content": prompt_text},
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
         ],
-        budget=TokenBudget(max_tokens_per_call=700, max_calls_per_turn=1),
         trace_id=f"mem-consolidate:{cid}",
-        step_index=0,
+        timeout_seconds=25.0,
     )
-    operations = parse_consolidation_operations(str(getattr(response, "content", "") or ""))
+    raw_content = response if isinstance(response, str) else str(getattr(response, "content", "") or "")
+    operations = parse_consolidation_operations(raw_content)
     if not operations:
         return []
     return apply_consolidation_operations(
