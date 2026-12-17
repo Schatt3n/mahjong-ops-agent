@@ -106,7 +106,7 @@ def reconcile_approved_bubbles(
 
 def _compact_quote_preview(text: str) -> str:
     """将待引用消息压缩为单行短预览，控制动态上下文 token 开销。"""
-    compact = re.sub(r"\s+", " ", str(text or "")).strip()
+    compact = " ".join(str(text or "").split())
     if len(compact) <= _MAX_QUOTE_TEXT_CHARS:
         return compact
     return compact[: _MAX_QUOTE_TEXT_CHARS - 1] + "…"
