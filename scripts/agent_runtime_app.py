@@ -109,6 +109,7 @@ from mahjong_agent_runtime.domains.context_builders.sticker_rag import (  # noqa
     validate_selected_sticker,
 )
 from mahjong_agent_runtime.domains.memory_consolidation import AsyncMemoryConsolidator  # noqa: E402
+from mahjong_agent_runtime.domains.owner_voice_harvester import AsyncOwnerVoiceHarvester  # noqa: E402
 from mahjong_agent_runtime.llm import (  # noqa: E402
     auxiliary_api_key, auxiliary_api_protocol, auxiliary_response_format, completion_diagnostics, default_base_url,
     is_completion_transport_timeout, llm_conversation_scope,
@@ -235,6 +236,10 @@ CASUAL_STICKER_COOLDOWN = StickerCooldownTracker(
 CUSTOMER_MEMORY_CONSOLIDATOR = AsyncMemoryConsolidator(
     min_interval_seconds=float(os.getenv("MAHJONG_CUSTOMER_MEMORY_MIN_INTERVAL_SECONDS", "45.0") or "45.0"),
     min_turns_between_runs=int(os.getenv("MAHJONG_CUSTOMER_MEMORY_MIN_TURNS", "2") or "2"),
+)
+OWNER_VOICE_HARVESTER = AsyncOwnerVoiceHarvester(
+    min_interval_seconds=float(os.getenv("MAHJONG_OWNER_VOICE_HARVEST_MIN_INTERVAL_SECONDS", "60.0") or "60.0"),
+    min_turns_between_runs=int(os.getenv("MAHJONG_OWNER_VOICE_HARVEST_MIN_TURNS", "4") or "4"),
 )
 DEFAULT_WECHATY_AGENT_WHITELIST: set[str] = set()
 WECHAT_DISPLAY_QUOTE_PATTERN = re.compile(
@@ -1216,6 +1221,26 @@ def _confirm_delivered_private_game_offer(
     return None
 
 
+def _schedule_owner_voice_harvest(
+    runtime: AgentRuntime,
+    *,
+    conversation_id: str,
+    force: bool = False,
+) -> None:
+    """后台异步触发老板语料、微信内点评与用户反应的自动沉淀旁路，零阻塞主回复。"""
+    if not env_bool("MAHJONG_OWNER_VOICE_AUTO_HARVEST_ENABLED", True):
+        return
+    if not isinstance(runtime.llm_client, OpenAICompatibleAgentClient):
+        return
+    OWNER_VOICE_HARVESTER.schedule(
+        store=runtime.store,
+        llm_client=runtime.llm_client,
+        overlay_path=runtime.owner_style_profile_path,
+        conversation_id=conversation_id,
+        force=force,
+    )
+
+
 def _schedule_customer_memory_consolidation(
     runtime: AgentRuntime,
     *,
@@ -1224,17 +1249,17 @@ def _schedule_customer_memory_consolidation(
     force: bool = False,
 ) -> None:
     """在私聊回合或老板插话后后台异步触发熟客长期记忆抽取与合并，零阻塞主回复。"""
-    if not env_bool("MAHJONG_CUSTOMER_MEMORY_CONSOLIDATION_ENABLED", True):
-        return
-    if not isinstance(runtime.llm_client, OpenAICompatibleAgentClient):
-        return
-    CUSTOMER_MEMORY_CONSOLIDATOR.schedule(
-        store=runtime.store,
-        llm_client=runtime.llm_client,
-        conversation_id=conversation_id,
-        customer_id=customer_id,
-        force=force,
-    )
+    if env_bool("MAHJONG_CUSTOMER_MEMORY_CONSOLIDATION_ENABLED", True) and isinstance(
+        runtime.llm_client, OpenAICompatibleAgentClient
+    ):
+        CUSTOMER_MEMORY_CONSOLIDATOR.schedule(
+            store=runtime.store,
+            llm_client=runtime.llm_client,
+            conversation_id=conversation_id,
+            customer_id=customer_id,
+            force=force,
+        )
+    _schedule_owner_voice_harvest(runtime, conversation_id=conversation_id, force=force)
 
 
 def _deliver_casual_sticker_if_selected(
