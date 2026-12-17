@@ -109,6 +109,10 @@ from mahjong_agent_runtime.domains.context_builders.sticker_rag import (  # noqa
     validate_selected_sticker,
 )
 from mahjong_agent_runtime.domains.memory_consolidation import AsyncMemoryConsolidator  # noqa: E402
+from mahjong_agent_runtime.domains.owner_self_chat_sidecar import (  # noqa: E402
+    handle_owner_self_chat_command,
+    is_owner_self_chat_thread,
+)
 from mahjong_agent_runtime.domains.owner_voice_harvester import AsyncOwnerVoiceHarvester  # noqa: E402
 from mahjong_agent_runtime.llm import (  # noqa: E402
     auxiliary_api_key, auxiliary_api_protocol, auxiliary_response_format, completion_diagnostics, default_base_url,
@@ -4634,6 +4638,115 @@ def persist_wechat_owner_reply(runtime: AgentRuntime, *, channel: str, thread_id
     return recorded
 
 
+def _resolve_owner_self_chat_contact(runtime: AgentRuntime, query: str) -> list[dict[str, str]]:
+    """按备注名/昵称/ID 精准匹配熟客，供老板自聊旁路写入记忆时防歧义。"""
+    needle = str(query or "").strip().lower()
+    if not needle:
+        return []
+    candidates: dict[str, dict[str, str]] = {}
+    # 1. 先查适配器本机联系人目录（包含最新微信备注与昵称）。
+    try:
+        resolved = request_local_json(
+            "/contacts/resolve",
+            payload={"query": query, "kind": "direct"},
+            timeout_seconds=3.0,
+        )
+        for item in (resolved.get("matches") or []):
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip()
+            name = str(item.get("displayName") or item.get("remark") or item.get("nickname") or cid).strip()
+            if cid:
+                candidates[cid] = {"customer_id": cid, "display_name": name}
+    except Exception:
+        pass
+    # 2. 补充检索 Runtime 客户表（仅精确匹配备注、昵称或 ID，避免“张三”误命中“张三丰”）。
+    for cid, profile in getattr(runtime.store, "customers", {}).items():
+        names = [
+            str(getattr(profile, "display_name", "") or ""),
+            str(getattr(profile, "nickname", "") or ""),
+            str(getattr(profile, "remark", "") or ""),
+            str(cid),
+        ]
+        if any(needle == n.strip().lower() for n in names if n.strip()):
+            candidates.setdefault(
+                str(cid),
+                {"customer_id": str(cid), "display_name": str(getattr(profile, "display_name", "") or cid)},
+            )
+    # 仅当合并去重后的精确候选总数为 1 时视为唯一命中；存在重名或未命中时均由调用方拒绝写入。
+    return list(candidates.values())
+
+
+def _dispatch_owner_self_chat_sidecar(
+    runtime: AgentRuntime,
+    *,
+    thread_id: str,
+    source_id: str,
+    text: str,
+    trace_id: str,
+) -> None:
+    """在独立后台守护线程执行老板自聊/filehelper 旁路指令，并在完成后发回极简确认。"""
+    def _worker() -> None:
+        try:
+            def _set_switch(path: str, enabled: bool) -> bool:
+                try:
+                    resp = request_local_json(path, payload={"enabled": bool(enabled)}, timeout_seconds=4.0)
+                    return bool(resp.get("ok"))
+                except Exception:
+                    return False
+
+            def _get_health() -> dict:
+                try:
+                    return request_local_json("/health", timeout_seconds=3.0)
+                except Exception:
+                    return {}
+
+            llm = runtime.llm_client if isinstance(runtime.llm_client, OpenAICompatibleAgentClient) else None
+            outcome = handle_owner_self_chat_command(
+                text=text,
+                store=runtime.store,
+                llm_client=llm,
+                overlay_path=runtime.owner_style_profile_path,
+                resolve_contact=lambda q: _resolve_owner_self_chat_contact(runtime, q),
+                set_auto_send=lambda en: _set_switch("/auto-send", en),
+                set_send_channel=lambda en: _set_switch("/send-channel", en),
+                get_health=_get_health,
+            )
+            try:
+                if outcome.ack_text:
+                    try:
+                        request_local_json(
+                            "/send",
+                            payload={
+                                "to": thread_id,
+                                "text": outcome.ack_text,
+                                "source": "owner_self_chat_ack",
+                                "source_trace_id": trace_id,
+                                "source_message_id": f"self-ack:{source_id}",
+                            },
+                            timeout_seconds=8.0,
+                        )
+                    except Exception as exc:
+                        runtime.trace_recorder.record(
+                            trace_id,
+                            "owner_self_chat_ack_failed",
+                            {"action": outcome.action, "error": str(exc)},
+                            level="WARN",
+                        )
+            finally:
+                if outcome.post_ack_callback is not None:
+                    outcome.post_ack_callback()
+        except Exception as exc:  # noqa: BLE001 - 旁路线程绝不影响主服务
+            runtime.trace_recorder.record(
+                trace_id,
+                "owner_self_chat_sidecar_failed",
+                {"error_type": type(exc).__name__, "error": str(exc)},
+                level="WARN",
+            )
+
+    threading.Thread(target=_worker, name="owner-self-chat-sidecar", daemon=True).start()
+
+
 def record_agent_wechat_self_message(runtime: AgentRuntime, payload: dict, *, trace_id: str) -> dict:
     """仅将适配器识别的同一条店主私聊发件写进后续对话，群聊仍保留原始证据。"""
     channel = "agent-wechat"
@@ -4666,6 +4779,18 @@ def record_agent_wechat_self_message(runtime: AgentRuntime, payload: dict, *, tr
     if conversation_id != f"{native_conversation_namespace(channel)}:contact:{thread_id}" or raw.get("recall"):
         return result
     text, _ = text_from_wechaty_payload(payload)
+    own_username = str(payload.get("sender_id") or "").strip()
+    if is_owner_self_chat_thread(thread_id, own_username=own_username):
+        if text.strip():
+            _dispatch_owner_self_chat_sidecar(
+                runtime,
+                thread_id=thread_id,
+                source_id=source_id,
+                text=text,
+                trace_id=trace_id,
+            )
+        audit.update(reason="owner_self_chat_sidecar_dispatched")
+        return result
     recorded_at = datetime.now(DEFAULT_TZ)
     try:
         occurred_at = datetime.fromisoformat(str(raw.get("createdAt") or ""))

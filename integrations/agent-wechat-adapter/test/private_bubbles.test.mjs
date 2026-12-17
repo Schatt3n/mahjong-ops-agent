@@ -189,3 +189,45 @@ test('人工手动经 /send 发送含换行文本时保持单气泡原样发送'
     assert.equal(sentCalls[0].text, '第一句\n第二句')
   })
 })
+
+test('owner_self_chat_ack 仅允许发给 filehelper 或老板本人，且自动回复关闭时仍可回执', async () => {
+  const sentCalls = []
+  const client = {
+    accountId: 'acc',
+    contactPolicy: async () => ({ direct: false, group: false, recipients: [], observed: [], groupPermissions: [] }),
+    getSendByKey: async () => { throw Object.assign(new Error('not found'), { status: 404 }) },
+    sendText: async (req) => { sentCalls.push(req); return { id: 'send-ack-1' } },
+    waitForSend: async (id) => ({ id, state: 'accepted', accountId: 'acc', destination: 'filehelper', localMessageId: 'ack-1' }),
+  }
+  const directory = { hasExactContact: async () => true, resolve: async (t) => ({ exact: true, matches: [{ id: t, kind: 'direct' }], recommendedId: t }) }
+  const switches = new ControlSwitches({ sendChannelEnabled: true, autoSendReply: false })
+  const control = await startControlServer({
+    config: { controlHost: '127.0.0.1', controlPort: 0, dryRun: false, sendWaitTimeoutMs: 5000, requestBodyLimitBytes: 1024 * 1024 },
+    client,
+    directory,
+    switches,
+    adapter: { account: { id: 'acc' }, selfUsername: 'wxid_owner_self', cursor: '1' },
+    logger: { info() {}, warn() {}, error() {} },
+  })
+  const port = control.server.address().port
+  try {
+    const okRes = await fetch(`http://127.0.0.1:${port}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: 'filehelper', text: '[旁路] 已暂停自动回复', source: 'owner_self_chat_ack', source_trace_id: 'ack-1' }),
+    })
+    assert.equal(okRes.status, 200)
+    assert.equal(sentCalls.length, 1)
+    assert.equal(sentCalls[0].threadId, 'filehelper')
+
+    // 严禁借用 owner_self_chat_ack 发给外部联系人（显式 403 硬拒绝，绝不回退普通分支）。
+    const deniedRes = await fetch(`http://127.0.0.1:${port}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: 'wxid_stranger', text: '[旁路] 越权测试', source: 'owner_self_chat_ack' }),
+    })
+    assert.equal(deniedRes.status, 403)
+  } finally {
+    await control.close()
+  }
+})

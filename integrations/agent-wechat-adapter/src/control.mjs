@@ -757,7 +757,7 @@ export async function startControlServer({ config, client, directory, switches, 
         }
         const body = await readJsonBody(request, imageSend ? IMAGE_BODY_LIMIT : config.requestBodyLimitBytes,
           { privateBody: imageSend || stickerSend })
-        const result = await handleSend({ body, config, client, directory, switches, logger, imageSend, stickerSend })
+        const result = await handleSend({ body, config, client, directory, switches, adapter, logger, imageSend, stickerSend })
         sendJson(response, 200, result)
         return
       }
@@ -925,13 +925,43 @@ async function handleTyping({ body, config, client, switches, logger }) {
 }
 
 /** 执行一次外发；仅在控制面调用，业务权限和内容审查已在 Runtime 完成。 */
-async function handleSend({ body, config, client, directory, switches, logger, imageSend, stickerSend }) {
+async function handleSend({ body, config, client, directory, switches, adapter, logger, imageSend, stickerSend }) {
   // 备用桥接的账号及接入版本只在该桥接有效，延迟回复也不能跨传输外发。
   if ('agent_wechat_account' in body || 'agent_wechat_revision' in body) {
     throw new HttpError(409, 'WeChat transport changed; select the recipient again')
   }
   if (config.dryRun) throw new HttpError(409, 'dry_run mode does not send messages')
   if (!switches.sendChannelEnabled) throw new HttpError(409, 'send channel is disabled')
+  if (body.source === 'owner_self_chat_ack') {
+    const selfAckTarget = String(body.to || '').trim()
+    const ownUsername = String(adapter?.selfUsername || '').trim()
+    const allowedSelfTarget = selfAckTarget === 'filehelper' || (Boolean(ownUsername) && selfAckTarget === ownUsername)
+    if (imageSend || stickerSend || !allowedSelfTarget) {
+      throw new HttpError(403, 'owner_self_chat_ack is restricted to filehelper or self account')
+    }
+    const ackText = String(body.text || '').trim()
+    if (!ackText) throw new HttpError(400, 'text is required')
+    const anchor = String(body.source_trace_id || body.source_message_id || '').trim()
+    const idempotencyKey = sendIdempotencyKey({ sourceTraceId: anchor, target: selfAckTarget })
+    const intent = await client.sendText({
+      threadId: selfAckTarget,
+      text: ackText,
+      idempotencyKey,
+      manual: true,
+      requireManualScope: false,
+    })
+    const state = await client.waitForSend(intent.id, { timeoutMs: config.sendWaitTimeoutMs })
+    const payload = statePayload(state || intent)
+    return {
+      ok: payload.state === 'accepted',
+      to: selfAckTarget,
+      target_type: 'direct',
+      thread_id: selfAckTarget,
+      deduplicated: false,
+      ...payload,
+      reference_pending: false,
+    }
+  }
   const manual = body.source == null || body.source === 'human_approved_invite'
   const policy = await client.contactPolicy()
   const hasGroupOverlay = policy.groupPermissions?.some(entry => entry.mode === 'allowlist')

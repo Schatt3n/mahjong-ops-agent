@@ -26,8 +26,10 @@ from ..models import ConversationRole, now
 
 LOGGER = logging.getLogger(__name__)
 HARVESTER_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "owner_voice_harvester.md"
+PERSONA_SYNTHESIS_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "owner_persona_synthesis.md"
 _MAX_SAMPLES_PER_RUN = 4
 _DEFAULT_MAX_OVERLAY_EXAMPLES = 300
+_DEFAULT_SYNTHESIS_EVERY_N_SAMPLES = 12
 
 # 确定性末端安全拦截：严禁隐私标识与粗口脏话进入自动沉淀样本库。
 _SENSITIVE_OR_PROFANE_RE = re.compile(
@@ -237,6 +239,116 @@ def persist_harvested_feedback(
     return {"samples_added": samples_added, "lessons_logged": lessons_logged}
 
 
+def maybe_synthesize_owner_persona(
+    *,
+    llm_client: Any,
+    overlay_path: Path | None,
+    min_new_samples: int = _DEFAULT_SYNTHESIS_EVERY_N_SAMPLES,
+    force: bool = False,
+    current_time: datetime | None = None,
+) -> dict[str, Any]:
+    """每累积足够多的自动沉淀样本，后台综合分析并温和演进本机 ``persona_dimensions``。"""
+    if llm_client is None or not _is_writable_local_overlay(overlay_path):
+        return {"updated": False, "reason": "not_writable"}
+    assert overlay_path is not None
+    if not overlay_path.is_file():
+        return {"updated": False, "reason": "missing_overlay"}
+    try:
+        data = json.loads(overlay_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"updated": False, "reason": "invalid_json"}
+    if not isinstance(data, dict):
+        return {"updated": False, "reason": "invalid_root"}
+
+    examples = [item for item in (data.get("examples") or []) if isinstance(item, dict)]
+    auto_samples = [item for item in examples if item.get("auto_harvested")]
+    last_count = int(data.get("persona_last_synthesized_auto_count") or 0)
+    if not force and (len(auto_samples) - last_count) < max(1, int(min_new_samples)):
+        return {"updated": False, "reason": "threshold_not_met"}
+
+    sample_slice = (auto_samples[-25:] if auto_samples else examples[-25:])
+    if not sample_slice:
+        return {"updated": False, "reason": "no_samples"}
+
+    prompt_text = PERSONA_SYNTHESIS_PROMPT_PATH.read_text(encoding="utf-8")
+    payload = {
+        "current_persona_dimensions": data.get("persona_dimensions") or [],
+        "recent_samples": [
+            {
+                "domain": item.get("domain", ""),
+                "scenario": item.get("scenario", ""),
+                "customer_said": item.get("customer_said", ""),
+                "good": item.get("good", ""),
+            }
+            for item in sample_slice
+        ],
+    }
+    response = llm_client.complete(
+        [
+            {"role": "system", "content": prompt_text},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
+        trace_id="persona-synthesis",
+        timeout_seconds=25.0,
+    )
+    raw_content = response if isinstance(response, str) else str(getattr(response, "content", "") or "")
+    parsed = _extract_json_object(raw_content)
+    if not isinstance(parsed, dict) or parsed.get("should_update") is not True:
+        return {"updated": False, "reason": "model_kept_current"}
+
+    raw_dims = parsed.get("persona_dimensions")
+    if not isinstance(raw_dims, list):
+        return {"updated": False, "reason": "invalid_dimensions"}
+    cleaned_dims: list[dict[str, str]] = []
+    for item in raw_dims[:6]:
+        if not isinstance(item, dict):
+            continue
+        trait = str(item.get("trait") or "").strip()[:32]
+        guidance = str(item.get("guidance") or "").strip()[:160]
+        if trait and guidance and _is_safe_text(trait) and _is_safe_text(guidance):
+            cleaned_dims.append({"trait": trait, "guidance": guidance})
+    if not cleaned_dims:
+        return {"updated": False, "reason": "no_valid_dimensions"}
+
+    ts = (current_time or now()).isoformat()
+    summary = str(parsed.get("summary") or "").strip()[:200]
+    with _FILE_WRITE_LOCK:
+        # 写入前重新读取，避免覆盖并发新沉淀的样本；且绝不静默删除老板原有手工维护的性格维度。
+        latest = json.loads(overlay_path.read_text(encoding="utf-8"))
+        existing_dims = [item for item in (latest.get("persona_dimensions") or []) if isinstance(item, dict)]
+        new_traits = {str(item.get("trait") or "").strip() for item in cleaned_dims}
+        preserved_manual = [
+            item
+            for item in existing_dims
+            if not item.get("auto_synthesized") and str(item.get("trait") or "").strip() not in new_traits
+        ]
+        # 永远保留全部老板手工维护的维度，仅对新增自动综合维度做容量封顶。
+        auto_budget = max(0, 8 - len(preserved_manual))
+        auto_dims = [{**item, "auto_synthesized": True} for item in cleaned_dims[:auto_budget]]
+        latest["persona_dimensions"] = preserved_manual + auto_dims
+        latest["persona_last_synthesized_auto_count"] = len(auto_samples)
+        latest["persona_updated_at"] = ts
+        tmp_path = overlay_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(latest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, overlay_path)
+
+        journal_path = overlay_path.parent / "owner-persona-synthesis.jsonl"
+        with open(journal_path, "a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "timestamp": ts,
+                        "summary": summary,
+                        "auto_sample_count": len(auto_samples),
+                        "persona_dimensions": cleaned_dims,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    return {"updated": True, "summary": summary, "dimensions_count": len(cleaned_dims)}
+
+
 def _turn_role_for_harvester(turn: Any) -> str | None:
     """映射私聊历史轮次为旁路整理可见的明确角色。"""
     meta = turn.metadata if isinstance(getattr(turn, "metadata", None), dict) else {}
@@ -291,13 +403,23 @@ def harvest_owner_voice_and_feedback(
     samples, lessons = parse_harvested_feedback(raw_content)
     if not samples and not lessons:
         return {"samples_added": 0, "lessons_logged": 0}
-    return persist_harvested_feedback(
+    stats = persist_harvested_feedback(
         overlay_path,
         samples=samples,
         lessons=lessons,
         conversation_id=conversation_id,
         current_time=current_time,
     )
+    if stats["samples_added"] > 0:
+        try:
+            maybe_synthesize_owner_persona(
+                llm_client=llm_client,
+                overlay_path=overlay_path,
+                current_time=current_time,
+            )
+        except Exception as exc:  # noqa: BLE001 - 画像综合分析异常不影响已落盘样本
+            LOGGER.warning("owner persona synthesis skipped: %s", exc)
+    return stats
 
 
 class AsyncOwnerVoiceHarvester:
