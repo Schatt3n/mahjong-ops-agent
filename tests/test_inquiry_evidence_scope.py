@@ -143,7 +143,8 @@ def test_original_afternoon_inquiry_retains_empty_pool_proof_without_more_slots(
     assert contract['evidence_scope']['supports_narrower_empty_claim'] is True
     assert contract['evidence_scope']['criteria_completeness']=='not_assessed_by_retrieval'
     assert contract['game_query_strategy_contract']==game_query_strategy_contract()
-    assert '不强制每轮先复述空结果' in contract['game_query_strategy_contract']['query_result_reporting']
+    # 依据 2026-12-17 决议 D3：查空须先简短告知查空结果，报空后可收尾或顺嘴短问。
+    assert '严禁只反问要不要帮忙而漏答查空结果' in contract['game_query_strategy_contract']['query_result_reporting']
     assert not store.games and not store.waiting_demands and not store.scheduled_tasks
 
 

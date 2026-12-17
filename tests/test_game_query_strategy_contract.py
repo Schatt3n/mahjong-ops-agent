@@ -68,8 +68,9 @@ def test_empty_personal_matching_default_and_reporting_share_the_same_authority(
     strategy=game_query_strategy_contract()
     assert planning_contract()['game_query_strategy_contract']==strategy
     reporting=strategy['query_result_reporting']
-    assert '不强制每轮先复述空结果' in reporting
-    assert '相关的独立服务征询或必要追问也可推进当前目标' in reporting
+    # 依据 2026-12-17 决议 D3：查空须先简短报空，不再允许漏答查空只反问，也不强制必须反问。
+    assert '严禁只反问要不要帮忙而漏答查空结果' in reporting
+    assert '报空后可以直接一句收尾' in reporting
     assert '用户明确要求结果核对' in reporting
     assert '表达出来的查询结论不得虚构、反转或超出真实范围' in reporting
     default=strategy['empty_personal_matching_default']

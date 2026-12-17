@@ -43,7 +43,8 @@ def test_query_option_flexibility_preserves_authorized_recruitment_and_empty_hel
     """灵活性只针对无有效委托的查询，不撤销原有招募责任或把查询升级为授权。"""
     strategy = game_query_strategy_contract()
     empty = strategy['empty_personal_matching_default']
-    assert '尚未授权招募' in empty and '默认自然' in empty and 'waiting_user' in empty
+    # 依据 2026-12-17 决议 D3：查空先报空可收尾（completed），也可顺嘴短问（waiting_user）。
+    assert '尚未授权招募' in empty and '不再强制每次查空都必须反问' in empty and 'waiting_user' in empty
     assert '明确不需招募或已有招募委托' in empty
     assert '不授权建局、占座、招募或外发' in strategy['side_effect_boundary']
     assert '缺人数或档位仍可只读查局' in strategy['delegation_acceptance']['execution']
