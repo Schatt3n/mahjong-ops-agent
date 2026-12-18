@@ -241,6 +241,7 @@ def task_evidence_turns(
 
 def customer_authorization_evidence(
     store: AgentStore, message: UserMessage, *, same_table_offer: Callable[[ConversationTurn], bool] | None = None,
+    other_table_offer: Callable[[ConversationTurn], bool] | None = None,
     quoted_table_offer: str | None = None, include_customer_source: bool = False,
 ) -> list[dict[str, Any]]:
     """只使用本任务的本人来话及确实送达的本会话店家回复，排除撤回和系统记录。"""
@@ -261,7 +262,10 @@ def customer_authorization_evidence(
             continue
         row = {"speaker": speaker, "text": turn.content[:800]}
         if speaker == "shop" and same_table_offer is not None:
-            row["verified_same_table_offer"] = same_table_offer(turn)
+            matched_same = same_table_offer(turn)
+            row["verified_same_table_offer"] = matched_same
+            if not matched_same and other_table_offer is not None and other_table_offer(turn):
+                row["verified_other_table_offer"] = True
         elif speaker == "customer" and include_customer_source:
             row.update(source_message_id=metadata.get("source_message_id") or None, source_trace_id=turn.trace_id,
                        sent_at=turn.occurred_at.isoformat())

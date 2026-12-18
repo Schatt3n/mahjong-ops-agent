@@ -168,23 +168,34 @@ def game_offer_for_review(
     if not isinstance(result, dict):
         return None
     matches = result.get("matches") or []
-    if not isinstance(matches, list) or len(matches) != 1 or result.get("alternatives") or result.get("nearby_options"):
+    self_avoided = result.get("self_avoided_game_notices") or []
+    if result.get("alternatives") or result.get("nearby_options"):
         return None
-    match = matches[0]
-    if not isinstance(match, dict) or match.get("requires_timing_confirmation") is True:
+    if isinstance(matches, list) and len(matches) == 1:
+        match = matches[0]
+        if not isinstance(match, dict) or match.get("requires_timing_confirmation") is True:
+            return None
+        observed = match.get("game")
+        if not isinstance(observed, dict):
+            return None
+        game_id = observed.get("game_id")
+    elif not matches and isinstance(self_avoided, list) and len(self_avoided) == 1 and isinstance(self_avoided[0], dict):
+        # 唯一命中的本人主动避嫌提醒桌也属于已送达的同桌提议，方便顾客口语同意时核验授权。
+        game_id = self_avoided[0].get("game_id")
+        observed = None
+    else:
         return None
-    observed = match.get("game")
-    if not isinstance(observed, dict):
-        return None
-    game_id = observed.get("game_id")
     # 只有查询和独立审查看到的具体一桌能建立引用；主模型未填可选槽位不构成证据缺失。
     proposed_id = action.objective_state.get("active_game_id")
     if not isinstance(game_id, str) or not game_id or (proposed_id is not None and proposed_id != game_id):
         return None
     game = _available_game(store, game_id, message)
-    if game is None or _offer_terms(observed) != _offer_terms(game.to_dict()):
+    if game is None:
         return None
-    return {"game_id": game_id, "terms": _offer_terms(observed)}
+    game_terms = _offer_terms(game.to_dict())
+    if observed is not None and _offer_terms(observed) != game_terms:
+        return None
+    return {"game_id": game_id, "terms": game_terms}
 
 
 def table_duration_facts_for_reply(
