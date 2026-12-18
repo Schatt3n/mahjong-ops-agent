@@ -110,6 +110,7 @@ def current_game_search_reply_contract(
     alternatives: list[dict[str, Any]] | None = None,
     *,
     unfiltered_available_pool_empty: bool | None = None,
+    self_avoided_notices: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """投影实际查询范围及对客提示，不把局部空结果扩大成未过滤空池证明。
 
@@ -128,8 +129,9 @@ def current_game_search_reply_contract(
         applied_filters["requesting_party.seat_count"] = requested_seats
     unfiltered = not applied_filters
     alternatives = list(alternatives or [])
-    # 未提供未过滤局池证据时保持未知；有返回项时也不能被外部空池标记覆盖。
-    pool_empty = unfiltered_available_pool_empty if not matches and not alternatives else False
+    self_avoided_notices = list(self_avoided_notices or [])
+    # 未提供未过滤局池证据时保持未知；有返回项或本人主动避嫌可选桌时不能按纯空池强制先报“目前没有”。
+    pool_empty = unfiltered_available_pool_empty if not matches and not alternatives and not self_avoided_notices else False
     supports_narrower_empty_claim = pool_empty is True
     match_summaries = [
         str(item.get("game", {}).get("requirement", {}).get("user_visible_summary") or "").strip()
@@ -145,10 +147,12 @@ def current_game_search_reply_contract(
     alternative_summaries = [item for item in alternative_summaries if item]
     host_confirmation_count = sum(item.get("match_kind") == HOST_CONFIRMATION_REQUIRED for item in alternatives)
     status = "actionable_matches" if actionable_matches else (
-        "decision_required_alternatives" if alternatives or timing_confirmation_count else "no_actionable_match"
+        "decision_required_alternatives"
+        if alternatives or timing_confirmation_count or self_avoided_notices
+        else "no_actionable_match"
     )
     if unfiltered:
-        status = "unfiltered_pool_listing" if matches or alternatives else "unfiltered_pool_empty"
+        status = "unfiltered_pool_listing" if matches or alternatives or self_avoided_notices else "unfiltered_pool_empty"
     return {
         "source_tool": "search_current_games",
         "game_query_strategy_contract": game_query_strategy_contract(),

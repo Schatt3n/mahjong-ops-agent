@@ -396,6 +396,7 @@ def search_current_games(store: AgentStore, call: ToolCall, trace_id: str, conve
             "customer_reply_contract": current_game_search_reply_contract(
                 requirement, matches, alternatives,
                 unfiltered_available_pool_empty=unfiltered_available_pool_empty,
+                self_avoided_notices=self_avoided_notices,
             ),
         },
     )
