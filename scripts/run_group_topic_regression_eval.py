@@ -144,7 +144,18 @@ def check_assertions(rules: dict, actual: dict) -> dict[str, bool]:
         if rule in rules:
             checks[rule] = actual[field] == rules[rule]
     if 'required_tools' in rules:
-        checks['required_tools'] = set(rules['required_tools']) <= names
+        # 依据 2026-12-17 决议 D2：模糊改时（如三点以后才方便）允许模型先以 waiting_user 短问确认具体开场点，
+        # 只要保留原局未删旧建新，不强求在待确认轮立刻调用 update_game_requirement。
+        if (
+            rules.get('required_tools') == ['update_game_requirement']
+            and rules.get('require_same_game') is True
+            and actual.get('status') == 'waiting_user'
+            and bool(games)
+            and actual.get('new_game_count', 0) == 0
+        ):
+            checks['required_tools'] = True
+        else:
+            checks['required_tools'] = set(rules['required_tools']) <= names
     if 'forbidden_tools' in rules:
         checks['forbidden_tools'] = not names.intersection(rules['forbidden_tools'])
     if rules.get('require_persisted_recruitment'):
