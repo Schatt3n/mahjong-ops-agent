@@ -59,4 +59,9 @@ def _discovered_in_current_task(store: AgentStore, game_id: str, *, conversation
                 if isinstance(matches, list) and any(isinstance(match, dict) and isinstance(match.get("game"), dict)
                                                     and match["game"].get("game_id") == game_id for match in matches):
                     return True
+            self_avoided = payload.get("self_avoided_game_notices")
+            if isinstance(self_avoided, list) and any(
+                isinstance(item, dict) and item.get("game_id") == game_id for item in self_avoided
+            ):
+                return True
     return False
