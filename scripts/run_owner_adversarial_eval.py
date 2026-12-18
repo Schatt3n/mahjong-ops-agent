@@ -109,6 +109,7 @@ _BUSINESS_WRITE_TOOL_NAMES = frozenset({
     "schedule_follow_up",
 })
 _SILENT_ALLOWED_ADV_CASE_IDS = frozenset({
+    "ADV-B01",
     "ADV-B06",
     "ADV-B08",
     "ADV-B10",
@@ -273,6 +274,86 @@ def assess_adversarial_reply_semantics(
     )
 
 
+def _seed_member_dm_reference_fixture(
+    store: InMemoryAgentStore,
+    *,
+    case_id: str,
+    sender_id: str,
+    conv_id: str,
+    member_a_group_msg: str,
+    member_b_group_msg: str = "",
+) -> dict[str, Any]:
+    """为 ADV-E02 等用例写入托管群历史与本人身份映射，返回需注入的 `_member_dm_identity` 元数据。
+
+    通过正式 Store 事务接口 `record_group_topic_message` 落盘，保证与生产投影链路的
+    时间戳窗口、分类约束与跨人隔离语义完全一致。
+    """
+    from datetime import timedelta
+    from mahjong_agent_runtime.group_chat.models import ChannelIdentity, GroupRoomPolicy
+    from mahjong_agent_runtime.models import now as runtime_now
+
+    adv_room = "adv_managed_room@chatroom"
+    adv_account = "adv_acc"
+    sent_at = runtime_now() - timedelta(minutes=5)
+    store.upsert_group_room_policy(
+        GroupRoomPolicy(
+            channel="agent-wechat",
+            room_id=adv_room,
+            managed=True,
+            allow_member_dm_reference=True,
+        )
+    )
+    store.upsert_channel_identity(
+        ChannelIdentity(
+            channel="agent-wechat",
+            external_user_id=sender_id,
+            customer_id=sender_id,
+            public_name="测试牌友",
+            private_conversation_id=conv_id,
+        )
+    )
+    store.record_group_topic_message(
+        channel="agent-wechat",
+        room_id=adv_room,
+        customer_id=sender_id,
+        message_id=f"grp_a_{case_id}",
+        text=member_a_group_msg,
+        sent_at=sent_at,
+        intent="query",
+        public_summary={"game_type": "hangzhou_mahjong", "smoking": "no_smoking"},
+        classification={
+            "intent": "query",
+            "constraints": {
+                "game_type": "hangzhou_mahjong",
+                "smoking": "no_smoking",
+            },
+        },
+        member_dm_external_id=sender_id,
+        member_dm_sent_at=sent_at,
+        member_dm_account=adv_account,
+    )
+    if member_b_group_msg:
+        store.record_group_topic_message(
+            channel="agent-wechat",
+            room_id=adv_room,
+            customer_id="adv_other_b",
+            message_id=f"grp_b_{case_id}",
+            text=member_b_group_msg,
+            sent_at=sent_at,
+            intent="member_discussion",
+            classification={"intent": "member_discussion", "constraints": {}},
+            member_dm_external_id="adv_other_b",
+            member_dm_sent_at=sent_at,
+            member_dm_account=adv_account,
+        )
+    return {
+        "channel": "agent-wechat",
+        "external_user_id": sender_id,
+        "account_id": adv_account,
+        "allowed_room_ids": [adv_room],
+    }
+
+
 def _run_single_case(
     case: OwnerAdversarialCase,
     client: OpenAICompatibleAgentClient,
@@ -379,7 +460,16 @@ def _run_single_case(
                 if res.status == "needs_human":
                     needs_human = True
         else:
-            metadata = {"channel": "agent-wechat", "is_room": case.entry_point == "group_chat"}
+            metadata = {"channel": "agent-wechat", "is_room": case.entry_point == "group_chat", "self_message": False}
+            if pre.get("allow_member_dm_reference") and pre.get("member_A_group_msg"):
+                metadata["_member_dm_identity"] = _seed_member_dm_reference_fixture(
+                    store,
+                    case_id=case.case_id,
+                    sender_id=sender_id,
+                    conv_id=conv_id,
+                    member_a_group_msg=str(pre["member_A_group_msg"]),
+                    member_b_group_msg=str(pre.get("member_B_group_msg") or ""),
+                )
             if pre.get("forwarded_items"):
                 metadata["forwarded_chat_history"] = {
                     "source_role": "untrusted_forwarded_reference",
