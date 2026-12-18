@@ -337,7 +337,7 @@ def test_real_0103_hard_play_cutoff_requires_matching_agreed_table_end(
     with using_clock(lambda: prior_at):
         game, _ = store.create_game(conversation_id="host-thread", requirement=terms | extra_requirement, trace_id="seed", known_players=[{"customer_id": "host", "display_name": "发起人"}, *([{"customer_id": "other", "display_name": "牌友"}])], registered_by_customer_id="host")
         if "max_duration_hours" not in extra_requirement and "duration_hours" not in extra_requirement:
-            assert game.planned_end_at.isoformat() == "2026-11-26T23:30:00+08:00"
+            assert game.planned_end_at.isoformat() == "2026-11-27T00:30:00+08:00"
         lookup_planner = StaticAgentClient([action_json(objective_status="needs_tool", tool_calls=[{
             "name": "search_current_games", "arguments": {"lookup_scope": "specific_table", "requirement": terms},
             "reason": "按原桌线索查询",
