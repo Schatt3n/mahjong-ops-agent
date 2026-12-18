@@ -4,8 +4,10 @@ import { UpstreamError } from './client.mjs'
 
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp'])
 const VIDEO_TYPES = new Set(['video/mp4', 'video/quicktime', 'video/webm'])
+const AUDIO_TYPES = new Set(['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/webm'])
 const PREVIEW_VARIANTS = ['standard', 'original', 'thumbnail']
 const VIDEO_ORIGINAL_VARIANTS = ['original', 'normal', 'standard']
+const VOICE_VARIANTS = ['normal', 'original', 'standard']
 const TERMINAL_MEDIA_STATES = new Set(['recalled', 'expired', 'unsupported'])
 const ACTIVE_JOB_STATES = new Set(['queued', 'running'])
 const MAX_ORIGINAL_BYTES = 32 * 1024 * 1024
@@ -17,10 +19,11 @@ function validId(value) {
     value === value.trim() && value !== '.' && value !== '..' && !/\p{Cc}/u.test(value)
 }
 
-/** 从 Hub 消息类型识别支持的图片、表情包或视频，只投影类别用于历史展示及下载。 */
+/** 从 Hub 消息类型识别支持的图片、表情包、视频或语音，只投影类别用于历史展示及下载。 */
 export function mediaKindOf(message) {
   if (!message || message.recall) return null
   if (message.type === 3) return 'image'
+  if (message.type === 34) return 'voice'
   if (message.type === 43 || message.type === 62) return 'video'
   if (message.type === 47 || (message.type === 49 && message.appMessageType === 8)) return 'sticker'
   return null
@@ -40,8 +43,13 @@ async function requireMessage(client, accountId, threadId, messageId, signal) {
   throw new UpstreamError('message does not contain supported visual media', { status: 404, code: 'unsupported_media' })
 }
 
-/** 预览按 Hub 实际清晰度选择可展示的附件；图片原件只接受 original，视频原件按清晰度优先选择可用正片。 */
+/** 预览按 Hub 实际清晰度选择可展示的附件；图片原件只接受 original，视频与语音按可用正片优先选择。 */
 function selectAvailable(assets, representation, maxBytes, kind) {
+  if (kind === 'voice') {
+    const ready = VOICE_VARIANTS.flatMap(variant => assets.filter(asset => asset.state === 'available' &&
+      (asset.actualVariant === variant || asset.variant === variant) && AUDIO_TYPES.has(asset.contentType)))
+    return ready.find(asset => asset.byteLength <= maxBytes) ?? ready[0]
+  }
   if (kind === 'video') {
     if (representation === 'original') {
       const ready = VIDEO_ORIGINAL_VARIANTS.flatMap(variant => assets.filter(asset => asset.state === 'available' &&
@@ -116,9 +124,11 @@ export async function readObservedMedia(client, { accountId, threadId, messageId
   let assets = await list()
   let available = selectAvailable(assets, representation, maxBytes, kind)
   if (!available) {
-    const variants = kind === 'video'
-      ? (representation === 'original' ? VIDEO_ORIGINAL_VARIANTS : ['thumbnail'])
-      : (representation === 'original' ? ['original'] : PREVIEW_VARIANTS)
+    const variants = kind === 'voice'
+      ? VOICE_VARIANTS
+      : kind === 'video'
+        ? (representation === 'original' ? VIDEO_ORIGINAL_VARIANTS : ['thumbnail'])
+        : (representation === 'original' ? ['original'] : PREVIEW_VARIANTS)
     const candidates = variants.flatMap(variant => assets.filter(asset => asset.variant === variant &&
       !TERMINAL_MEDIA_STATES.has(asset.state) && asset.state !== 'available'))
     const candidate = candidates.find(asset => !(asset.advertisedByteLength > maxBytes))
@@ -140,12 +150,14 @@ export async function readObservedMedia(client, { accountId, threadId, messageId
     if (!available) throw unavailable(assets.filter(asset => variants.includes(asset.variant)), representation)
   }
 
-  // WXGF 预览需核对原件摘要，下载时仍返回微信原始格式；视频正片按视频 MIME 核验。
+  // WXGF 预览需核对原件摘要，下载时仍返回微信原始格式；视频正片与语音分别按视频/音频 MIME 核验。
   const derived = representation === 'preview' && available.contentType === 'image/x-wxgf'
   const expected = derived ? available.preview : available
-  const supported = kind === 'video' && representation === 'original'
-    ? VIDEO_TYPES.has(expected?.contentType)
-    : (IMAGE_TYPES.has(expected?.contentType) || (!derived && expected?.contentType === 'image/x-wxgf'))
+  const supported = kind === 'voice'
+    ? AUDIO_TYPES.has(expected?.contentType)
+    : kind === 'video' && representation === 'original'
+      ? VIDEO_TYPES.has(expected?.contentType)
+      : (IMAGE_TYPES.has(expected?.contentType) || (!derived && expected?.contentType === 'image/x-wxgf'))
   if (!supported) {
     throw new UpstreamError('media has no supported representation', { status: 404, code: 'media_preview_unavailable' })
   }

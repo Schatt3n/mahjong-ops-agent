@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import sqlite3
+import subprocess
+import threading
 import time
+import wave
 from dataclasses import dataclass, replace
 from http.client import HTTPException
 from pathlib import Path
@@ -26,8 +30,11 @@ from mahjong_agent_runtime.llm import (
 
 IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 VIDEO_MIME_TYPES = frozenset({"video/mp4", "video/quicktime", "video/webm"})
+AUDIO_MIME_TYPES = frozenset({"audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/webm"})
 VIDEO_ORIGINAL_VARIANTS = frozenset({"original", "normal", "standard"})
+VOICE_ORIGINAL_VARIANTS = frozenset({"normal", "original", "standard"})
 VISION_MAX_BYTES = 5 * 1024 * 1024
+VOICE_MAX_BYTES = 8 * 1024 * 1024
 DISPLAY_MAX_BYTES = 32 * 1024 * 1024
 
 
@@ -100,6 +107,28 @@ def observed_wechat_image(payload: object) -> WeChatImageRef | None:
     return WeChatImageRef(account_id, thread_id, message_id, kind, raw.get("direction") == "incoming")
 
 
+def observed_wechat_voice(payload: object) -> WeChatImageRef | None:
+    """识别微信原生语音消息（type=34），核验账号、会话与消息标识一致后返回读取引用。"""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("payload")
+    if not isinstance(raw, dict) or raw.get("recall") or raw.get("direction") not in ("incoming", "outgoing"):
+        return None
+    native_type = str(raw.get("native_type") or raw.get("type") or "")
+    if native_type != "34":
+        return None
+    identifiers = (raw.get("account_id"), raw.get("threadId"), raw.get("id"))
+    if not all(isinstance(value, str) and value.strip() == value and 0 < len(value) <= 512 for value in identifiers):
+        return None
+    account_id, thread_id, message_id = identifiers
+    is_room = thread_id.endswith("@chatroom")
+    conversation_id = f"wechaty:{'room' if is_room else 'contact'}:{thread_id}"
+    if (payload.get("message_id") != message_id or payload.get("source_message_id") != message_id
+            or payload.get("conversation_id") != conversation_id or payload.get("is_room") is not is_room):
+        return None
+    return WeChatImageRef(account_id, thread_id, message_id, "voice", raw.get("direction") == "incoming")
+
+
 def fetch_wechat_image(ref: WeChatImageRef, representation: str, *, token: str, max_bytes: int) -> WeChatImage:
     """使用服务端凭证从回环适配器读取媒体，核验返回格式并限制读取大小。"""
     if representation not in {"preview", "original"}:
@@ -130,6 +159,9 @@ def fetch_wechat_image(ref: WeChatImageRef, representation: str, *, token: str, 
             if representation == "original":
                 if mime in VIDEO_MIME_TYPES:
                     if variant not in VIDEO_ORIGINAL_VARIANTS or actual != "original":
+                        raise WeChatMediaError(404)
+                elif mime in AUDIO_MIME_TYPES:
+                    if variant not in VOICE_ORIGINAL_VARIANTS or actual != "original":
                         raise WeChatMediaError(404)
                 elif (
                     mime not in IMAGE_MIME_TYPES | {"image/x-wxgf", "application/octet-stream"}
@@ -288,3 +320,106 @@ def recognize_wechat_image(ref: WeChatImageRef, *, trace_id: str, token: str) ->
     return {"status": "recognized", "kind": ref.kind, "source_message_id": ref.message_id,
             "description": description, "visible_text": visible_text,
             "completion": completion_diagnostics(answer)}
+
+
+_WHISPER_MODEL_LOCK = threading.Lock()
+_WHISPER_MODEL_CACHE: dict[str, object] = {}
+
+
+def _decode_audio_to_pcm16k(content: bytes, mime: str) -> tuple[object, float]:
+    """将 WAV 或常见音频字节解码为 16kHz 单声道 float32 PCM 数组，返回 (pcm, 时长秒)。"""
+    import numpy as np
+
+    if mime in {"audio/wav", "audio/x-wav"} or content[:4] == b"RIFF":
+        with wave.open(io.BytesIO(content), "rb") as wf:
+            sample_rate = wf.getframerate()
+            channels = wf.getnchannels()
+            sample_width = wf.getsampwidth()
+            raw_frames = wf.readframes(wf.getnframes())
+        if sample_width == 2:
+            pcm = np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sample_width == 4:
+            pcm = np.frombuffer(raw_frames, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            raise ValueError(f"unsupported_wav_width:{sample_width}")
+        if channels > 1:
+            pcm = pcm.reshape(-1, channels).mean(axis=1)
+        duration = float(len(pcm)) / float(max(sample_rate, 1))
+        if sample_rate != 16000 and len(pcm) > 0:
+            x_old = np.linspace(0.0, 1.0, len(pcm), endpoint=False)
+            x_new = np.linspace(0.0, 1.0, max(1, int(len(pcm) * 16000 / sample_rate)), endpoint=False)
+            pcm = np.interp(x_new, x_old, pcm).astype(np.float32)
+        return pcm, round(duration, 2)
+
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+         "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
+        input=content,
+        capture_output=True,
+        timeout=15,
+        check=True,
+    )
+    pcm = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+    duration = round(float(len(pcm)) / 16000.0, 2)
+    return pcm, duration
+
+
+def _get_whisper_model(model_name: str) -> object:
+    """按模型名懒加载并缓存本地 faster-whisper 实例，避免每条语音重复冷启动。"""
+    with _WHISPER_MODEL_LOCK:
+        cached = _WHISPER_MODEL_CACHE.get(model_name)
+        if cached is not None:
+            return cached
+        from faster_whisper import WhisperModel
+
+        device = os.getenv("MAHJONG_ASR_DEVICE", "cpu").strip() or "cpu"
+        compute_type = os.getenv("MAHJONG_ASR_COMPUTE_TYPE", "int8").strip() or "int8"
+        model = WhisperModel(model_name, device=device, compute_type=compute_type)
+        _WHISPER_MODEL_CACHE[model_name] = model
+        return model
+
+
+def transcribe_audio_bytes(content: bytes, *, mime: str = "audio/wav") -> tuple[str, float, str]:
+    """使用本地 faster-whisper 将音频字节转写为简体中文文本，返回 (文本, 时长秒, provider)。"""
+    pcm, duration = _decode_audio_to_pcm16k(content, mime)
+    model_name = os.getenv("MAHJONG_ASR_MODEL", "base").strip() or "base"
+    model = _get_whisper_model(model_name)
+    segments, _info = model.transcribe(
+        pcm,
+        language="zh",
+        vad_filter=True,
+        initial_prompt="以下是简体中文微信聊天语音，涉及麻将馆约局、时间、底注、烟况和日常闲聊。",
+    )
+    transcript = "".join(str(seg.text or "") for seg in segments).strip()
+    return transcript, duration, f"faster_whisper:{model_name}"
+
+
+def transcribe_wechat_voice(ref: WeChatImageRef, *, trace_id: str, token: str) -> dict:
+    """从私聊入站语音消息读取音频并执行本地 ASR 转写，不将音频上传至第三方云。"""
+    _ = trace_id
+    if not ref.incoming or ref.thread_id.endswith("@chatroom"):
+        return {"status": "skipped", "reason": "voice_outside_private_ingress"}
+    try:
+        media = fetch_wechat_image(ref, "original", token=token, max_bytes=VOICE_MAX_BYTES)
+    except WeChatMediaError as exc:
+        return {"status": "unavailable", "reason": exc.reason}
+    try:
+        transcript, duration, provider = transcribe_audio_bytes(media.content, mime=media.mime)
+    except Exception as exc:
+        return {"status": "failed", "reason": type(exc).__name__}
+    if not transcript:
+        return {
+            "status": "empty",
+            "kind": "voice",
+            "source_message_id": ref.message_id,
+            "duration_seconds": duration,
+            "provider": provider,
+        }
+    return {
+        "status": "transcribed",
+        "kind": "voice",
+        "source_message_id": ref.message_id,
+        "transcript": transcript[:1200],
+        "duration_seconds": duration,
+        "provider": provider,
+    }

@@ -114,3 +114,23 @@ test('video messages serve thumbnail previews and normal mp4 originals', async (
   const originalVideo = await readObservedMedia(client, { ...videoScope, representation: 'original' })
   assert.deepEqual(originalVideo, { bytes: mp4Bytes, contentType: 'video/mp4', variant: 'normal', representation: 'original' })
 })
+
+test('readObservedMedia downloads audio/wav voice message (type=34)', async () => {
+  const wavBytes = Buffer.from('524946462400000057415645', 'hex')
+  const wavHash = createHash('sha256').update(wavBytes).digest('hex')
+  const wavAsset = {
+    id: 'asset-voice-1', accountId: 'acc', messageId: 'voice-1', kind: 'voice', variant: 'normal',
+    actualVariant: 'normal', state: 'available', contentType: 'audio/wav', byteLength: wavBytes.length,
+    sha256: wavHash,
+  }
+  const client = {
+    accountId: 'acc',
+    getMessage: async () => ({ id: 'voice-1', accountId: 'acc', threadId: 'wxid_1', type: 34, recall: false }),
+    mediaAssets: async () => ({ items: [wavAsset] }),
+    mediaContent: async (id) => { assert.equal(id, 'asset-voice-1'); return wavBytes },
+  }
+  const res = await readObservedMedia(client, {
+    accountId: 'acc', threadId: 'wxid_1', messageId: 'voice-1', representation: 'original',
+  })
+  assert.deepEqual(res, { bytes: wavBytes, contentType: 'audio/wav', variant: 'normal', representation: 'original' })
+})

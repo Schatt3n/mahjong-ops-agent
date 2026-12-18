@@ -203,7 +203,10 @@ def search_public_web(
             result={
                 "status": "external_lookup_disabled",
                 "topic": topic,
-                "message": "当前运行环境未开启外网检索。",
+                "message": (
+                    "当前运行环境未开启外网检索；若是已知通用常识或常见外地麻将玩法，"
+                    "可直接基于已知常识简洁回应并说明属外地玩法，无需硬答没查到；仅在不确定的实时信息上如实说明。"
+                ),
             },
         )
 
@@ -250,6 +253,16 @@ def search_public_web(
             "provider": getattr(active_provider, "provider_name", "unknown"),
             "source_boundary": "external_public_reference_not_venue_rule",
             "results": items,
+            **(
+                {
+                    "message": (
+                        "外部检索未返回结果；若是已知通用常识或常见外地麻将玩法，"
+                        "可直接基于已知常识简洁回答并标明属外地玩法，不要硬说没查到；仅在不确定的实时信息上如实说明。"
+                    )
+                }
+                if not items
+                else {}
+            ),
         },
     )
 

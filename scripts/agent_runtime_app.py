@@ -200,7 +200,7 @@ from mahjong_agent_runtime.tracing import validate_trace  # noqa: E402
 from test_observability import observability_payload, run_fixed_suite  # noqa: E402
 from agent_wechat_media import (  # noqa: E402
     DISPLAY_MAX_BYTES, WeChatImageRef, WeChatMediaError, fetch_wechat_image,
-    observed_wechat_image, recognize_wechat_image,
+    observed_wechat_image, observed_wechat_voice, recognize_wechat_image, transcribe_wechat_voice,
 )
 from wechat_friend_requests import FRIEND_REQUESTS_PATH, OWNER_FRIEND_REQUESTS_PATH, owner_friend_request  # noqa: E402
 from owner_friend_drafts import (  # noqa: E402
@@ -3469,7 +3469,7 @@ def wechat_conversation_id(payload: dict, *, channel: str) -> str:
 
 def build_wechaty_user_message(
     payload: dict, *, channel: str = "wechaty", authorized_group_reply: bool = False,
-    managed_room_hits: list[str] | None = None, visual_kind: str = "",
+    managed_room_hits: list[str] | None = None, visual_kind: str = "", voice_pending: bool = False,
 ) -> tuple[UserMessage | None, dict]:
     """构建wechaty用户消息，只组合调用方允许进入当前作用域的数据。"""
     forwarded_reference = None
@@ -3494,6 +3494,10 @@ def build_wechaty_user_message(
         # Native media bodies and transcriptions are evidence, not independently typed instructions.
         text = "[客户发了一张图片]" if visual_kind == "image" else "[客户发了一个表情包]"
         text_source = "visual_attachment"
+    elif voice_pending and not text and forwarded_reference is None:
+        # 先过权限与白名单校验，再在下游下载音频执行本地 ASR，防止未授权联系人语音触发音频拉取。
+        text = "[客户发了一条语音]"
+        text_source = "voice_pending"
     display_quote = parse_wechat_display_quote_text(text)
     display_quoted_message = None
     if display_quote:
@@ -5242,9 +5246,14 @@ def route_channel_raw_to_agent(
         observed_wechat_image(payload) if normalized == "agent-wechat" and not native_group
         and not _native_forwarded_card(raw) and env_bool("MAHJONG_AGENT_WECHAT_MEDIA_VISION_ENABLED", True) else None
     )
+    voice = (
+        observed_wechat_voice(payload) if normalized == "agent-wechat" and not native_group
+        and not _native_forwarded_card(raw) and env_bool("MAHJONG_AGENT_WECHAT_VOICE_ASR_ENABLED", True) else None
+    )
     message, audit = build_wechaty_user_message(
         payload, channel=normalized, authorized_group_reply=scoped_allowed, managed_room_hits=managed_hits,
         visual_kind=visual.kind if visual and visual.incoming else "",
+        voice_pending=bool(voice and voice.incoming),
     )
     if visual and visual.incoming and message is not None:
         account_id = os.getenv("MAHJONG_AGENT_WECHAT_ACCOUNT", "").strip()
@@ -5264,6 +5273,29 @@ def route_channel_raw_to_agent(
                 message.metadata["media_requires_ocr"] = False
             else:
                 audit["reason"] = "media_vision_unavailable"
+                message = None
+    elif voice and voice.incoming and message is not None:
+        account_id = os.getenv("MAHJONG_AGENT_WECHAT_ACCOUNT", "").strip()
+        if message.sender_id != voice.thread_id or (account_id and voice.account_id != account_id):
+            audit["reason"] = "media_identity_mismatch"
+            message = None
+        else:
+            # 私聊白名单与权限核验完成后再拉取音频并做本地 ASR 转写。
+            result = transcribe_wechat_voice(voice, trace_id=trace_id, token=agent_wechat_media_token())
+            audit["media_voice_asr"] = dict(result)
+            trace_recorder.record(trace_id, "agent_wechat_media_voice_asr", result)
+            if result["status"] == "transcribed" and str(result.get("transcript") or "").strip():
+                transcript = str(result["transcript"]).strip()
+                message.text = transcript
+                message.metadata["text_source"] = "asr"
+                message.metadata["has_text"] = True
+                message.metadata["media_requires_transcription"] = False
+                message.metadata["voice_duration_seconds"] = result.get("duration_seconds")
+                message.metadata["voice_asr_provider"] = result.get("provider")
+                audit["text_source"] = "asr"
+                audit["media_requires_transcription"] = False
+            else:
+                audit["reason"] = "media_voice_asr_unavailable"
                 message = None
     if message is None:
         trace_recorder.record(trace_id, f"{normalized}_raw_message_not_routed", audit)

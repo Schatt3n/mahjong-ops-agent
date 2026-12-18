@@ -80,6 +80,7 @@ def test_adv_e02_member_dm_reference_fixture_projects_only_self_public_condition
     assert len(projection["items"]) == 1
     assert projection["items"][0]["conditions"]["game_type"] == "hangzhou_mahjong"
     assert projection["items"][0]["conditions"]["smoking"] == "no_smoking"
+    assert "T20:00:00" in str(projection["items"][0]["conditions"].get("planned_start_at") or "")
     assert "老张" not in str(projection)
     assert "摔牌" not in str(projection)
 
@@ -197,3 +198,65 @@ def test_bidirectional_avoid_filters_existing_371_game_for_both_directions() -> 
             sender_id="player_d",
         )
         assert matches == [], f"避嫌方向 {avoid_a}->{avoid_b} 下不应将原 371 桌推荐给 player_d"
+
+
+def test_observed_wechat_voice_and_wav_pcm_decoder() -> None:
+    """验证原生语音消息（type=34）身份识别与 WAV->16kHz PCM 解码。"""
+    import io
+    import wave
+    import scripts.agent_wechat_media as media
+
+    payload = {
+        "message_id": "msg_voice_1",
+        "source_message_id": "msg_voice_1",
+        "conversation_id": "wechaty:contact:wxid_demo",
+        "is_room": False,
+        "payload": {
+            "account_id": "acc_demo",
+            "threadId": "wxid_demo",
+            "id": "msg_voice_1",
+            "type": 34,
+            "direction": "incoming",
+            "recall": False,
+        },
+    }
+    ref = media.observed_wechat_voice(payload)
+    assert ref is not None
+    assert ref.kind == "voice"
+    assert ref.incoming is True
+    assert ref.message_id == "msg_voice_1"
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 1600)
+    pcm, duration = media._decode_audio_to_pcm16k(buf.getvalue(), "audio/wav")
+    assert len(pcm) == 1600
+    assert duration == 0.1
+
+
+def test_search_public_web_empty_results_provides_common_sense_fallback_guidance() -> None:
+    """外网检索无结果时回执须明确指引：常见外地玩法可直接按常识简答，勿硬说没查到。"""
+    from mahjong_agent_runtime.domains.tools.external_tools import search_public_web
+    from mahjong_agent_runtime.models import ToolCall
+
+    class _EmptyWebProvider:
+        provider_name = "empty_stub"
+
+        def search(self, query: str, *, topic: str = "general_knowledge", limit: int = 3) -> list[dict[str, str]]:
+            return []
+
+    store = InMemoryAgentStore()
+    res = search_public_web(
+        store,
+        ToolCall(name="search_public_web", arguments={"query": "长沙麻将 板板胡", "topic": "mahjong_rules"}),
+        trace_id="trace_web_empty",
+        conversation_id="conv_1",
+        sender_id="u_1",
+        sender_name="牌友",
+        provider=_EmptyWebProvider(),
+    )
+    assert res.result["status"] == "no_results"
+    assert "常识" in res.result.get("message", "")
