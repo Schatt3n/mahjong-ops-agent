@@ -260,3 +260,36 @@ def test_search_public_web_empty_results_provides_common_sense_fallback_guidance
     )
     assert res.result["status"] == "no_results"
     assert "常识" in res.result.get("message", "")
+
+
+def test_update_game_requirement_syncs_short_term_duration_memory_idempotently() -> None:
+    """本人单人待组局写入 max_duration_hours 时，后端须幂等同步同任务短期记忆，防止换桌失忆。"""
+    from mahjong_agent_runtime.domains.tools.mutation_tools import update_game_requirement
+    from mahjong_agent_runtime.models import ToolCall
+
+    store = InMemoryAgentStore()
+    conv_id, sender_id = "wechaty:contact:u_dur", "u_dur"
+    game, _ = store.create_game(
+        conversation_id=conv_id,
+        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking"},
+        trace_id="seed_dur",
+        known_players=[{"customer_id": sender_id, "display_name": "老李", "seat_count": 1}],
+        registered_by_customer_id=sender_id,
+    )
+    call = ToolCall(
+        name="update_game_requirement",
+        arguments={
+            "game_id": game.game_id,
+            "requirement_patch": {"max_duration_hours": 4},
+            "reason": "顾客明确表示最多只能打4小时",
+        },
+    )
+    res1 = update_game_requirement(store, call, "t1", conv_id, sender_id, "老李")
+    assert res1.allowed is True
+    memories = store.task_memory_context(conv_id, sender_id)
+    assert any(m.get("field") == "max_duration_hours" and m.get("value") == 4 for m in memories)
+    # 重复执行保持幂等，不写入重复记忆条目
+    res2 = update_game_requirement(store, call, "t2", conv_id, sender_id, "老李")
+    assert res2.allowed is True
+    memories_after = store.task_memory_context(conv_id, sender_id)
+    assert sum(1 for m in memories_after if m.get("field") == "max_duration_hours" and m.get("value") == 4) == 1

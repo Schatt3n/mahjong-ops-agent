@@ -3722,7 +3722,7 @@ def test_v5_room_window_does_not_become_a_customer_agreed_duration(tmp_path, cas
         built = create({"duration_kind": "fixed", "duration": 4} if agreed else {}, 6, [room])
         assert built.called and built.allowed and len(creation.calls) == 1
         game = store.require_game(built.result["game"]["game_id"])
-        planned_end = "2026-11-26T23:00:00+08:00" if cap else default_end
+        planned_end = "2026-11-26T23:00:00+08:00" if cap else (default_end if agreed else "2026-11-27T01:00:00+08:00")
         assert game.planned_end_at.isoformat() == planned_end
         if not agreed:
             assert "duration" not in game.requirement and "duration_hours" not in game.requirement

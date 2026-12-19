@@ -161,19 +161,51 @@ def join_game(
     )
 
 def update_game_requirement(store: AgentStore, call: ToolCall, trace_id: str, conversation_id: str, sender_id: str, sender_name: str) -> ToolResult:
-    """更新牌局组局条件，同时维护相关状态不变量。"""
+    """更新牌局组局条件，同时维护相关状态不变量；单人待组局写时长上限时顺手同步短期任务记忆。"""
+    patch = normalize_requirement(dict(call.arguments.get("requirement_patch") or {}))
     game, transition = store.update_game_requirement(
         game_id=str(call.arguments.get("game_id") or ""),
-        requirement_patch=normalize_requirement(dict(call.arguments.get("requirement_patch") or {})),
+        requirement_patch=patch,
         reason=str(call.arguments.get("reason") or ""),
         trace_id=trace_id,
     )
+    transitions = [transition]
+    duration_limit = patch.get("max_duration_hours")
+    if duration_limit is None and patch.get("duration_hours") is not None:
+        duration_limit = patch.get("duration_hours")
+    # 本人单人待组局明确写入时长上限时，幂等同步一条同任务短期记忆，防止模型重试漏调导致换桌失忆。
+    if (
+        duration_limit is not None
+        and sender_id
+        and conversation_id
+        and game.conversation_id == conversation_id
+        and len(game.active_participants()) <= 1
+    ):
+        existing = store.task_memory_context(conversation_id, sender_id)
+        if not any(
+            item.get("field") == "max_duration_hours" and item.get("value") == duration_limit
+            for item in existing
+        ):
+            _mem, mem_transition = store.record_task_memory(
+                conversation_id=conversation_id,
+                customer_id=sender_id,
+                memory_type="constraint",
+                field="max_duration_hours",
+                value=duration_limit,
+                evidence=str(call.arguments.get("reason") or "单人待组局明确时长上限"),
+                confidence=0.95,
+                risk_level="low",
+                scope="current_task",
+                metadata={"source_tool": "update_game_requirement", "game_id": game.game_id},
+                trace_id=trace_id,
+            )
+            transitions.append(mem_transition)
     return ToolResult(
         name=call.name,
         called=True,
         allowed=True,
         result={"game": game_for_model_context(game, store.customers)},
-        state_transitions=[transition],
+        state_transitions=transitions,
     )
 
 def record_candidate_reply(

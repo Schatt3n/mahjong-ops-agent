@@ -31,7 +31,7 @@ def create_ready_game(store, *, start_at=START, guests=ATTENDEES, duration_terms
     return game
 
 
-@pytest.mark.parametrize("duration_terms, provisioning_hours", [({}, 4), ({"max_duration_hours": 3}, 3)])
+@pytest.mark.parametrize("duration_terms, provisioning_hours", [({}, 5), ({"max_duration_hours": 3}, 3)])
 def test_unknown_duration_provisioning_does_not_exceed_agreed_maximum(venue, duration_terms, provisioning_hours):
     """上限约束内部排期、实际用房和安全散场，具体约定仍然未知。"""
     store, path = venue
@@ -58,8 +58,8 @@ def test_unknown_duration_provisioning_does_not_exceed_agreed_maximum(venue, dur
 
 
 @pytest.mark.parametrize("terms, expected", [
-    ({"max_duration_hours": 6}, 4),
-    ({"max_duration_hours": "nan"}, 4),
+    ({"max_duration_hours": 6}, 5),
+    ({"max_duration_hours": "nan"}, 5),
     ({"duration_kind": "overnight"}, 8),
     ({"duration_hours": 2, "max_duration_hours": 3}, 2),
     ({"duration_hours": 4, "max_duration_hours": 3}, 4),

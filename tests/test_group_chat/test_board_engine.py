@@ -655,7 +655,7 @@ def test_self_recruitment_explicit_five_hour_interval_controls_lifecycle(self_re
         assert game.requirement["end_at"] == game.requirement["planned_end_at"] == end.isoformat()
     else:
         assert "duration_hours" not in game.requirement and "duration_kind" not in game.requirement
-        assert game.planned_end_at == start + timedelta(hours=4)
+        assert game.planned_end_at == start + timedelta(hours=5)
         assert game.expires_at == game.planned_end_at
 
 

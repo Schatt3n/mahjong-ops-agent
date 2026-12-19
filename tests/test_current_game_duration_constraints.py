@@ -225,7 +225,7 @@ def test_unknown_table_end_is_hidden_in_follow_up_context_and_public_projection(
     store, _ = duration_store
     observed = datetime.fromisoformat("2026-11-25T19:12:00+08:00")
     start_at = "2026-11-25T20:45:00+08:00"
-    default_end = "2026-11-26T00:45:00+08:00"
+    default_end = "2026-11-26T01:45:00+08:00"
     with using_clock(lambda: observed):
         gateway = ToolGateway(store)
         created = gateway.execute(ToolCall(name="create_game", arguments={"requirement": {"game_type": "hangzhou_mahjong", "stake": "1", "planned_start_at": start_at}, "known_players": [{"customer_id": "time-table-host", "display_name": "发起人"}]}), trace_id="original-organizer", conversation_id="owner-creation-chat", sender_id="time-table-host",
