@@ -293,3 +293,29 @@ def test_update_game_requirement_syncs_short_term_duration_memory_idempotently()
     assert res2.allowed is True
     memories_after = store.task_memory_context(conv_id, sender_id)
     assert sum(1 for m in memories_after if m.get("field") == "max_duration_hours" and m.get("value") == 4) == 1
+
+
+def test_recent_owner_and_short_term_memory_benchmarks_schema_and_assertions() -> None:
+    """校验近期新增三组老板实战与短期记忆测试集（12 例）结构完整及硬断言生效。"""
+    import scripts.run_recent_owner_benchmarks_eval as recent_eval
+
+    cases = recent_eval.load_benchmark_cases()
+    ids = {c["case_id"] for c in cases}
+    assert len(cases) == 12
+    assert {"XB-01", "XB-04", "DS19-01", "DS19-04", "STM-01", "STM-04"}.issubset(ids)
+    for case in cases:
+        assert case.get("turns"), case["case_id"]
+        assert (case.get("acceptance") or {}).get("expected_meaning"), case["case_id"]
+
+    stm01 = next(c for c in cases if c["case_id"] == "STM-01")
+    fail_missing = recent_eval.evaluate_benchmark_hard_assertions(
+        stm01, replies=["ok"], tool_results=[], task_memories=[]
+    )
+    assert "missing_task_memory:max_duration_hours=4" in fail_missing
+    ok_mem = recent_eval.evaluate_benchmark_hard_assertions(
+        stm01,
+        replies=["那桌是5小时的，你最多打4小时行不？"],
+        tool_results=[{"name": "search_current_games", "allowed": True}],
+        task_memories=[{"field": "max_duration_hours", "value": 4}],
+    )
+    assert ok_mem == []
