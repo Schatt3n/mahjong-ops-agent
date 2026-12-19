@@ -21,11 +21,95 @@ ACTIVE_REVISION_POLICY_PATH = DATASET_PATH.with_name('active_input_revision_poli
 ACTIVE_REVISION_POLICY_SHA256 = 'a96f01bf48cc94c976c95a0fa70016535408d14039d695fd10600d12ed121462'
 QUERY_OPTION_POLICY_PATH = DATASET_PATH.with_name('query_option_reply_policy.jsonl')
 QUERY_OPTION_POLICY_SHA256 = '4c3b0d86a66734a000e0e7a50bbab7d52852d77c1d90d2504a99b41a2485e3a3'
+D3_DECISION_PATH = DATASET_PATH.parents[1] / 'handoffs/20261217_eval_audit_decisions.json'
+D3_REVISION_ID = '20261217_eval_audit_decisions#D3'
+# 绑定已审阅的历史修订链末端，分别为完整硬快照与带来源、版本的语义案例。
+D3_BASELINES = {
+    'profile_range_empty_inquiry': (
+        '9c3c199c141ed49a8bab623c66c237878b5088c9ecbbae4ec4e79bac9ca95383',
+        '141040d03a9bbe2c3882508355b6c966b57970827a35eda31f38e7b92adff868'),
+    'single_profile_game_complete_query': (
+        '6081721ae83ec0a83b3819ae7eb34cd186edf69dab2440a1a0b5a6042a9ca84b',
+        '2918b1550d59020eaa489abe336179be9a26ed647532845e401762c6d5744adb'),
+    'custom_profile_game_complete_query': (
+        'bfbe59c82ce562d98c1db1c948310bc8151ed098ce5dce7db4bdcc5a90ec7530',
+        '12379b00a0740f1ae0dc772ab3b2561bea72b22770fecda5e1cfb5e608b17f8f'),
+}
+# 20261218_owner_replay_assertion_decisions.md 追加两张完整查空卡。它们无硬快照，
+# 仅绑定旧征询条目和带来源的完整语义案例，状态随该条目的征询义务一起投影。
+D3_QUERY_BASELINES = {
+    'complete_query_is_not_creation_consent': (
+        'complete_query_offer_service_instead_of_empty_stop',
+        'abb783d4c1c49572cd2648a368af4e812fc391590ecc5a275418979da6fd391f'),
+    'flexible_time_empty_pool_offers_help': (
+        'empty_offer_help_and_wait',
+        '404841c0d063fa082c973fd7870e234f7ab2cf14571f79c737591381b91ede11'),
+}
 
 
 def canonical_digest(value: Any) -> str:
     """按精确 JSON 类型生成来源摘要，布尔与数字、数组顺序均不能混为一谈。"""
     return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def _is_d3_target(record_id: str, case_id: str, scenario_id: str) -> bool:
+    """仅在五张已核对的查空卡上应用老板 D3 决议，独立校验决议来源。"""
+    if scenario_id in D3_BASELINES and case_id == f'synthetic_live_{scenario_id}':
+        source = 'owner_chat_live_semantic_regression_20261029_001'
+    elif scenario_id in D3_QUERY_BASELINES and case_id == scenario_id:
+        source = 'owner_chat_flexible_time_and_help_offer_20261029_001'
+    else:
+        return False
+    decision = json.loads(D3_DECISION_PATH.read_text(encoding='utf-8'))
+    if (record_id != source
+            or decision.get('decision_id') != '20261217_eval_audit_decisions'
+            or decision.get('decided_by') != 'maintainer_owner'
+            or canonical_digest(decision.get('decisions', {}).get('D3'))
+            != '671f45fdb92a12c2cb120385de6ada41702c713df9b8b587b47a641f325defa6'):
+        raise ValueError(f'{case_id}: D3 decision or source record changed without review')
+    return True
+
+
+def apply_d3_to_hard_snapshot(snapshot: dict[str, Any], record_id: str, case_id: str, scenario_id: str) -> dict[str, Any]:
+    """先验证整份旧快照，再仅投影三处追问标志和两处允许结束的状态。"""
+    if scenario_id not in D3_BASELINES or not _is_d3_target(record_id, case_id, scenario_id):
+        return snapshot
+    if snapshot.get('require_help_offer') is not True:
+        raise ValueError(f'{case_id}: latest hard snapshot require_help_offer must match reviewed D3 baseline')
+    if canonical_digest(snapshot) != D3_BASELINES[scenario_id][0]:
+        raise ValueError(f'{case_id}: D3 hard snapshot changed without review')
+    current = {**snapshot, 'require_help_offer': False}
+    if 'expected_status_any' in snapshot:
+        current['expected_status_any'] = ['completed', 'waiting_user']
+    return current
+
+
+def apply_d3_to_cases(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """仅替换与 D3 冲突的报空和征询义务，保留查询证据、禁令、示例和历史版本。"""
+    result = list(cases)
+    reporting = '真实查空后必须先告知没有现成局，纯告知可结束，也可随后简短征询是否需要帮忙问人并等待选择。私聊可分两条短消息，不能只反问或先问后报空。'
+    for index, case in enumerate(cases):
+        scene = case['scenario_id']
+        if not _is_d3_target(case['record_id'], case['case_id'], scene):
+            continue
+        baseline = D3_QUERY_BASELINES.get(scene) or D3_BASELINES[scene]
+        if canonical_digest(case) != baseline[1]:
+            raise ValueError(f"{case['case_id']}: D3 semantic baseline changed without review")
+        current = deepcopy(case)
+        meanings = {item['id']: item for item in current['expected']['required_meaning']}
+        if scene in D3_QUERY_BASELINES:
+            meanings[baseline[0]]['description'] = reporting + '纯告知对应 completed，追问并等待答复对应 waiting_user。'
+            del current['expected']['expected_runtime_status']
+            current['expected']['expected_runtime_status_any'] = ['completed', 'waiting_user']
+        elif scene == 'profile_range_empty_inquiry':
+            item = meanings['answer_current_inquiry']
+            item['description'] = item['description'].replace(
+                '查无现成局时可如实告知，也可自然征询是否需要帮忙问人，不强制显式复述空结果或固定先后顺序。', reporting)
+        else:
+            meanings['offer_help_after_empty_query']['description'] = reporting + '服务提议本身不等于已承接招募。'
+        current['product_contract_revision_ids'].append(D3_REVISION_ID)
+        result[index] = current
+    return result
 
 
 def read_product_records(path: Path = DATASET_PATH) -> list[dict[str, Any]]:

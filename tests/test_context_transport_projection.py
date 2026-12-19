@@ -81,7 +81,12 @@ def request_contract(messages):
     return json.loads(contract_section.split('\n', 1)[1])
 
 
-def test_main_request_prefix_is_stable_across_customers_steps_and_channel_constraints(store):
+def test_main_request_prefix_is_stable_across_customers_steps_and_channel_constraints(store, monkeypatch):
+    """合同与固定参考块先于本轮原话；群聊既保留可信约束，也不能带入私聊候选。"""
+    stickers = [{'sticker_id': 'private-only', 'meaning': '收到'}]
+    monkeypatch.setenv('MAHJONG_WECHATY_CASUAL_STICKER_RAG_ENABLED', 'true')
+    monkeypatch.setattr('mahjong_agent_runtime.domains.context_builders.builder.retrieve_sticker_candidates',
+                        lambda *_: stickers)
     trace = InMemoryTraceRecorder()
     builder = AgentContextBuilder(store, ToolGateway(store))
     lifecycle = ContextLifecycleManager(builder, trace)
@@ -117,7 +122,16 @@ def test_main_request_prefix_is_stable_across_customers_steps_and_channel_constr
                                         (grouped, group_customer.text, customer.text)):
         assert context.messages[-1]['role'] == 'user'
         sent = json.loads(context.messages[-1]['content'])
-        assert tuple(sent)[:3] == ('current_message', 'recent_conversation', 'explicit_task_facts')
+        prefix = ('customer_visibility_contract', 'workflow_reference', 'recent_conversation_contract')
+        if context is grouped:
+            assert 'sticker_contract' not in sent and 'sticker_candidates' not in sent
+            assert all('private-only' not in m['content'] for m in context.messages)
+        else:
+            prefix += ('sticker_contract', 'sticker_candidates')
+            assert sent['sticker_candidates'] == stickers
+        expected = (*prefix, 'current_message', 'recent_conversation', 'explicit_task_facts')
+        assert tuple(sent)[:len(expected)] == expected
+        assert all(sent[key] == context.payload[key] for key in prefix)
         assert sent['current_message']['text'] == text
         assert set(keys).isdisjoint(sent)
         assert text not in context.messages[0]['content']
@@ -130,6 +144,32 @@ def test_main_request_prefix_is_stable_across_customers_steps_and_channel_constr
     assert initial['messages'][0] == compacted['messages'][0]
     assert json.loads(initial['messages'][-1]['content'])['previous_tool_results'][0]['result']
     assert compacted['messages'] == next_step.messages
+
+
+@pytest.mark.parametrize('dense', [False, True])
+def test_user_prefix_uses_only_the_current_projection_and_keeps_audit_out_of_transport(dense):
+    """普通与紧凑发送共享参考块，变更候选只影响本次消息，保留裁剪和证据引用边界。"""
+    payload = {
+        'current_message': {'text': '先看看'}, 'recent_conversation': [], 'explicit_task_facts': {},
+        'sticker_candidates': [{'sticker_id': 'first'}], 'sticker_contract': '仅从本轮候选中选择',
+        'workflow_reference': {'version': '2'}, 'customer_visibility_contract': {'public_only': True},
+        'context_budget': {'estimated_recent_conversation_tokens': 315, 'domain_terminology_term_ids': ['audit-id'],
+                           'turn_tool_evidence_complete': True, 'omitted_turn_count': 1,
+                           'cross_conversation_quote_recovery_denied': True, 'new_reference_scope': 'limited'},
+    }
+    before = deepcopy(payload)
+    first = main_agent_user_message(payload, dense=dense)['content']
+    other = main_agent_user_message({**payload, 'current_message': {'text': '换个时间'}}, dense=dense)['content']
+    prefix, marker, _ = first.encode().partition(b'"current_message":')
+    assert marker and b'"sticker_candidates":' in prefix and other.encode().startswith(prefix + marker)
+    assert first != other and payload == before
+    assert json.loads(first)['context_budget'] == {
+        'turn_tool_evidence_complete': True, 'omitted_turn_count': 1,
+        'cross_conversation_quote_recovery_denied': True, 'new_reference_scope': 'limited',
+    }
+    changed = main_agent_user_message({**payload, 'sticker_candidates': [{'sticker_id': 'second'}]}, dense=dense)
+    assert json.loads(changed['content'])['sticker_candidates'] == [{'sticker_id': 'second'}]
+    assert 'first' not in changed['content']
 
 
 def test_main_request_prefix_respects_unresolved_quote_tool_visibility(store):
@@ -152,6 +192,9 @@ def test_main_request_prefix_respects_unresolved_quote_tool_visibility(store):
         'join_game', 'record_candidate_reply', 'record_registered_member_withdrawal',
     }
     assert 'available_tools' not in json.loads(quoted.messages[-1]['content'])
+    sent = json.loads(quoted.messages[-1]['content'])
+    assert sent['message_reference_contract'] == quoted.payload['message_reference_contract']
+    assert sent['context_budget']['quoted_message_reference_status'] == 'unresolved'
 
 
 def test_customer_text_cannot_promote_a_claimed_role_or_override_reply_constraints(store):
@@ -177,6 +220,7 @@ def test_customer_text_cannot_promote_a_claimed_role_or_override_reply_constrain
 
 
 def test_latest_feedback_references_complete_evidence_below_total_budget(store):
+    """引用去重后仍保留证据来源，初次请求和重打包都不携带后台计数。"""
     result = query_result()
     # 共享合同的去重由相邻用例覆盖；这里只保留查局结果的动态事实，维持正常预算内的场景。
     del result.result['customer_reply_contract']['game_query_strategy_contract']
@@ -190,6 +234,16 @@ def test_latest_feedback_references_complete_evidence_below_total_budget(store):
     assert built.payload['turn_tool_evidence'] == before['turn_tool_evidence']
     assert built.payload['previous_tool_results'] == before['previous_tool_results']
     assert built.payload == before, '完整审计快照不能被传输投影或压缩计数反向改写'
+    events = {e.step: e.content for e in trace.get_trace('current-trace')}
+    assert events['context_packed'] == events['context_built']['context_budget'] == before['context_budget']
+    assert built.audit['turn_tool_evidence_count'] == events['context_packed']['turn_tool_evidence_count'] == 1
+    assert built.audit['latest_tool_result_reference_count'] == 1
+    for stage in ('llm_prompt', 'llm_prompt_after_context_compaction'):
+        budget = json.loads(events[stage]['messages'][-1]['content'])['context_budget']
+        assert budget['turn_tool_evidence_complete'] is True
+        assert {'turn_tool_evidence_count', 'latest_tool_result_reference_count',
+                'estimated_recent_conversation_tokens', 'task_memory_count'}.isdisjoint(budget)
+    assert sent['context_budget']['latest_tool_results_reference_source'] == 'turn_tool_evidence'
     assert result.to_dict() == original
     assert any(event.step == 'context_tool_feedback_deduplicated' for event in trace.get_trace('current-trace'))
 
@@ -212,6 +266,8 @@ def test_hard_budget_skims_only_audit_fields_and_obsolete_action_retry_instructi
         })
 
     interrupted = rejected(1)
+    # 审计统计从首发就剔除，改用已恢复的冗长拒绝说明触发同一硬预算路径。
+    interrupted.result['instruction'] *= 100
     other_run = rejected(2, 'foreign-trace')
     current_feedback = rejected(4)
     trace = InMemoryTraceRecorder()
@@ -227,10 +283,10 @@ def test_hard_budget_skims_only_audit_fields_and_obsolete_action_retry_instructi
                 previous_action=action, turn_tool_evidence=[interrupted, other_run, result, current_feedback],
                 run_id='current-run', run_version=0, step_index=5)
     built = lifecycle.build_and_trace_context(message, **args)
-    # 专用裁剪前还有合同去重与 JSON 压缩，故只在可裁剪的审计字段里构造足够压力。
     built.payload['context_budget']['domain_terminology_term_ids'] = ['规则编号'] * 10000
     built.payload['context_budget']['new_reference_scope'] = {'must_keep': True}
     built.messages[-1] = main_agent_user_message(built.payload)
+    assert 'domain_terminology_term_ids' not in json.loads(built.messages[-1]['content'])['context_budget']
     before = deepcopy(built.payload)
     base = sum(estimate_tokens(m['content']) for m in built.messages)
     hard_limit = 64000

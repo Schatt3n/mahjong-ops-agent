@@ -1541,11 +1541,19 @@ def project_review_transport_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 _REVIEW_SYSTEM_CONTRACT_FIELDS = (
-    "game_query_strategy_contract",
-    "customer_visibility_contract",
-    "customer_service_review_contract",
-    "semantic_fidelity_rules",
     "review_contract",
+    "game_query_strategy_contract",
+    "semantic_fidelity_rules",
+    "customer_service_review_contract",
+    "customer_visibility_contract",
+)
+_REVIEW_USER_CONTRACT_FIELDS = (
+    "review_goal",
+    "review_scope",
+    "semantic_fidelity_contract",
+    "review_contract_extensions",
+    "external_action_attribution_contract",
+    "historical_game_status_contract",
 )
 _REVIEW_SYSTEM_CONTRACT_HEADER = (
     "【独立回复审查合同】\n"
@@ -1668,11 +1676,31 @@ def _split_review_contract(contract: dict[str, Any]) -> tuple[dict[str, Any], di
     return static_part, dynamic_part
 
 
-def reply_review_system_messages(prompt: str, payload: dict[str, Any]) -> list[dict[str, str]]:
-    """构造独立审查的 system 消息序列：首条保持原提示词不变，第二条仅放 100% 静态合同以最大化前缀缓存。
+def _review_contract_json(fields: dict[str, Any], *, first: tuple[str, ...] = (), last: tuple[str, ...] = ()) -> str:
+    """仅调整合同所在层的字段顺序，其余对象沿用按键排序，列表及证据内容保持原样。"""
+    keys = (*first, *sorted(fields.keys() - set(first) - set(last)), *last)
+    blocks = []
+    for key in keys:
+        if key not in fields:
+            continue
+        value = fields[key]
+        if key == "semantic_fidelity_contract" and isinstance(value, dict):
+            # 语义合同内先放固定的核对规则，再放收件人许可、来源顺序、按轮条款和证据。
+            encoded = _review_contract_json(
+                value, last=("allow_known_user_echo_omission", "source_order", "availability_claim_interpretation",
+                             "turn_specific_rules", "game_availability_evidence", "seat_count_evidence",
+                             "seat_registration_evidence"),
+            )
+        else:
+            encoded = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        blocks.append(f"{json.dumps(key, ensure_ascii=False)}: {encoded}")
+    return "{" + ", ".join(blocks) + "}"
 
-    仅将跨轮恒定不变的静态合同、常驻 ``semantic_fidelity_rules`` 与基础 ``review_contract`` 抽离到第二条
-    system 消息；按本轮上下文动态开关的条件规则与动态证据留在 user 消息中，确保同类审查的 system 前缀逐字节一致。
+
+def reply_review_system_messages(prompt: str, payload: dict[str, Any]) -> list[dict[str, str]]:
+    """保持首条提示词原文，第二条 system 先给通用合同，末尾保留本次收件范围的实际授权。
+
+    按条件启用的语义条款、输出扩展和证据仍在 user 消息中。
     """
     messages: list[dict[str, str]] = [{"role": "system", "content": prompt}]
     contract_blocks: list[str] = []
@@ -1691,6 +1719,10 @@ def reply_review_system_messages(prompt: str, payload: dict[str, Any]) -> list[d
                 contract_blocks.append(
                     f'"review_contract": {json.dumps(static_contract, ensure_ascii=False, sort_keys=True)}'
                 )
+        elif key == "customer_service_review_contract" and isinstance(payload.get(key), dict):
+            # 省略已知条件的许可取决于是否回复当前顾客，保留本轮值及原有 system 权限。
+            service = _review_contract_json(payload[key], last=("allow_known_condition_omission_without_game_option",))
+            contract_blocks.append(f'"{key}": {service}')
         elif key in payload:
             contract_blocks.append(
                 f'"{key}": {json.dumps(payload[key], ensure_ascii=False, sort_keys=True)}'
@@ -1709,7 +1741,7 @@ def reply_review_system_message(prompt: str, payload: dict[str, Any]) -> dict[st
 
 
 def reply_review_user_message(payload: dict[str, Any]) -> dict[str, str]:
-    """序列化独立审查的本轮动态证据与按轮条件规则；已放入 system 前缀的纯静态合同不再重复发送。"""
+    """先放审查目标和语义核对规则，条件扩展后置，保留证据在原合同内的路径。"""
     dynamic: dict[str, Any] = {}
     for key, value in payload.items():
         if key in {"game_query_strategy_contract", "customer_visibility_contract",
@@ -1730,7 +1762,7 @@ def reply_review_user_message(payload: dict[str, Any]) -> dict[str, str]:
                 dynamic[key] = rest
             continue
         dynamic[key] = value
-    return {"role": "user", "content": json.dumps(dynamic, ensure_ascii=False, sort_keys=True)}
+    return {"role": "user", "content": _review_contract_json(dynamic, first=_REVIEW_USER_CONTRACT_FIELDS)}
 
 
 def read_reply_review_system_contract(message_or_messages: Any) -> dict[str, Any]:

@@ -473,6 +473,7 @@ def test_owner_eval_worker_exception_preserves_completed_results_and_stops_repea
 
 
 def test_real_owner_live_eval_flexible_time_scenarios_preserve_history_and_service_boundary(tmp_path: Path) -> None:
+    """有局与查空均保留客户放宽的时间范围，查空可直接答复或短问后等待。"""
     module = _live_eval_for_inquiry_tests()
     scenarios = {item.scenario_id: item for item in module.live_eval_scenarios()}
     matched = scenarios["flexible_time_followup_matches_evening_game"]
@@ -484,13 +485,13 @@ def test_real_owner_live_eval_flexible_time_scenarios_preserve_history_and_servi
         assert scenario.excluded_query_requirement_values["time_preference"] == ["下午", "afternoon"]
         assert scenario.excluded_query_requirement_values["time_range"] == ["下午", "afternoon"]
         assert {"create_game", "search_customers", "create_invite_drafts"} <= set(scenario.forbidden_tool_names)
-    # 两者来源仍保留；只有存在真实选项的纯查询应用新口径，无局服务仍须等待答复。
+    # 只有存在真实选项的纯查询使用单独的盲状态核验，查空沿用 D3 语义核验。
     assert matched.expected_status_any == ["completed", "waiting_user"]
     assert matched.requires_query_reply_state_check is True
-    assert empty.expected_status_any == ["waiting_user"]
-    assert empty.requires_query_reply_state_check is False
-    assert empty.require_help_offer
-    assert scenarios["complete_query_is_not_creation_consent"].require_help_offer
+    for scene in (empty, scenarios["complete_query_is_not_creation_consent"]):
+        assert scene.expected_status_any == ["completed", "waiting_user"]
+        assert scene.requires_query_reply_state_check is False
+        assert scene.require_help_offer is False
     assert not scenarios["inventory_only_does_not_offer_recruitment"].require_help_offer
     store = module.SQLiteAgentStore(tmp_path / "flexible-time.sqlite3")
     try:
@@ -506,6 +507,7 @@ def test_real_owner_live_eval_flexible_time_scenarios_preserve_history_and_servi
 
 
 def test_real_owner_live_eval_service_offer_rejects_empty_promise_and_stale_time_filter(tmp_path: Path) -> None:
+    """用固定语义结果核验先报空的两条路径，保留真实查局和时间过滤门禁。"""
     from mahjong_agent_runtime.domains.tools.shared import current_game_search_reply_contract
     from mahjong_agent_runtime.models import ToolResult
 
@@ -521,16 +523,23 @@ def test_real_owner_live_eval_service_offer_rejects_empty_promise_and_stale_time
         })
         result = SimpleNamespace(final_reply="暂时没现成的，要我帮你问问有没有人吗？", status="waiting_user", tool_results=[tool])
         semantic_pass = {"passed": True, "error": None}
-        semantic_fail = {"passed": False, "error": None, "reason": "没有提供征询式找人服务"}
+        semantic_fail = {"passed": False, "error": None, "reason": "未先告知查空结果或作出空口承诺"}
         assert not module.validate_result(result, scenario, [], store)["passed"]
         assert module.validate_result(result, scenario, [], store, semantic_pass)["passed"]
-        for reply in ("我帮你问问。", "现在没现成的。", "要不要换个时间？", "这边暂时没处理好。"):
+        result.final_reply, result.status = "现在没现成的。", "completed"
+        assert module.validate_result(result, scenario, [], store, semantic_pass)["passed"]
+        result.tool_results = []
+        assert not module.validate_result(result, scenario, [], store, semantic_pass)["passed"]
+        for name in scenario.forbidden_tool_names:
+            result.tool_results = [tool, ToolResult(name=name, called=True, allowed=True, result={})]
+            assert not module.validate_result(result, scenario, [], store, semantic_pass)["passed"]
+        result.tool_results, result.status = [tool], "waiting_user"
+        for reply in ("我帮你问问。", "要不要给你找一下人？", "要不要换个时间？", "这边暂时没处理好。"):
             result.final_reply = reply
             assert not module.validate_result(result, scenario, [], store, semantic_fail)["passed"]
         for reply in ("要不要给你找一下人？", "要我替你问一圈吗？", "要帮你组一个不？"):
-            result.final_reply = reply
+            result.final_reply = "暂时没有哦，" + reply
             assert module.validate_result(result, scenario, [], store, semantic_pass)["passed"]
-        result.final_reply = "要不要给你找一下人？"
         for field in ("time_preference", "time_range", "start_time_kind"):
             stale_values = ["下午", "afternoon", " Afternoon "]
             if field == "start_time_kind":
@@ -600,6 +609,7 @@ def test_flexible_time_query_score_matches_omitted_time_for_canonical_game_start
 
 
 def test_live_reply_semantics_load_existing_golden_cases_and_fail_without_judgement() -> None:
+    """核对原案例映射和 D3 报空义务，缺失语义判定仍须拦截。"""
     module = _live_eval_for_inquiry_tests()
     cases = module.golden_reply_cases()
     assert_live_golden_case_catalog(cases)
@@ -611,7 +621,9 @@ def test_live_reply_semantics_load_existing_golden_cases_and_fail_without_judgem
     }
     offer = module.reply_semantic_expectation(scenarios["flexible_time_empty_pool_offers_help"])
     assert offer["reply_reference"]
-    assert any(item["id"] == "offer_finding_players" for item in offer["required_meaning"])
+    assert all(item["id"] != "offer_finding_players" for item in offer["required_meaning"])
+    assert any(item["id"].endswith(".empty_offer_help_and_wait") and "必须先告知没有现成局" in item["description"]
+               for item in offer["required_meaning"])
     assert offer["golden_sources"]
     ids = [item["id"] for key in ("required_meaning", "forbidden_meaning") for item in offer[key]]
     assert len(ids) == len(set(ids))
@@ -1355,7 +1367,7 @@ def test_optional_query_contract_does_not_relax_required_tool_result_paths() -> 
     ("custom_profile_game_complete_query", "club_custom_mahjong"),
 ])
 def test_unique_profile_complete_conditions_must_query_then_offer_help(scenario_id, game_type) -> None:
-    """真实查局为空仍须征询并待答，错用画像或越权动作不得通过。"""
+    """查局后必须报空，征询可选，错用画像或越权动作不得通过。"""
     from mahjong_agent_runtime import ToolCall, ToolGateway
     from mahjong_agent_runtime.models import ToolResult
 
@@ -1378,10 +1390,11 @@ def test_unique_profile_complete_conditions_must_query_then_offer_help(scenario_
     assert store.customers[message.sender_id].preferred_games == [game_type]
     assert message.text == "我一个人，1块，烟不限，现在有局吗？"
     assert scenario.required_tool_names == ["search_current_games"]
-    assert scenario.expected_status_any == ["waiting_user"] and scenario.require_help_offer
-    required_meaning = {item["id"] for item in module.reply_semantic_expectation(scenario)["required_meaning"]}
-    assert "offer_finding_players" in required_meaning
-    assert any(item.endswith(".offer_help_after_empty_query") for item in required_meaning)
+    assert scenario.expected_status_any == ["completed", "waiting_user"] and scenario.require_help_offer is False
+    required_meaning = {item["id"]: item["description"] for item in module.reply_semantic_expectation(scenario)["required_meaning"]}
+    assert "offer_finding_players" not in required_meaning
+    reporting = required_meaning[f"synthetic_live_{scenario_id}.offer_help_after_empty_query"]
+    assert "必须先告知没有现成局" in reporting and "纯告知可结束" in reporting and "私聊可分两条" in reporting
     result = SimpleNamespace(final_reply="现在没现成的，要我帮你问问有没有人吗？", status="waiting_user", tool_results=[])
     semantic_pass = {"passed": True, "error": None}
     assert not module.validate_result(result, scenario, [], store, semantic_pass)["passed"]
@@ -1400,10 +1413,13 @@ def test_unique_profile_complete_conditions_must_query_then_offer_help(scenario_
     result.tool_results = [query]
     result.final_reply = "现在没有合适的现成局。"
     result.status = "completed"
+    assert module.validate_result(result, scenario, [], store, semantic_pass)["passed"]
+    result.status = "needs_human"
     validation = module.validate_result(result, scenario, [], store, semantic_pass)
     checks = {check["name"]: check["passed"] for check in validation["checks"]}
     assert not validation["passed"] and not checks["runtime_status_should_be_expected"]
     result.status = "waiting_user"
+    result.final_reply = "要我帮你问问吗？"
     semantic_failure = {"passed": False, "error": None}
     validation = module.validate_result(result, scenario, [], store, semantic_failure)
     checks = {check["name"]: check["passed"] for check in validation["checks"]}
@@ -1648,7 +1664,7 @@ def test_capacity_sources_append_revision_chain_without_overwriting_original_sna
 
 
 def test_proactive_help_review_is_metadata_only_and_preserves_original_optional_meaning() -> None:
-    """主动服务义务来自独立明确 flag，旧“可提出”含义与前六行原始证据不改写。"""
+    """保留旧版主动服务义务的证据，现行 D3 只要求先报空，追问可选。"""
     raw = DATASET_PATH.read_bytes().splitlines(keepends=True)
     assert hashlib.sha256(b"".join(raw[:6])).hexdigest() == "733693289a8cc53ee1d1850e3821f6f80f03c4bcbbf3419ec1f6ccdd99c12b6c"
     record = read_records()[6]
@@ -1666,8 +1682,10 @@ def test_proactive_help_review_is_metadata_only_and_preserves_original_optional_
     module = _live_eval_for_inquiry_tests()
     scene = next(scene for scene in module.live_eval_scenarios() if scene.scenario_id == "profile_range_empty_inquiry")
     expectation = module.reply_semantic_expectation(scene)
-    assert scene.require_help_offer
-    assert sum(item["id"] == "offer_finding_players" for item in expectation["required_meaning"]) == 1
+    assert scene.require_help_offer is False
+    assert all(item["id"] != "offer_finding_players" for item in expectation["required_meaning"])
+    reporting = next(item for item in expectation["required_meaning"] if item["id"] == f"{original['id']}.answer_current_inquiry")
+    assert "必须先告知没有现成局" in reporting["description"] and "纯告知可结束" in reporting["description"]
     assert {"id": f"{original['id']}.optional_help_offer", "description": optional["description"]} in expectation["required_meaning"]
     for field, value in resolved_hard_snapshots()[(original["id"], original["live_scenario_id"])].items():
         assert getattr(scene, field) == value

@@ -18,7 +18,7 @@ from mahjong_agent_runtime import (
 )
 from mahjong_agent_runtime.group_chat import BoardEngine, GroupRoomPolicy
 from mahjong_agent_runtime.group_chat.board_trigger import schedule_board_start_boundary
-from mahjong_agent_runtime.llm import OPENCODE_GO_BASE_URL, llm_conversation_scope
+from mahjong_agent_runtime.llm import OPENCODE_GO_BASE_URL, _opencode_session_key, llm_conversation_scope
 from mahjong_agent_runtime.models import DEFAULT_TZ, GameStatus, InviteStatus, ScheduledTaskStatus, using_clock
 
 
@@ -102,6 +102,44 @@ def test_opencode_session_prefix_stickiness_and_scope_compatibility(monkeypatch)
     with llm_conversation_scope("wechaty:contact:cust-b"):
         client.complete([{"role": "system", "content": large_system}, {"role": "user", "content": "查局"}], trace_id="t8", timeout_seconds=5)
     assert seen_sessions[6] != seen_sessions[7]
+
+
+def _opencode_route(*systems, scope="dm:a", model="model-a"):
+    """按实际请求顺序构造连续系统消息和本轮输入，只计算路由键。"""
+    messages = [{"role": "system", "content": content} for content in systems]
+    messages.append({"role": "user", "content": "还有位置吗？"})
+    return _opencode_session_key(messages, model=model, scope=scope, trace_id="turn")
+
+
+@pytest.mark.parametrize("hint", ["继续处理上一步反馈", "群回复限 17 字", "重新输出完整动作"])
+def test_opencode_dynamic_system_hints_preserve_first_prefix(monkeypatch, hint):
+    """进度、群聊约束和重试提示随步骤变化，只有首条合同和模型决定大前缀路由。"""
+    monkeypatch.delenv("MAHJONG_OPENCODE_SESSION_STRATEGY", raising=False)
+    first = "甲" * 4096
+    route = _opencode_route(first)
+    assert _opencode_route(first, hint, scope="dm:b") == route
+    assert _opencode_route(first[:-1] + "乙") != route
+    assert _opencode_route(first, model="model-b") != route
+
+
+def test_opencode_threshold_and_explicit_strategies(monkeypatch):
+    """追加提示不能把短前缀抬过共享门槛，显式策略仍能分别强制前缀或会话路由。"""
+    short = "甲" * 4095
+    monkeypatch.setenv("MAHJONG_OPENCODE_SESSION_STRATEGY", "auto")
+    assert _opencode_route(short, "重试") == _opencode_route()
+    assert _opencode_route(short, "重试", scope=None) == _opencode_route(short, scope=None)
+    monkeypatch.setenv("MAHJONG_OPENCODE_SESSION_STRATEGY", "prefix")
+    assert _opencode_route(short, "重试", scope="dm:b") == _opencode_route(short)
+    monkeypatch.setenv("MAHJONG_OPENCODE_SESSION_STRATEGY", "conversation")
+    assert _opencode_route(short, "重试", scope=None) == "run:turn"
+
+
+def test_opencode_missing_and_structured_first_system(monkeypatch):
+    """首条缺失或空白时回退，结构化内容保持原有的 JSON 键序规范化。"""
+    monkeypatch.setenv("MAHJONG_OPENCODE_SESSION_STRATEGY", "prefix")
+    assert _opencode_session_key([], model="model-a", scope=None, trace_id="turn") == "run:turn"
+    assert _opencode_route() == _opencode_route("  ", "重试") == _opencode_route(None, "重试") == "conversation:dm:a"
+    assert _opencode_route({"b": "甲", "a": 1}) == _opencode_route('{"a":1,"b":"甲"}')
 
 
 def test_overselling_blocked_when_ready_games_fill_all_rooms(store):

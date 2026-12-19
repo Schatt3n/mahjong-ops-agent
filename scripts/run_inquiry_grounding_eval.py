@@ -294,11 +294,14 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _project_judge_expectation(expectation: dict[str, Any]) -> dict[str, Any]:
-    """向判定器投影请求内短编号，规则原文和正反方向沿用人工期望。"""
+    """三份通用合同连续前置，逐卡检查项沿用人工规则原文、正反方向和请求内短编号。"""
     checks = [{**row, "id": index} for index, row in enumerate(_semantic_criteria_rows(expectation), start=1)]
-    projected: dict[str, Any] = {"checks": checks, "game_query_strategy_contract": game_query_strategy_contract(),
-                                 "communication_obligation_contract": communication_obligation_contract(),
-                                 "criterion_evidence_contract": deepcopy(CRITERION_EVIDENCE_CONTRACT)}
+    projected: dict[str, Any] = {
+        "game_query_strategy_contract": game_query_strategy_contract(),
+        "communication_obligation_contract": communication_obligation_contract(),
+        "criterion_evidence_contract": deepcopy(CRITERION_EVIDENCE_CONTRACT),
+        "checks": checks,
+    }
     if "reply_reference" in expectation:
         projected["reply_reference"] = deepcopy(expectation["reply_reference"])
     return projected
@@ -340,12 +343,12 @@ def _semantic_judge_error(exc: Exception, config: Any) -> str:
 
 
 def _judge_messages(assessment: dict[str, Any]) -> list[dict[str, str]]:
-    """从本次冻结输入构造判定请求，合同修复继续使用首条无效原文。"""
+    """先发含通用合同的期望以复用前缀，再发本卡证据，合同修复沿用首条无效原文。"""
     messages = [
         {"role": "system", "content": REPLY_SEMANTIC_JUDGE_RUBRIC},
         {"role": "user", "content": json.dumps({
-            "evidence": assessment["judge_evidence"],
             "expectation": assessment["judge_expectation"],
+            "evidence": assessment["judge_evidence"],
         }, ensure_ascii=False)},
     ]
     if assessment["contract_repair_count"]:

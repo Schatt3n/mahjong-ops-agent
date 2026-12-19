@@ -153,8 +153,11 @@ def test_versioned_scope_policy_keeps_original_prefix_and_all_unrelated_obligati
     assert before == after
     resolved = policy.resolve_product_contract_revisions(records, scenario_contracts=catalog())
     assert resolved["revision_ids"]["owner:" + revision["target_case_id"]][-1] == revision["revision_id"]
+    historical = source_validator.resolve_hard_assertion_snapshots(records, apply_current_topic_policy=False)
     snapshots = source_validator.resolve_hard_assertion_snapshots(records)
-    assert snapshots[(revision["target_case_id"], revision["live_scenario_id"])]["require_help_offer"] is True
+    key = (revision["target_case_id"], revision["live_scenario_id"])
+    assert historical[key]["require_help_offer"] is True
+    assert snapshots[key] == {**historical[key], "require_help_offer": False}
     assert source_validator._validate_current_hard_assertion_snapshots(snapshots) == []
 
 

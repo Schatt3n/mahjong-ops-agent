@@ -32,6 +32,77 @@ def _resolve(records):
     return resolve_product_contract_revisions(records,inquiry_inputs=inquiry_input_catalog(),scenario_contracts=_catalog())
 
 
+def test_d3_projects_only_five_flags_and_three_reporting_descriptions():
+    """逐字段还原三张卡的五处硬差异和一条语义义务，核验其他字段与原版本相同。"""
+    from validate_real_owner_chat_golden import resolve_hard_assertion_snapshots
+
+    targets = {'profile_range_empty_inquiry', 'single_profile_game_complete_query', 'custom_profile_game_complete_query'}
+    records = read_product_records()
+    before = deepcopy(records)
+    historical = resolve_hard_assertion_snapshots(records, apply_current_topic_policy=False)
+    current = resolve_hard_assertion_snapshots(records)
+    assert records == before
+    originals = {case['case_id']: case for case in golden_reply_cases(apply_current_topic_policy=False)}
+    revised = [case for case in golden_reply_cases() if '20261217_eval_audit_decisions#D3' in case['product_contract_revision_ids']]
+    # 12 月 18 日另两张查空卡只修订语义与状态，单独核对历史版本和非授权字段。
+    assert len(revised) == 5 and {case['scenario_id'] for case in revised} == targets | {
+        'complete_query_is_not_creation_consent', 'flexible_time_empty_pool_offers_help',
+    }
+    for case in revised:
+        scene = case['scenario_id']
+        key = (case['case_id'], scene)
+        if scene not in targets:
+            assert key not in historical and key not in current
+            continue
+        snapshot = deepcopy(historical[key])
+        assert snapshot['require_help_offer'] is True
+        snapshot['require_help_offer'] = False
+        if scene == 'profile_range_empty_inquiry':
+            assert 'expected_status_any' not in snapshot
+            criterion = 'answer_current_inquiry'
+        else:
+            assert snapshot['expected_status_any'] == ['waiting_user']
+            snapshot['expected_status_any'] = ['completed', 'waiting_user']
+            criterion = 'offer_help_after_empty_query'
+        assert canonical_digest(current[key]) == canonical_digest(snapshot)
+        old = originals[case['case_id']]
+        restored = deepcopy(case)
+        assert restored['product_contract_revision_ids'].pop() == '20261217_eval_audit_decisions#D3'
+        item = next(rule for rule in restored['expected']['required_meaning'] if rule['id'] == criterion)
+        assert '不能只反问或先问后报空' in item['description']
+        item['description'] = next(rule['description'] for rule in old['expected']['required_meaning'] if rule['id'] == criterion)
+        assert canonical_digest(restored) == canonical_digest(old)
+
+
+def test_d3_rejects_baseline_type_and_source_drift(monkeypatch, tmp_path):
+    """旧值、无关约束或决议变动都须重新审阅，同场景的其他案例不继承例外。"""
+    import eval_product_contracts as policy
+    from validate_real_owner_chat_golden import resolve_hard_assertion_snapshots
+
+    scene = 'single_profile_game_complete_query'
+    case = next(c for c in golden_reply_cases(apply_current_topic_policy=False) if c['scenario_id'] == scene)
+    key = (case['case_id'], scene)
+    snapshot = resolve_hard_assertion_snapshots(read_product_records(), apply_current_topic_policy=False)[key]
+    for field, bad in [('require_help_offer', 1), ('expected_status_any', 'waiting_user'), ('expected_active_game_count', False)]:
+        with pytest.raises(ValueError, match='D3'):
+            policy.apply_d3_to_hard_snapshot({**snapshot, field: bad}, case['record_id'], *key)
+    assert policy.apply_d3_to_hard_snapshot(snapshot, case['record_id'], 'unrelated', scene) == snapshot
+    assert policy.apply_d3_to_cases([{**case, 'case_id': 'unrelated'}]) == [{**case, 'case_id': 'unrelated'}]
+    drift = deepcopy(case)
+    drift['expected']['forbidden_meaning'].pop()
+    with pytest.raises(ValueError, match='D3 semantic baseline'):
+        policy.apply_d3_to_cases([drift])
+    decision = json.loads(policy.D3_DECISION_PATH.read_text(encoding='utf-8'))
+    decision['decisions']['D3']['choice'] = 'B'
+    changed = tmp_path / 'decisions.json'
+    changed.write_text(json.dumps(decision), encoding='utf-8')
+    monkeypatch.setattr(policy, 'D3_DECISION_PATH', changed)
+    with pytest.raises(ValueError, match='D3 decision'):
+        policy.apply_d3_to_hard_snapshot(snapshot, case['record_id'], *key)
+    with pytest.raises(ValueError, match='D3 decision'):
+        policy.apply_d3_to_cases([case])
+
+
 def test_effective_product_revision_preserves_legacy_bytes_quotes_and_nonconflicting_contracts():
     import hashlib
     records=read_product_records();before=deepcopy(records);record=_record(records)
@@ -63,7 +134,7 @@ def test_effective_product_revision_preserves_legacy_bytes_quotes_and_nonconflic
         else:
             assert old==current
     untouched=next(s for s in live_eval_scenarios(apply_current_topic_policy=False) if s.scenario_id=='single_profile_game_complete_query')
-    assert untouched.require_help_offer is True and untouched.max_reply_chars==80
+    assert untouched.require_help_offer is False and untouched.max_reply_chars==80
 
 
 @pytest.mark.parametrize('field,value,error',[
@@ -212,16 +283,18 @@ def test_profile_revision_changes_only_conflicting_description_and_preserves_fro
     assert effective['owner'][original['id']]==later['current_expectation']
     assert effective['revision_ids']['owner:'+original['id']]==[revision['revision_id'],later['revision_id']]
     scene=next(scene for scene in live_eval_scenarios(apply_current_topic_policy=False) if scene.scenario_id==revision['live_scenario_id'])
-    assert scene.require_help_offer is True and scene.max_reply_chars==80
+    assert scene.require_help_offer is False and scene.max_reply_chars==80
     assert scene.required_tool_names==original['existing_hard_assertions_snapshot']['required_tool_names']
     assert scene.forbidden_tool_names==original['existing_hard_assertions_snapshot']['forbidden_tool_names']
     assert scene.expected_tool_result_paths==later['current_scenario_contract']['expected_tool_result_paths']
     assert scene.expected_active_game_count==original['existing_hard_assertions_snapshot']['expected_active_game_count']==0
     projected=reply_semantic_expectation(scene)
     criterion=next(item for item in projected['required_meaning'] if item['id']==original['id']+'.answer_current_inquiry')
-    assert criterion['description']==revision['current_expectation']['required_meaning'][0]['description']
-    assert projected['product_contract_revision_ids']==[revision['revision_id'],later['revision_id']]
-    assert 'offer_finding_players' in {item['id'] for item in projected['required_meaning']}
+    legacy=next(case for case in golden_reply_cases(apply_current_topic_policy=False) if case['case_id']==original['id'])
+    assert legacy['expected']==later['current_expectation']
+    assert '必须先告知没有现成局' in criterion['description'] and '纯告知可结束' in criterion['description']
+    assert projected['product_contract_revision_ids']==[revision['revision_id'],later['revision_id'],'20261217_eval_audit_decisions#D3']
+    assert 'offer_finding_players' not in {item['id'] for item in projected['required_meaning']}
 
 
 @pytest.mark.parametrize('mode', ['archive_missing','archive_hash','archive_path','archive_commit','source_hash','source_case',

@@ -23,7 +23,7 @@ if str(ROOT / "scripts") not in sys.path:
 
 from mahjong_agent_runtime.copywriting import REAL_OWNER_WECHAT_STYLE_EXAMPLES  # noqa: E402
 from eval_product_contracts import (  # noqa: E402
-    PRODUCT_REVISION_KIND, resolve_product_contract_revisions,
+    PRODUCT_REVISION_KIND, resolve_product_contract_revisions, apply_d3_to_hard_snapshot,
     REPLY_PRESENTATION_REVISION_KIND, validate_reply_presentation_policy,
 )
 
@@ -281,7 +281,10 @@ def resolve_hard_assertion_snapshots(records: list[dict[str, Any]], *, apply_cur
     from eval_refactor_20261206_policy import apply_refactor_20261206_to_hard_snapshot
     return (
         {
-            key: apply_refactor_20261206_to_hard_snapshot(apply_topic_policy_to_hard_snapshot(value, key[1]), key[1])
+            key: apply_d3_to_hard_snapshot(
+                apply_refactor_20261206_to_hard_snapshot(apply_topic_policy_to_hard_snapshot(value, key[1]), key[1]),
+                prior_cases[key[0]][0], *key,
+            )
             for key, value in snapshots.items()
         }
         if apply_current_topic_policy

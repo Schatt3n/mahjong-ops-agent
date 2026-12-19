@@ -73,22 +73,17 @@ _LLM_CONVERSATION_SCOPE: ContextVar[str | None] = ContextVar("llm_conversation_s
 
 
 def _opencode_system_prefix_fingerprint(messages: list[dict[str, Any]]) -> tuple[int, str] | None:
-    """提取开头连续 system 消息的稳定指纹，只做缓存粘性路由，不携带任何客户会话标识。"""
-    parts: list[str] = []
-    for message in messages:
-        if not isinstance(message, dict) or message.get("role") != "system":
-            break
-        content = message.get("content")
-        if isinstance(content, str):
-            parts.append(content)
-        elif content is not None:
-            parts.append(json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-    if not parts:
+    """仅用首条 system 计算路由指纹，避免后续进度、群聊约束或修复提示改变缓存路由。"""
+    if not messages or not isinstance(messages[0], dict) or messages[0].get("role") != "system":
         return None
-    joined = "\n\x1f\n".join(parts)
-    if not joined.strip():
+    content = messages[0].get("content")
+    if content is None:
         return None
-    return len(joined), hashlib.sha256(joined.encode("utf-8")).hexdigest()[:24]
+    if not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if not content.strip():
+        return None
+    return len(content), hashlib.sha256(content.encode("utf-8")).hexdigest()[:24]
 
 
 def _opencode_session_key(

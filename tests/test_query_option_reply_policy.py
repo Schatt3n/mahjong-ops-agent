@@ -34,6 +34,7 @@ def original_catalog(record):
 
 
 def test_two_queries_apply_only_optional_confirmation_and_blind_state_guard():
+    """两张有现成局的盘点保留独立状态核验，D3 查空分支单独验收。"""
     record = declaration()
     assert hashlib.sha256(policy.QUERY_OPTION_POLICY_PATH.read_bytes()).hexdigest() == policy.QUERY_OPTION_POLICY_SHA256
     raw = policy.DATASET_PATH.read_bytes()
@@ -65,9 +66,43 @@ def test_two_queries_apply_only_optional_confirmation_and_blind_state_guard():
     assert scenes['profile_range_matches_middle_stake'].expected_status_any == []
     assert scenes['flexible_time_followup_matches_evening_game'].expected_tool_result_paths['search_current_games']['result.requirement.stake'] == '1'
     assert scenes['profile_range_matches_middle_stake'].expected_tool_result_paths['search_current_games']['result.requirement.stake_range'] == {'min': 1, 'max': 3}
-    assert scenes['flexible_time_empty_pool_offers_help'].require_help_offer is True
+    assert scenes['flexible_time_empty_pool_offers_help'].require_help_offer is False
     assert scenes['profile_default_matched_game'].requires_query_reply_state_check is False
     assert scenes['profile_range_mixed_inventory_personal_query'].requires_query_reply_state_check is False
+
+
+@pytest.mark.parametrize('scene_id,criterion', [
+    ('complete_query_is_not_creation_consent', 'complete_query_offer_service_instead_of_empty_stop'),
+    ('flexible_time_empty_pool_offers_help', 'empty_offer_help_and_wait'),
+])
+def test_empty_query_d3_changes_only_reporting_and_old_waiting_status(scene_id, criterion):
+    """两张完整查空卡只替换强制追问及等待状态，逐项比对来源、查询范围与禁写要求。"""
+    historical = next(c for c in owner.golden_reply_cases(apply_current_topic_policy=False) if c['case_id'] == scene_id)
+    assert historical['expected']['expected_runtime_status'] == 'waiting_user'
+    assert 'expected_runtime_status_any' not in historical['expected']
+    scene = next(s for s in owner.live_eval_scenarios() if s.scenario_id == scene_id)
+    assert scene.require_help_offer is False and scene.requires_query_reply_state_check is False
+    assert scene.required_tool_names == ['search_current_games']
+    assert {'create_game', 'search_customers', 'create_invite_drafts'} <= set(scene.forbidden_tool_names)
+    current = next(c for c in owner.golden_reply_cases() if c['case_id'] == scene_id)
+    restored = deepcopy(current)
+    assert restored['product_contract_revision_ids'].pop() == '20261217_eval_audit_decisions#D3'
+    expected = restored['expected']
+    assert 'expected_runtime_status' not in expected
+    assert expected.pop('expected_runtime_status_any') == scene.expected_status_any == ['completed', 'waiting_user']
+    expected['expected_runtime_status'] = 'waiting_user'
+    rule = next(item for item in expected['required_meaning'] if item['id'] == criterion)
+    assert all(part in rule['description'] for part in ('必须先告知没有现成局', '纯告知可结束', '等待选择', '不能只反问'))
+    assert '纯告知对应 completed' in rule['description'] and '等待答复对应 waiting_user' in rule['description']
+    projected = {item['id']: item['description'] for item in owner.reply_semantic_expectation(scene)['required_meaning']}
+    assert 'offer_finding_players' not in projected and projected[f'{scene_id}.{criterion}'] == rule['description']
+    rule['description'] = next(item['description'] for item in historical['expected']['required_meaning'] if item['id'] == criterion)
+    assert policy.canonical_digest(restored) == policy.canonical_digest(historical)
+    for field, value in [('expected_runtime_status', ['waiting_user']), ('forbidden_meaning', [])]:
+        drift = deepcopy(historical)
+        drift['expected'][field] = value
+        with pytest.raises(ValueError, match='D3 semantic baseline'):
+            policy.apply_d3_to_cases([drift])
 
 
 def test_asset_hash_is_required_before_applying_any_revision(monkeypatch, tmp_path):

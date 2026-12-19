@@ -41,6 +41,11 @@ from mahjong_agent_runtime.customer_visible_contract import (  # noqa: E402
     customer_visible_text_contract_violations,
 )
 from eval_game_evidence import single_self_registered_seat  # noqa: E402
+from mahjong_agent_runtime.action_contract import parse_action  # noqa: E402
+from mahjong_agent_runtime.customer_visible_review import parse_reply_self_review  # noqa: E402
+from mahjong_agent_runtime.domains.context_builders.outbound_reply_plan import (  # noqa: E402
+    is_private_conversation, normalize_reply_bubbles,
+)
 from mahjong_agent_runtime.env import load_dotenv_defaults  # noqa: E402
 from mahjong_agent_runtime.domains.delivered_game_offer import DELIVERED_GAME_OFFER, _offer_terms  # noqa: E402
 from mahjong_agent_runtime.domains.tools.schemas import memory_item_schema  # noqa: E402
@@ -67,7 +72,7 @@ from validate_real_owner_chat_golden import (  # noqa: E402
     NOVEMBER_OWNER_DATASET_PATH,
 )
 from eval_product_contracts import (  # noqa: E402
-    resolve_product_contract_revisions, read_product_records,
+    resolve_product_contract_revisions, read_product_records, apply_d3_to_cases,
     apply_reply_presentation_to_scenarios, apply_reply_presentation_to_cases,
     apply_query_option_policy_to_scenarios, apply_query_option_policy_to_cases,
 )
@@ -2828,6 +2833,12 @@ def _verified_multiline_inventory_reply(
     if len(tables) < 2:
         return False
 
+    return _one_persisted_reply(result, trace_events, store)
+
+
+def _one_persisted_reply(result: Any, trace_events: list[Any], store: SQLiteAgentStore) -> bool:
+    """分行正文与私聊气泡都须对应本次运行唯一的最终输出和备发记录。"""
+    trace_id, conversation = result.trace_id, result.conversation_id
     outputs = [event.content for event in trace_events if event.trace_id == trace_id and event.step == "final_output"]
     # 该评测使用 SQLite，LIMIT -1 读完整会话，避免漏掉同一追踪内较早的第二条回复。
     turns = store.recent_turns(conversation, limit=-1)
@@ -2835,6 +2846,69 @@ def _verified_multiline_inventory_reply(
     return (len(outputs) == 1 and outputs[0].get("reply") == result.final_reply
             and outputs[0].get("objective_status") == result.status
             and messages == [result.final_reply])
+
+
+def _verified_private_bubbles(
+    result: Any, scenario: LiveEvalScenario, trace_events: list[Any], store: SQLiteAgentStore,
+) -> bool:
+    """仅承认末次动作实际提交、同一收件人合并审查放行且落库原样保留的私聊短气泡。"""
+    message = scenario.message
+    bubbles = getattr(result, "reply_bubbles", None)
+    # 沿用运行时数组约束，并按老板私聊短句标准逐条验长，防止把普通多行正文包装成气泡。
+    if (not bubbles or not is_private_conversation(message) or not getattr(result, "trace_id", None)
+            or getattr(result, "conversation_id", None) != message.conversation_id
+            or normalize_reply_bubbles(bubbles, max_bubble_chars=12) != bubbles
+            or result.final_reply.splitlines() != bubbles or "\n".join(bubbles) != result.final_reply
+            or not getattr(result, "actions", None) or not result.tool_results):
+        return False
+
+    # 只取末次主动作之后的完整链，拒绝借用此前草稿、失败重试或其他追踪的审查。
+    steps = ("llm_response", "action_proposed", "customer_visible_content_review_prompt",
+             "customer_visible_content_review_response", "customer_visible_content_review_result",
+             "tool_result", "final_output")
+    events = [event for event in trace_events if event.trace_id == result.trace_id and event.step in steps]
+    tail = events[-len(steps):]
+    if tuple(event.step for event in tail) != steps:
+        return False
+    model, proposal, prompt, response, verdict, receipt, _ = (event.content for event in tail)
+    if not isinstance(model.get("content"), str) or not isinstance(response.get("content"), str):
+        return False
+    action, errors = parse_action(model["content"])
+    if (errors or action.reply_bubbles != bubbles or action.reply_to_user != result.final_reply
+            or proposal != result.actions[-1].to_dict() or proposal.get("reply_bubbles") != bubbles
+            or proposal.get("reply_to_user") != result.final_reply):
+        return False
+    messages = prompt.get("messages")
+    if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
+        return False
+    try:
+        payload = json.loads(messages[-1]["content"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    items = payload.get("review_items") if isinstance(payload, dict) else None
+    if (not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)
+            or messages[-1].get("role") != "user" or payload.get("review_scope") != "reply_to_user"
+            or items[0].get("item_id") != "reply_to_user" or items[0].get("source") != "reply_to_user"
+            or items[0].get("recipient_id") != message.sender_id
+            or items[0].get("text") != result.final_reply or items[0].get("source_text") != result.final_reply):
+        return False
+    review, errors = parse_reply_self_review(response["content"], review_items=items)
+    if errors:
+        return False
+    for decision in (review, verdict):
+        decisions = decision.get("item_reviews")
+        if (decision.get("approved") is not True or decision.get("needs_human") is not False
+                or decision.get("violations") != [] or not isinstance(decisions, list) or len(decisions) != 1
+                or not isinstance(decisions[0], dict) or decisions[0].get("item_id") != "reply_to_user"
+                or decisions[0].get("approved") is not True or decisions[0].get("violations")
+                or decisions[0].get("suggested_safe_text") != result.final_reply):
+            return False
+    tool = result.tool_results[-1]
+    return (tool.name == "customer_visible_content_review" and tool.called is True and tool.allowed is True
+            and not tool.error and receipt == tool.to_dict() and tool.result.get("items") == items
+            and verdict.get("review_scope") == "reply_to_user" and verdict.get("disposition") == "pass"
+            and all(tool.result.get(key) == value for key, value in verdict.items())
+            and _one_persisted_reply(result, trace_events, store))
 
 
 def owner_business_state(store: SQLiteAgentStore) -> dict[str, dict[str, Any]]:
@@ -2921,7 +2995,8 @@ def validate_result(
             "name": "final_reply_should_be_single_message",
             "passed": "\n" not in final_reply.strip() or (
                 scenario.scenario_id in MULTILINE_PUBLIC_INVENTORY_SCENARIOS
-                and _verified_multiline_inventory_reply(result, scenario, trace_events, store)),
+                and _verified_multiline_inventory_reply(result, scenario, trace_events, store)
+            ) or _verified_private_bubbles(result, scenario, trace_events, store),
             "actual": final_reply,
         }
     )
@@ -3392,7 +3467,7 @@ def golden_reply_cases(path: pathlib.Path = GOLDEN_REPLY_PATH, *, apply_current_
     revised = apply_query_option_policy_to_cases(apply_reply_presentation_to_cases(cases, records), records)
     if not apply_current_topic_policy:
         return revised
-    return apply_refactor_20261206_to_cases(apply_topic_policy_to_cases(revised))
+    return apply_d3_to_cases(apply_refactor_20261206_to_cases(apply_topic_policy_to_cases(revised)))
 
 
 def reply_semantic_expectation(scenario: LiveEvalScenario) -> dict[str, Any]:

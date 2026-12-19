@@ -49,6 +49,25 @@ from .task_facts import checkpoint_for_model_context, project_explicit_task_fact
 
 DEFAULT_PROMPT_PATH = Path(__file__).resolve().parents[2].joinpath("prompts", "agent_runtime_system.md")
 _MODEL_CONTRACT_FIELDS = ("output_contract", "planning_contract", "available_tools")
+# 只排序本轮已获准的字段。候选可能随来话动态召回，不能按会话或门店缓存整段序列化结果。
+_USER_REFERENCE_FIELDS = (
+    "customer_visibility_contract", "workflow_reference", "recent_conversation_contract",
+    "sticker_contract", "sticker_candidates", "customer_memory_facts_contract", "reply_quote_contract",
+    "owner_style_references_contract", "historical_game_status_contract",
+)
+# 限于后台统计和已有明确投影的副本；摘要覆盖范围、跨会话拒绝、引用规则与未知键原样传递。
+AUDIT_ONLY_BUDGET_FIELDS = frozenset({
+    "active_game_visible_summary_count", "conversation_version", "deduplicated_current_trace_tool_turn_count",
+    "domain_terminology_count", "domain_terminology_term_ids", "estimated_recent_conversation_tokens",
+    "explicit_task_candidate_count", "explicit_task_fact_count", "group_room_board_game_count",
+    "history_query_contract_reference_count", "invalidated_turn_count", "latest_tool_result_count",
+    "latest_tool_result_reference_count", "pending_memory_candidate_count", "quoted_message_business_ref_type",
+    "quoted_message_id", "quoted_message_present", "recovered_task_context_count", "recovered_task_context_ids",
+    "recovered_task_turn_count", "reply_constraints_present", "run_current", "run_version",
+    "sender_relationship_count", "shared_query_contract_reference_count", "system_trigger_present",
+    "system_trigger_type", "task_context_id", "task_context_started_at", "task_memory_count",
+    "total_turns_available", "turn_tool_evidence_count", "workflow_reference_id", "workflow_reference_version",
+})
 _MODEL_CONTRACT_HEADER = (
     "\n\n【主 Agent 请求合同】\n"
     "以下 JSON 定义输出、规划与本轮可用工具；后续消息提供当轮约束及动态上下文。\n"
@@ -73,11 +92,16 @@ def main_agent_system_message_with_packed_tools(message: dict[str, str], payload
 
 
 def main_agent_user_message(payload: dict[str, Any], *, dense: bool = False) -> dict[str, str]:
-    """序列化本轮动态上下文，结构化合同只在模型请求的首条系统消息中发送。"""
+    """普通发送与压缩重建共用参考块顺序，只在发送副本中精简审计数据。"""
+    budget = payload.get("context_budget")
+    if isinstance(budget, dict):
+        payload = {**payload, "context_budget": {
+            key: value for key, value in budget.items() if key not in AUDIT_ONLY_BUDGET_FIELDS
+        }}
     # 相邻呈现当前原话、同任务对话与候选事实，方便核对补充和修订的来源。
-    turn_fields = ("current_message", "recent_conversation", "explicit_task_facts")
-    remaining = sorted(payload.keys() - {*_MODEL_CONTRACT_FIELDS, *turn_fields})
-    fields = [key for key in (*turn_fields, *remaining) if key in payload]
+    leading = (*_USER_REFERENCE_FIELDS, "current_message", "recent_conversation", "explicit_task_facts")
+    remaining = sorted(payload.keys() - {*_MODEL_CONTRACT_FIELDS, *leading})
+    fields = [key for key in (*leading, *remaining) if key in payload]
     separators = (",", ":") if dense else (", ", ": ")
     item_separator, key_separator = separators
     content = item_separator.join(

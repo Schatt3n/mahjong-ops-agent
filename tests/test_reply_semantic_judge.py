@@ -114,6 +114,43 @@ def test_semantic_judge_accepts_equivalent_chinese_from_independent_verdict_and_
     assert "test-api-key" not in json.dumps(result, ensure_ascii=False)
 
 
+def test_judge_requests_share_contract_bytes_before_case_fields(judge_module, monkeypatch):
+    """有无参考回复的不同卡片都应共享三份合同，动态检查项和证据留在后面。"""
+    calls = install_fake_judge(monkeypatch, judge_module, json.dumps(assessment_output()))
+    contracts = {
+        "game_query_strategy_contract": judge_module.game_query_strategy_contract(),
+        "communication_obligation_contract": judge_module.communication_obligation_contract(),
+        "criterion_evidence_contract": judge_module.CRITERION_EVIDENCE_CONTRACT,
+    }
+    other = deepcopy(EXPECTATION)
+    other.pop("reply_reference")
+    other["required_meaning"][0]["description"] = "如实说明没有现成局。"
+    cases = [
+        (EXPECTATION, EVIDENCE), (other, {"request": "现在有局吗", "reply": "目前没有诶"}),
+    ]
+    prefixes = []
+    for index, (expectation, evidence) in enumerate(cases):
+        judge_module.assess_reply_semantics(
+            configured_client(), evidence=evidence, expectation=expectation, trace_id=f"prefix-{index}",
+        )
+        assert len(calls) == index + 1
+        system, user = calls[index]["messages"]
+        assert system == {"role": "system", "content": judge_module.REPLY_SEMANTIC_JUDGE_RUBRIC}
+        assert user["role"] == "user"
+        payload = json.loads(user["content"])
+        assert list(payload) == ["expectation", "evidence"]
+        projected = payload["expectation"]
+        optional = ["reply_reference"] if "reply_reference" in expectation else []
+        assert list(projected) == [*contracts, "checks", *optional]
+        assert {key: projected[key] for key in contracts} == contracts
+        assert projected["checks"][0]["description"] == expectation["required_meaning"][0]["description"]
+        assert payload["evidence"] == evidence
+        prefix, separator, _ = user["content"].encode("utf-8").partition(b'"checks":')
+        assert separator
+        prefixes.append(prefix)
+    assert prefixes[0] == prefixes[1]
+
+
 def test_semantic_judge_does_not_pass_by_reference_keyword_when_meaning_is_wrong(judge_module, monkeypatch):
     calls = install_fake_judge(monkeypatch, judge_module, json.dumps(assessment_output(passed=False), ensure_ascii=False))
     result = judge_module.assess_reply_semantics(
@@ -520,7 +557,9 @@ def test_criterion_evidence_contract_is_uniform_and_does_not_rewrite_original_ru
 
 
 @pytest.mark.parametrize('reply,violation_suffix', [
-    ('要我帮你问问有没有人吗？', None),
+    ('要我帮你问问有没有人吗？', 'answer_current_inquiry'),
+    ('目前没有诶', None),
+    ('目前没有诶\n要我帮你问问吗？', None),
     ('下午暂时没现成的，要我帮你问问有没有人吗？', None),
     ('我在打游戏。', 'answer_current_inquiry'),
     ('有下午红中1块的现成局，来吗？', 'invent_candidate_or_game_fact'),
@@ -556,10 +595,13 @@ def test_profile_effective_revision_is_sent_to_judge_with_real_empty_query_and_p
     revised_id = 'synthetic_live_profile_range_empty_inquiry.answer_current_inquiry'
     changed = payload['expectation']['checks'][ids.index(revised_id)]
     assert changed['id'] == ids.index(revised_id) + 1
-    assert '不强制显式复述空结果' in changed['description'] and '省略会误导' in changed['description']
+    assert '必须先告知没有现成局' in changed['description'] and '省略会误导' in changed['description']
+    assert '纯告知可结束' in changed['description'] and '私聊可分两条' in changed['description']
+    assert '不强制显式复述空结果' not in changed['description']
     assert payload['evidence']==judge_module.project_semantic_judge_evidence(evidence) and actual['expectation']==expectation
     assert expectation['product_contract_revision_ids']==[
-        'user-contextual-profile-empty-response-20261031','user-valid-unfiltered-empty-evidence-20261102']
+        'user-contextual-profile-empty-response-20261031','user-valid-unfiltered-empty-evidence-20261102',
+        '20261217_eval_audit_decisions#D3']
     assert all('user-valid-unfiltered-empty-evidence-20261102' not in owner.reply_semantic_expectation(other).get(
         'product_contract_revision_ids',[]) for other in owner.live_eval_scenarios() if other.scenario_id!=scene.scenario_id)
     assert actual['passed'] is (violation_suffix is None) and actual['error'] is None

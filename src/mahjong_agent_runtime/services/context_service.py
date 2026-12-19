@@ -13,6 +13,7 @@ from ..action_contract import validate_fact_scope_contract
 from ..budget import TokenBudget
 from ..domains.context_builders import AgentContextBuilder, BuiltContext
 from ..domains.context_builders.builder import (
+    AUDIT_ONLY_BUDGET_FIELDS,
     dense_main_agent_system_contract, main_agent_system_message_with_packed_tools, main_agent_user_message,
 )
 from ..domains.context_builders.tool_results import (
@@ -66,22 +67,11 @@ _STALE_FACT_SCOPE_RETRY = (
     "缺少真实依据时按原规则核实，不能把回复草稿、计划或当前动作拒绝当成业务结果。"
 )
 
-# 只移除明确属于计数或投影副本的审计字段。将来新增的证据范围、引用规则或权限信息
-# 默认保留，防止诊断压缩误删新的模型上下文字段。
-_BUDGET_DIAGNOSTIC_FIELDS = frozenset({
-    "active_game_visible_summary_count", "checkpoint_customer_sources_retained", "checkpoint_delivered_replies_retained",
-    "conversation_checkpoint_present", "conversation_checkpoint_source_trace_id", "conversation_version",
-    "deduplicated_current_trace_tool_turn_count", "domain_terminology_count", "domain_terminology_term_ids",
-    "estimated_recent_conversation_tokens", "explicit_task_candidate_count", "explicit_task_fact_count",
-    "group_room_board_game_count", "history_query_contract_reference_count", "included_turn_count",
-    "invalidated_turn_count", "latest_tool_result_count", "latest_tool_result_reference_count",
-    "omitted_turn_count", "pending_memory_candidate_count", "quoted_message_business_ref_type",
-    "quoted_message_id", "quoted_message_present", "quoted_message_reference_resolved",
-    "recovered_task_context_count", "recovered_task_context_ids", "recovered_task_turn_count",
-    "reply_constraints_present", "run_current", "run_version", "scheduled_task_context_id",
-    "sender_relationship_count", "shared_query_contract_reference_count", "system_trigger_present",
-    "system_trigger_type", "task_context_id", "task_context_started_at", "task_memory_count",
-    "total_turns_available", "turn_tool_evidence_count",
+# 仅在超硬预算时进一步省略可从正文恢复的历史摘要统计和引用副本。
+_BUDGET_DIAGNOSTIC_FIELDS = AUDIT_ONLY_BUDGET_FIELDS | frozenset({
+    "checkpoint_customer_sources_retained", "checkpoint_delivered_replies_retained",
+    "conversation_checkpoint_present", "conversation_checkpoint_source_trace_id", "included_turn_count",
+    "omitted_turn_count", "quoted_message_reference_resolved", "scheduled_task_context_id",
 })
 
 

@@ -5,11 +5,13 @@ import json
 
 import pytest
 
-from mahjong_agent_runtime import AgentAction, UserMessage
+from mahjong_agent_runtime import AgentAction, InMemoryTraceRecorder, StaticAgentClient, UserMessage
 from mahjong_agent_runtime.customer_visible_review import (
     build_reply_self_review_payload, expand_review_transport_references, project_review_transport_payload,
+    read_reply_review_system_contract,
 )
 from mahjong_agent_runtime.domains.query_contract import game_query_strategy_contract
+from mahjong_agent_runtime.visibility import CustomerVisibleProcessor
 
 
 def source_payload():
@@ -40,6 +42,100 @@ def test_review_transport_roundtrip_preserves_order_failure_history_and_source()
     assert projected["recent_conversation_tail"][1] == source["recent_conversation_tail"][1]
     assert expand_review_transport_references(projected) == source
     assert project_review_transport_payload(source) == projected
+
+
+def test_review_prefix_precedes_recipient_policy_and_turn_evidence():
+    """正式审查与预审共用的请求先给通用规则，按收件范围保留授权与条件合同。"""
+    processor = CustomerVisibleProcessor(llm_client=StaticAgentClient([]), trace_recorder=InMemoryTraceRecorder(),
+                                         timeout_seconds=5, review_enabled=True)
+    prefixes = []
+    for scope, recipient, audience in (("reply_to_user", "own", "private"), ("group_board", "room", "public_group")):
+        direct = scope == "reply_to_user"
+        text = f"待审文稿-{recipient}"
+        visibility = {"audience": audience, "private_identities_allowed": False}
+        context = {**source_payload(), "customer_visibility_contract": visibility}
+        _, _, payload, messages = processor.prepare_content_review_request(
+            message=UserMessage("dm", "own", "本人", "我想看下今晚的局"),
+            action=AgentAction(goal="核对局况", objective_status="completed", reasoning_summary="", reply_to_user=text),
+            review_items=[{"item_id": "reply", "recipient_id": recipient, "text": text,
+                           "channel": "private" if direct else "group"}],
+            context_payload=context, review_scope=scope,
+        )
+        assert [message["role"] for message in messages] == ["system", "system", "user"]
+        assert messages[0]["content"] == processor.review_prompt_path.read_text(encoding="utf-8")
+        system = messages[1]["content"]
+        assert text not in system and "我想看下今晚的局" not in system
+        contract = read_reply_review_system_contract(messages)
+        assert list(contract) == ["review_contract", "game_query_strategy_contract", "semantic_fidelity_rules",
+                                  "customer_service_review_contract", "customer_visibility_contract"]
+        flag = "allow_known_condition_omission_without_game_option"
+        service = contract["customer_service_review_contract"]
+        assert list(service)[-1] == flag and service[flag] is direct
+        assert contract["customer_visibility_contract"] == visibility
+        prefixes.append(system.split(f'"{flag}": ', 1)[0])
+
+        user = json.loads(messages[-1]["content"])
+        assert list(user)[0] == "review_goal"
+        assert ("external_action_attribution_contract" in user) is direct
+        if direct:
+            assert list(user)[:5] == ["review_goal", "review_scope", "semantic_fidelity_contract",
+                                      "review_contract_extensions", "external_action_attribution_contract"]
+            fidelity = list(user["semantic_fidelity_contract"])
+            assert fidelity.index("response_scope_source") < fidelity.index("allow_known_user_echo_omission")
+            assert fidelity.index("source_order") < fidelity.index("availability_claim_interpretation")
+            assert fidelity.index("turn_specific_rules") < fidelity.index("seat_count_evidence")
+            assert fidelity.index("response_scope_source") < fidelity.index("game_availability_evidence")
+        assert list(user).index("semantic_fidelity_contract") < list(user).index("action_boundary")
+        assert list(user).index("review_scope") < list(user).index("review_items")
+        restored = expand_review_transport_references(user, system_message=messages[:-1])
+        assert restored["review_contract"]["field_types"] == payload["review_contract"]["field_types"]
+        assert restored["review_items"] == payload["review_items"]
+        assert restored["previous_tool_results"] == context["previous_tool_results"]
+        assert restored["turn_tool_evidence"] == context["turn_tool_evidence"]
+    assert prefixes[0] == prefixes[1]
+
+
+def test_review_prefix_is_byte_identical_before_conditional_contracts():
+    """第一人称原话触发动作归属核验时，前面的固定审查规则与来源优先级仍逐字节一致。"""
+    processor = CustomerVisibleProcessor(llm_client=StaticAgentClient([]), trace_recorder=InMemoryTraceRecorder(),
+                                         timeout_seconds=5, review_enabled=True)
+    prefixes = []
+    for text in ("今晚有局吗", "我今晚有局吗"):
+        _, _, _, messages = processor.prepare_content_review_request(
+            message=UserMessage("dm", "own", "本人", text),
+            action=AgentAction(goal="核对局况", objective_status="completed", reasoning_summary="", reply_to_user="暂时没有哦"),
+            review_items=[{"item_id": "reply", "recipient_id": "own", "text": "暂时没有哦", "channel": "private"}],
+            context_payload=source_payload(), review_scope="reply_to_user",
+        )
+        user = messages[-1]["content"]
+        assert ("external_action_attribution_contract" in json.loads(user)) == text.startswith("我")
+        # 第一人称开关同时改变按轮条款和输出扩展，二者都应出现在固定前缀之后。
+        prefix, separator, conditional = user.partition('"turn_specific_rules":')
+        assert separator and '"source_order":' in prefix and '"response_scope_source":' in prefix
+        assert '"review_contract_extensions":' in conditional
+        assert ("external_action_attribution_contract" in conditional.split('"seat_count_evidence":')[0]) == text.startswith("我")
+        prefixes.append(tuple(block["content"].encode() for block in messages[:-1]) + (prefix.encode(),))
+    assert prefixes[0] == prefixes[1]
+
+
+def test_review_prefix_keeps_tool_drafts_isolated():
+    """草稿只携带收件范围内的桌况和草稿专用合同，发起人资料不得进入任何消息。"""
+    processor = CustomerVisibleProcessor(llm_client=StaticAgentClient([]), trace_recorder=InMemoryTraceRecorder(),
+                                         timeout_seconds=5, review_enabled=True)
+    item = {"item_id": "invite", "recipient_id": "other", "text": "今晚来吗？",
+            "recipient_visible_table": {"game_type": "红中"}}
+    _, _, payload, messages = processor.prepare_content_review_request(
+        message=UserMessage("dm", "own", "本人", "发起人独有原话"),
+        action=AgentAction(goal="待审邀约", objective_status="completed", reasoning_summary=""),
+        review_items=[{**item, "private_note": "发起人独有备注"}],
+        context_payload={"customer_visibility_contract": {"message_scope": "发起人独有授权"}}, review_scope="tool_calls",
+    )
+    assert all("发起人独有" not in message["content"] for message in messages)
+    assert list(read_reply_review_system_contract(messages)) == ["review_contract", "semantic_fidelity_rules"]
+    user = json.loads(messages[-1]["content"])
+    assert list(user) == ["review_scope", "review_items"] and user["review_items"] == [item]
+    # 审计展开统一补空的最近工具列表，实际发送的草稿不含该字段。
+    assert expand_review_transport_references(user, system_message=messages[:-1]) == {**payload, "previous_tool_results": []}
 
 
 @pytest.mark.parametrize(("delivery_status", "source", "applies"), [
