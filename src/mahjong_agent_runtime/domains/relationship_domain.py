@@ -72,16 +72,29 @@ def task_memory_anchor_ids(
     return list(dict.fromkeys(item for item in anchors if str(item or "").strip()))
 
 def is_avoid_playing_memory(memory: TaskMemory) -> bool:
-    memory_type = str(memory.memory_type or "").strip()
-    field_name = str(memory.field or "").strip()
-    if memory_type not in {"relationship", "avoid_playing", "avoid_playing_with", "preference"}:
+    """判断任务记忆是否表达“不想和某位牌友同桌”的短期避嫌约束。"""
+    memory_type = str(memory.memory_type or "").strip().lower()
+    field_name = str(memory.field or "").strip().lower()
+    is_avoid_type = memory_type in {
+        "relationship", "avoid_playing", "avoid_playing_with", "avoid_play", "preference", "constraint", "task_constraint",
+    } or memory_type.startswith("avoid")
+    if not is_avoid_type:
         return False
-    if field_name not in {"avoid_playing", "avoid_customer", "avoid_playing_with", "not_play_with"}:
+    is_avoid_field = field_name in {
+        "avoid_playing", "avoid_customer", "avoid_playing_with", "avoid_participant", "not_play_with",
+    } or "avoid" in field_name or "not_play" in field_name
+    if not is_avoid_field:
         return False
     value = memory.value
     if isinstance(value, bool):
         return value
-    return str(value).strip().lower() in {"true", "1", "yes", "avoid", "不打", "不和他打", "不和她打"}
+    normalized = str(value or "").strip().lower()
+    if normalized in {"false", "0", "no", "none", "null", ""}:
+        return False
+    if normalized in {"true", "1", "yes", "avoid", "不打", "不和他打", "不和她打"}:
+        return True
+    # 模型常直接把避嫌对象昵称写在 value 中；只要已绑定 target_customer_id 即视为有效避嫌。
+    return bool(str(memory.target_customer_id or "").strip())
 
 def game_contains_customer(game: Game, customer_id: str) -> bool:
     target = str(customer_id or "").strip()

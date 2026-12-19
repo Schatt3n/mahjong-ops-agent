@@ -112,13 +112,31 @@ def record_user_memory(store: AgentStore, call: ToolCall, trace_id: str, convers
         metadata = dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), dict) else {}
         if raw.get("target_customer_name") and "target_customer_name" not in metadata:
             metadata["target_customer_name"] = str(raw.get("target_customer_name") or "")
+        memory_type = str(raw.get("memory_type") or "")
+        field_name = str(raw.get("field") or "")
+        target_customer_id = str(raw.get("target_customer_id") or "").strip() or None
+        # 短期避嫌记忆若未填 target_customer_id，按公开名/显示名唯一精确匹配客户，防止静默失效。
+        if target_customer_id is None and (
+            "avoid" in memory_type.lower() or "avoid" in field_name.lower() or "not_play" in field_name.lower()
+        ):
+            name_hint = str(
+                raw.get("target_customer_name")
+                or (raw.get("value") if isinstance(raw.get("value"), str) else "")
+            ).strip()
+            if name_hint:
+                matched_ids = [
+                    cid for cid, cust in store.customers.items()
+                    if cid != sender_id and name_hint in {str(cust.public_name or "").strip(), str(cust.display_name or "").strip()}
+                ]
+                if len(matched_ids) == 1:
+                    target_customer_id = matched_ids[0]
         memory, transition = store.record_task_memory(
             conversation_id=conversation_id,
             customer_id=str(raw.get("customer_id") or sender_id),
-            memory_type=str(raw.get("memory_type") or ""),
-            field=str(raw.get("field") or ""),
+            memory_type=memory_type,
+            field=field_name,
             value=raw.get("value"),
-            target_customer_id=str(raw.get("target_customer_id") or "") or None,
+            target_customer_id=target_customer_id,
             evidence=str(raw.get("evidence") or ""),
             confidence=float(raw.get("confidence") or 0.0),
             risk_level=str(raw.get("risk_level") or "medium"),

@@ -319,3 +319,121 @@ def test_recent_owner_and_short_term_memory_benchmarks_schema_and_assertions() -
         task_memories=[{"field": "max_duration_hours", "value": 4}],
     )
     assert ok_mem == []
+
+
+def test_short_term_avoid_memory_resolves_name_and_triggers_self_avoided_notice() -> None:
+    """STM-03 回归：短期避嫌记入 avoid_play/avoid_participant+姓名时，自动解析 target_customer_id 并触发避嫌过滤。"""
+    from mahjong_agent_runtime.domains.tools.audit_tools import record_user_memory
+    from mahjong_agent_runtime.domains.tools.search_tools import search_current_games
+    from mahjong_agent_runtime.models import ToolCall
+
+    store = InMemoryAgentStore()
+    conv_id, sender_id = "wechaty:contact:u_lin", "u_lin"
+    for cid, name in ((sender_id, "小林"), ("cust_laozhang", "老张"), ("cust_xiaoli", "小李")):
+        store.upsert_customer(CustomerProfile(customer_id=cid, display_name=name, public_name=name))
+    store.create_game(
+        conversation_id="wechaty:contact:cust_laozhang",
+        requirement={"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking"},
+        trace_id="seed_lz",
+        known_players=[
+            {"customer_id": "cust_laozhang", "display_name": "老张", "seat_count": 1},
+            {"customer_id": "cust_xiaoli", "display_name": "小李", "seat_count": 1},
+        ],
+        registered_by_customer_id="cust_laozhang",
+    )
+    mem_res = record_user_memory(
+        store,
+        ToolCall(
+            name="record_user_memory",
+            arguments={
+                "task_memories": [
+                    {
+                        "memory_type": "avoid_play",
+                        "field": "avoid_participant",
+                        "value": "老张",
+                        "evidence": "今晚我不想跟老张一桌哈",
+                        "confidence": 0.95,
+                    }
+                ]
+            },
+        ),
+        "t_mem",
+        conv_id,
+        sender_id,
+        "小林",
+    )
+    assert mem_res.allowed is True
+    assert store.task_memory_excluded_customer_ids(conv_id, [sender_id]) == ["cust_laozhang"]
+
+    search_res = search_current_games(
+        store,
+        ToolCall(
+            name="search_current_games",
+            arguments={"requirement": {"game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking"}},
+        ),
+        "t_search",
+        conv_id,
+        sender_id,
+        "小林",
+    )
+    assert search_res.result["matches"] == []
+    notices = search_res.result.get("self_avoided_game_notices") or []
+    assert len(notices) == 1
+    assert notices[0]["self_avoided_participants"] == ["老张"]
+
+
+def test_duration_difference_nearby_option_surfaces_when_only_own_game_matches() -> None:
+    """STM-01 回归：本人已有 173 桌命中 matches 时，同开场 5 小时 371 差异桌仍须透出到 nearby_options。"""
+    from datetime import datetime
+    from mahjong_agent_runtime.domains.tools.search_tools import search_current_games
+    from mahjong_agent_runtime.models import DEFAULT_TZ, ToolCall, using_clock
+
+    store = InMemoryAgentStore()
+    conv_id, sender_id = "wechaty:contact:u_li", "u_li"
+    for cid, name in ((sender_id, "老李"), ("u_w", "王哥"), ("u_z", "赵姐"), ("u_c", "小陈")):
+        store.upsert_customer(CustomerProfile(customer_id=cid, display_name=name, public_name=name))
+    now_at = datetime(2026, 12, 19, 14, 0, 0, tzinfo=DEFAULT_TZ)
+    start_iso = datetime(2026, 12, 19, 19, 0, 0, tzinfo=DEFAULT_TZ).isoformat()
+    with using_clock(lambda: now_at):
+        store.create_game(
+            conversation_id=conv_id,
+            requirement={
+                "game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+                "planned_start_at": start_iso, "start_time_kind": "fixed_time", "max_duration_hours": 4,
+            },
+            trace_id="seed_own",
+            known_players=[{"customer_id": sender_id, "display_name": "老李", "seat_count": 1}],
+            registered_by_customer_id=sender_id,
+        )
+        store.create_game(
+            conversation_id="wechaty:contact:u_w",
+            requirement={
+                "game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+                "planned_start_at": start_iso, "start_time_kind": "fixed_time", "duration_hours": 5, "duration_kind": "fixed",
+            },
+            trace_id="seed_5h",
+            known_players=[
+                {"customer_id": "u_w", "display_name": "王哥", "seat_count": 1},
+                {"customer_id": "u_z", "display_name": "赵姐", "seat_count": 1},
+                {"customer_id": "u_c", "display_name": "小陈", "seat_count": 1},
+            ],
+            registered_by_customer_id="u_w",
+        )
+        res = search_current_games(
+            store,
+            ToolCall(
+                name="search_current_games",
+                arguments={
+                    "requirement": {
+                        "game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",
+                        "planned_start_at": start_iso, "max_duration_hours": 4,
+                    }
+                },
+            ),
+            "t_search_5h",
+            conv_id,
+            sender_id,
+            "老李",
+        )
+    nearby = res.result.get("nearby_options") or []
+    assert any(item.get("match_kind") == "duration_difference_option" and item.get("table_duration_hours") == 5 for item in nearby)

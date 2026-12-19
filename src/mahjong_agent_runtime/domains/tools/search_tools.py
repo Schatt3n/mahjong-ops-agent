@@ -341,10 +341,14 @@ def search_current_games(store: AgentStore, call: ToolCall, trace_id: str, conve
         item for item in ranked_games
         if item.get("match_kind") in {"profile_supported_alternative", "duration_confirmation_required", HOST_CONFIRMATION_REQUIRED}
     ]
-    # 当明确时长条件（如 4 小时）未命中精确桌，但同开场/其余条件兼容的桌仅时长不同（如 5 小时）时，
-    # 作为只读差异备选附入 nearby_options 供老板顺带推荐促成成交，不混入 matches 或 alternatives。
+    # 当明确时长条件（如 4 小时）未命中其他可加入的精确桌（仅本人已占席的 173 桌除外），
+    # 但同开场/其余条件兼容的桌仅时长不同（如 5 小时）时，作为只读差异备选附入 nearby_options。
+    has_other_exact_match = any(
+        not (item.get("join_projection") or {}).get("sender_already_joined")
+        for item in matches
+    )
     if (
-        not matches
+        not has_other_exact_match
         and call.arguments.get("include_nearby") is not False
         and any(key in requirement for key in ("duration_hours", "max_duration_hours"))
     ):
