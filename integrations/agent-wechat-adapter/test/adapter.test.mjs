@@ -878,7 +878,7 @@ test('只入站拒绝没有持久接收语义的 HTTP 200', async () => {
   )
 })
 
-test('getMessage 返回 HTTP 404 media_not_cached 时跳过该消息并推进游标，不阻塞后续事件', async (t) => {
+test('getMessage 返回 HTTP 404/410 时记入死信并推进游标，不阻塞后续事件', async (t) => {
   const dir = tempDir()
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const warnings = []
@@ -896,5 +896,52 @@ test('getMessage 返回 HTTP 404 media_not_cached 时跳过该消息并推进游
   await adapter.consumeEvent({ cursor: '196142', kind: 'message.committed', data: { messageId: 'm_uncached' } })
   assert.equal(adapter.cursor, '196142')
   assert.equal(loadCursor(config.cursorPath)?.cursor, '196142')
+  assert.equal(adapter.listener.dead_letter_count, 1)
+  const dlqLines = fs.readFileSync(adapter.deadLetterPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(dlqLines.length, 1)
+  assert.equal(dlqLines[0].reason, 'permanent_get_message_error')
+  assert.equal(dlqLines[0].cursor, '196142')
   assert.ok(warnings.some(line => line.includes('media_not_cached') && line.includes('196142')))
+})
+
+test('同一游标连续非临时毒丸错误达上限后转入死信并推进，但 503 临时故障永不跳过', async (t) => {
+  const dir = tempDir()
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const { adapter, config } = makeAdapter({
+    dir,
+    clientOverrides: {
+      getMessage: async () => {
+        throw Object.assign(new Error('upstream 503'), { status: 503 })
+      },
+    },
+  })
+  adapter.maxPoisonCursorRetries = 3
+  saveCursor(config.cursorPath, { cursor: '200', accountId: 'acc' })
+  await adapter.bootstrapCursor()
+  for (let i = 0; i < 4; i += 1) {
+    await assert.rejects(
+      adapter.consumeEvent({ cursor: '201', kind: 'message.committed', data: { messageId: 'm_503' } }),
+      /upstream 503/,
+    )
+  }
+  assert.equal(adapter.cursor, '200')
+  assert.equal(adapter.listener.dead_letter_count, 0)
+
+  // 换成非临时坏载荷错误：前 2 次保留游标重试，第 3 次达上限转入死信并推进游标。
+  adapter.client.getMessage = async () => ({ id: 'wrong_id', threadId: 'wxid_1' })
+  for (let i = 0; i < 2; i += 1) {
+    await assert.rejects(
+      adapter.consumeEvent({ cursor: '201', kind: 'message.committed', data: { messageId: 'm_bad' } }),
+      /message details unavailable/,
+    )
+    assert.equal(adapter.cursor, '200')
+  }
+  await adapter.consumeEvent({ cursor: '201', kind: 'message.committed', data: { messageId: 'm_bad' } })
+  assert.equal(adapter.cursor, '201')
+  assert.equal(loadCursor(config.cursorPath)?.cursor, '201')
+  assert.equal(adapter.listener.dead_letter_count, 1)
+  const dlq = JSON.parse(fs.readFileSync(adapter.deadLetterPath, 'utf8').trim())
+  assert.equal(dlq.reason, 'poison_pill_retry_exhausted')
+  assert.equal(dlq.cursor, '201')
+  assert.equal(dlq.attempts, 3)
 })

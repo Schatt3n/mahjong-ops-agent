@@ -60,6 +60,14 @@ export function appendDelivery(ledgerPath, record) {
   })
 }
 
+/** 追加一条死信事件记录；仅在确认永久不可读或毒丸重试耗尽后调用，避免单条坏消息永久卡死游标。 */
+export function appendDeadLetter(deadLetterPath, record) {
+  ensureDir(path.dirname(deadLetterPath))
+  fs.appendFileSync(deadLetterPath, `${JSON.stringify({ ...record, dead_lettered_at: new Date().toISOString() })}\n`, {
+    mode: 0o600,
+  })
+}
+
 /** 把一条待转发载荷落盘；文件名带源消息 id，保证重放可读。 */
 export function persistToSpool(spoolDir, payload, error) {
   ensureDir(spoolDir)

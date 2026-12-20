@@ -8,13 +8,33 @@
  */
 import { readFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
+import path from 'node:path'
 import { buildChannelPayload, isChatroomId, isOwnerMessageEvent, replyIdempotencyKey, shouldForwardMessage, SYSTEM_MESSAGE_TYPE } from './normalize.mjs'
-import { appendDelivery, loadCursor, loadDeliveryLedger, persistToSpool, listSpool, removeSpoolFile, saveCursor } from './state.mjs'
+import { appendDeadLetter, appendDelivery, loadCursor, loadDeliveryLedger, persistToSpool, listSpool, removeSpoolFile, saveCursor } from './state.mjs'
 import { groupPermissionRule } from './contact-policy.mjs'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const MAX_EVENT_CURSOR = 9_223_372_036_854_775_807n
 const EVENT_CURSOR_EXPIRED = 'event_cursor_expired'
+const DEFAULT_MAX_POISON_CURSOR_RETRIES = 5
+const TRANSIENT_ERROR_CODES = new Set([
+  EVENT_CURSOR_EXPIRED, 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE',
+])
+
+/** 区分临时故障与单条事件毒丸：5xx/限流/网络超时/Runtime 暂不可用必须保留游标重试，绝不丢消息。 */
+function isTransientEventError(error) {
+  if (!error) return false
+  const status = Number(error?.status)
+  if (Number.isFinite(status) && (status >= 500 || status === 429 || status === 408)) return true
+  const code = String(error?.code || '')
+  if (TRANSIENT_ERROR_CODES.has(code) || code.startsWith('UND_ERR_')) return true
+  if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return true
+  const message = String(error?.message || '')
+  if (/fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|did not confirm durable ingress|HTTP 5\d\d/i.test(message)) {
+    return true
+  }
+  return false
+}
 
 /** 统一日志前缀，便于和 Runtime、上游 daemon 的日志对齐排查。 */
 export function createLogger(level = 'info') {
@@ -244,8 +264,21 @@ export class AgentWechatAdapter {
     this.selfUsername = ''
     this.stopping = false
     this.bootstrapped = false
+    this.deadLetterPath = config.deadLetterPath || path.join(path.dirname(config.cursorPath), 'dead_letter_events.jsonl')
+    this.maxPoisonCursorRetries = Math.max(1, Number(config.maxPoisonCursorRetries) || DEFAULT_MAX_POISON_CURSOR_RETRIES)
+    this.cursorFailures = { cursor: '', count: 0 }
     // 监听状态是当前 SSE 连接的观测，不用 HTTP 进程存活推断消息订阅。
-    this.listener = { ready: false, last_connected_at: null, consecutive_failures: 0, last_error: '' }
+    this.listener = { ready: false, last_connected_at: null, consecutive_failures: 0, last_error: '', dead_letter_count: 0 }
+  }
+
+  /** 将不可恢复的单条坏事件落盘到死信文件并更新观测计数，确保后续消息不被永久阻塞。 */
+  recordDeadLetter(record) {
+    try {
+      appendDeadLetter(this.deadLetterPath, { account_id: this.account?.id || '', ...record })
+    } catch (dlqError) {
+      this.logger.error(`failed to write dead-letter event: ${dlqError?.message || dlqError}`)
+    }
+    this.listener.dead_letter_count = (this.listener.dead_letter_count || 0) + 1
   }
 
   /** 确认唯一账号；多账号必须显式配置，避免把消息路由到错误的微信号。 */
@@ -406,9 +439,20 @@ export class AgentWechatAdapter {
     try {
       message = await this.client.getMessage(messageId)
     } catch (error) {
-      // Hub 对未缓存媒体的消息固定返回 HTTP 404 media_not_cached；若不跳过，游标将永久卡死阻塞后续全部消息。
-      if (error?.status === 404 && error?.code === 'media_not_cached') {
-        this.logger.warn(`skip uncached media message=${messageId} cursor=${event?.cursor || '-'}: HTTP 404 media_not_cached`)
+      // Hub 对未缓存媒体、已彻底删除或过期消息返回 404/410；此类永久错误记入死信并跳过，防止游标永久卡死。
+      if (error?.status === 404 || error?.status === 410) {
+        this.recordDeadLetter({
+          reason: 'permanent_get_message_error',
+          cursor: String(event?.cursor || ''),
+          kind,
+          message_id: messageId,
+          status: error.status,
+          code: String(error?.code || ''),
+          error: String(error?.message || error),
+        })
+        this.logger.warn(
+          `skip permanent ${error.status} (${error?.code || 'unknown'}) message=${messageId} cursor=${event?.cursor || '-'}; saved to dead-letter`,
+        )
         return
       }
       throw error
@@ -496,11 +540,36 @@ export class AgentWechatAdapter {
     }
   }
 
-  /** 事件完成处理后才推进游标。失败时保留现场，避免重连跳过未处理的消息。 */
+  /** 事件完成处理后才推进游标。临时故障保留现场重试；同一游标连续遇到非临时毒丸错误达上限时转入死信并推进。 */
   async consumeEvent(event) {
+    const eventCursor = String(event?.cursor || '')
     try {
       await this.handleEvent(event)
+      if (eventCursor && this.cursorFailures.cursor === eventCursor) {
+        this.cursorFailures = { cursor: '', count: 0 }
+      }
     } catch (error) {
+      if (eventCursor && !isTransientEventError(error)) {
+        const count = this.cursorFailures.cursor === eventCursor ? this.cursorFailures.count + 1 : 1
+        this.cursorFailures = { cursor: eventCursor, count }
+        if (count >= this.maxPoisonCursorRetries) {
+          this.recordDeadLetter({
+            reason: 'poison_pill_retry_exhausted',
+            cursor: eventCursor,
+            attempts: count,
+            kind: String(event?.kind || ''),
+            message_id: String(event?.data?.messageId || ''),
+            error: String(error?.message || error),
+          })
+          this.logger.error(
+            `dead-letter poison event cursor=${eventCursor} after ${count} non-transient failures: ${error?.message || error}`,
+          )
+          this.cursorFailures = { cursor: '', count: 0 }
+          this.cursor = eventCursor
+          this.persistCursor()
+          return
+        }
+      }
       throw new Error(`event handling failed cursor=${event?.cursor}: ${error?.message || error}`, { cause: error })
     }
     this.cursor = String(event?.cursor || this.cursor)
