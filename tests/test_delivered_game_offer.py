@@ -11,9 +11,12 @@ import pytest
 from mahjong_agent_runtime import AgentAction, AgentRuntime, InMemoryAgentStore, SQLiteAgentStore, StaticAgentClient, UserMessage
 from mahjong_agent_runtime.domains.context_builders.builder import read_main_agent_system_contract
 from mahjong_agent_runtime.domains.delivered_game_offer import (
-    DELIVERED_GAME_OFFER, delivered_offer_matches_game, game_offer_for_review, seat_facts_for_reply,
+    DELIVERED_GAME_OFFER, carried_game_reference_for_review, delivered_offer_matches_game,
+    delivered_reference_matches_game, game_offer_for_review, seat_facts_for_reply,
 )
-from mahjong_agent_runtime.models import using_clock
+from mahjong_agent_runtime.group_chat.models import ChannelIdentity, GroupRoomPolicy
+from mahjong_agent_runtime.late_arrival import LATE_ARRIVAL_QUESTION_TASK_TYPE, _ARRIVAL_QUESTION, plan_late_arrival_request
+from mahjong_agent_runtime.models import CustomerProfile, using_clock
 
 from tests.test_agent_runtime import action_json
 
@@ -480,3 +483,61 @@ def test_delivered_offer_does_not_substitute_for_fresh_participation_access():
     join = next(item for item in result.tool_results if item.name == "join_game")
     assert not join.called and not join.allowed and "participation access required" in join.error
     assert store.require_game(game_id).remaining_seats() == 3
+
+
+def test_single_nearby_option_yields_reference_only_and_carries_across_turns():
+    """唯一临近时间备选桌仅生成只读引用（不可直接报名），且可在续问最早到店时沿用。"""
+    store = InMemoryAgentStore()
+    with using_clock(lambda: _at("17:10")):
+        store.upsert_group_room_policy(GroupRoomPolicy(room_id="nearby-lobby", channel="wechaty"))
+        for cid, cname in (("guest", "客户"), ("host", "牌友")):
+            store.upsert_customer(CustomerProfile(customer_id=cid, display_name=cname, public_name=cname))
+            store.upsert_channel_identity(ChannelIdentity(
+                channel="wechaty", external_user_id=cid, customer_id=cid, public_name=cname,
+                private_conversation_id="guest-private" if cid == "guest" else "host-chat",
+                can_private_message=True,
+            ))
+        game, _ = store.create_game(
+            conversation_id="host-chat",
+            requirement={"game_type": "hangzhou_mahjong", "stake": "0.5", "smoke_preference": "smoking",
+                         "start_time_kind": "scheduled", "duration_hours": 5, "planned_start_at": _at("17:30").isoformat()},
+            trace_id="seed-nearby-ref",
+            known_players=[{"customer_id": "host", "display_name": "牌友", "seat_count": 3}],
+            registered_by_customer_id="host",
+        )
+        msg = _message("6.30，0.5有烟", "m1", "17:10")
+        action = AgentAction("报临近桌", "waiting_user", "已查到临近桌", reply_to_user="有个5点半的371，能早点到不？")
+        tool_results = [{
+            "name": "search_current_games", "called": True, "allowed": True, "error": None,
+            "result": {"matches": [], "alternatives": [], "nearby_options": [{"game": game.to_dict()}]},
+        }]
+        offer = game_offer_for_review(store, msg, action, tool_results)
+        assert offer is not None and offer["game_id"] == game.game_id and offer.get("game_reference_only") is True
+        receipt = {**offer, "recipient_id": "guest"}
+        assert not delivered_offer_matches_game(receipt, game=game, recipient_id="guest")
+        assert delivered_reference_matches_game(receipt, game=game, recipient_id="guest")
+        # 续问“那你最早几点能到？”未重查时，应以只读引用续传；若本轮已另查或已建局则不再续传。
+        follow_action = AgentAction("问最早到店", "waiting_user", "追问底线", reply_to_user="那你最早几点能到？")
+        carried = carried_game_reference_for_review(store, _message("不太能", "m2", "17:12"), follow_action, receipt, [])
+        assert carried == offer
+        assert carried_game_reference_for_review(
+            store, _message("不太能", "m2", "17:12"), follow_action, receipt,
+            [{"name": "search_current_games", "called": True, "allowed": True}],
+        ) is None
+        assert _ARRIVAL_QUESTION.search("那你最早几点能到？")
+        assert _ARRIVAL_QUESTION.search("那最早几点能到？")
+        # 补齐微信私聊路由后，顾客在“那你最早几点能到？”下短答“六点”即可真正落库晚到征询任务。
+        store.append_assistant_turn("guest-private", "那你最早几点能到？", "t3", metadata={
+            "delivery_status": "delivered", DELIVERED_GAME_OFFER: receipt,
+        })
+        store.append_user_turn(_message("六点", "m4", "17:15"), "t4")
+        store.append_tool_turn("guest-private", json.dumps([{
+            "name": "search_current_games", "called": True, "allowed": True, "error": None,
+            "result": {"lookup_scope": "specific_table", "matches": [{"match_kind": "exact", "game": game.to_dict()}]},
+        }], ensure_ascii=False), "t4")
+        tasks, _ = plan_late_arrival_request(
+            store, game_id=game.game_id, arrival_at=_at("18:00"),
+            sender_id="guest", conversation_id="guest-private", trace_id="t4", at=_at("17:15"),
+        )
+        assert len(tasks) == 1 and tasks[0].task_type == LATE_ARRIVAL_QUESTION_TASK_TYPE
+        assert tasks[0].subject_id == "host" and tasks[0].payload["arrival_at"] == _at("18:00").isoformat()

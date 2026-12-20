@@ -169,8 +169,12 @@ def game_offer_for_review(
         return None
     matches = result.get("matches") or []
     self_avoided = result.get("self_avoided_game_notices") or []
-    if result.get("alternatives") or result.get("nearby_options"):
+    nearby = result.get("nearby_options") or []
+    if result.get("alternatives"):
         return None
+    if matches and nearby:
+        return None
+    reference_only = False
     if isinstance(matches, list) and len(matches) == 1:
         match = matches[0]
         if not isinstance(match, dict) or match.get("requires_timing_confirmation") is True:
@@ -183,6 +187,14 @@ def game_offer_for_review(
         # 唯一命中的本人主动避嫌提醒桌也属于已送达的同桌提议，方便顾客口语同意时核验授权。
         game_id = self_avoided[0].get("game_id")
         observed = None
+    elif not matches and not self_avoided and isinstance(nearby, list) and len(nearby) == 1 and isinstance(nearby[0], dict):
+        # 唯一命中的临近时间备选桌只登记为只读引用（game_reference_only），
+        # 不授予直接报名权限，但允许后续续聊与晚到协商沿同一 game_id 定位原桌。
+        observed = nearby[0].get("game")
+        if not isinstance(observed, dict):
+            return None
+        game_id = observed.get("game_id")
+        reference_only = True
     else:
         return None
     # 只有查询和独立审查看到的具体一桌能建立引用；主模型未填可选槽位不构成证据缺失。
@@ -195,7 +207,41 @@ def game_offer_for_review(
     game_terms = _offer_terms(game.to_dict())
     if observed is not None and _offer_terms(observed) != game_terms:
         return None
-    return {"game_id": game_id, "terms": game_terms}
+    return {"game_id": game_id, "terms": game_terms, **({"game_reference_only": True} if reference_only else {})}
+
+
+def carried_game_reference_for_review(
+    store: AgentStore,
+    message: UserMessage,
+    action: AgentAction,
+    prior_offer: Any,
+    tool_results: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """本轮未重查且未另建/改桌时，将上一轮有效单桌引用以只读身份送审续传。
+
+    仅在等待客户续答（waiting_user）且原桌条件未变时续传 ``game_reference_only=True``；
+    是否真正绑定到本轮送达回复仍由独立审查的 ``reviewed_game_reference_id`` 决定，
+    若本轮已转聊其他话题则审查不会确认引用，从而自然失效。
+    """
+    if (not ordinary_private_message(message) or action.needs_human
+            or action.objective_status != "waiting_user" or not isinstance(prior_offer, dict)):
+        return None
+    if any(
+        isinstance(entry, dict)
+        and entry.get("name") in {"search_current_games", "create_game", "join_game", "record_candidate_reply"}
+        for entry in tool_results
+    ):
+        return None
+    game_id = prior_offer.get("game_id")
+    terms = prior_offer.get("terms")
+    proposed_id = action.objective_state.get("active_game_id")
+    if (not isinstance(game_id, str) or not game_id or not isinstance(terms, dict)
+            or (proposed_id is not None and proposed_id != game_id)):
+        return None
+    game = _available_game(store, game_id, message)
+    if game is None or _offer_terms(game.to_dict()) != terms:
+        return None
+    return {"game_id": game_id, "terms": terms, "game_reference_only": True}
 
 
 def table_duration_facts_for_reply(

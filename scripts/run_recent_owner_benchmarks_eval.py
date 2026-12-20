@@ -23,6 +23,7 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from mahjong_agent_runtime.llm import AgentLLMConfig, OpenAICompatibleAgentClient
+from mahjong_agent_runtime.group_chat.models import ChannelIdentity, GroupRoomPolicy
 from mahjong_agent_runtime.models import CustomerProfile, DEFAULT_TZ, UserMessage, using_clock
 from mahjong_agent_runtime.runtime import AgentRuntime
 from mahjong_agent_runtime.stores.memory import InMemoryAgentStore
@@ -150,6 +151,17 @@ def _run_single_benchmark_case(
     conv_id = f"wechaty:contact:{sender_id}"
     profile_cfg = case.get("customer_profile") or {}
     sender_name = str(profile_cfg.get("display_name") or "阿杰")
+    store.upsert_group_room_policy(GroupRoomPolicy(room_id=f"bench_lobby_{case_id.lower()}", channel="wechaty"))
+    store.upsert_channel_identity(
+        ChannelIdentity(
+            channel="wechaty",
+            external_user_id=sender_id,
+            customer_id=sender_id,
+            public_name=sender_name,
+            private_conversation_id=conv_id,
+            can_private_message=True,
+        )
+    )
     store.upsert_customer(
         CustomerProfile(
             customer_id=sender_id,
@@ -202,6 +214,16 @@ def _run_single_benchmark_case(
                 if pname not in name_to_id:
                     name_to_id[pname] = cid
                     store.upsert_customer(CustomerProfile(customer_id=cid, display_name=pname, public_name=pname))
+                    store.upsert_channel_identity(
+                        ChannelIdentity(
+                            channel="wechaty",
+                            external_user_id=cid,
+                            customer_id=cid,
+                            public_name=pname,
+                            private_conversation_id=f"wechaty:contact:{cid}",
+                            can_private_message=True,
+                        )
+                    )
                 known_players.append({"customer_id": cid, "display_name": pname, "seat_count": 1})
             game_conv = conv_id if g_spec.get("own_conversation") else f"wechaty:contact:seed_host_{case_id}_{g_idx}"
             reg_id = sender_id if g_spec.get("own_conversation") else (known_players[0]["customer_id"] if known_players else "seed_host")
@@ -297,6 +319,17 @@ def _run_single_benchmark_case(
         if semantic_assessment.get("passed") is not True:
             failures.append(f"semantic_judge_failed:{semantic_assessment.get('reason') or semantic_assessment.get('error')}")
 
+    scheduled_tasks = [
+        {
+            "task_id": t.task_id,
+            "task_type": t.task_type,
+            "status": t.status.value,
+            "aggregate_id": t.aggregate_id,
+            "subject_id": t.subject_id,
+            "payload": t.payload,
+        }
+        for t in store.scheduled_tasks.values()
+    ]
     return {
         "case_id": case_id,
         "dataset": case.get("_dataset"),
@@ -305,6 +338,7 @@ def _run_single_benchmark_case(
         "failures": failures,
         "turns": turn_records,
         "task_memories": task_memories,
+        "scheduled_tasks": scheduled_tasks,
         "semantic_assessment": semantic_assessment,
     }
 

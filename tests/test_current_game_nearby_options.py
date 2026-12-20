@@ -134,18 +134,21 @@ def test_closest_option_can_be_beyond_first_five_scored_candidates(nearby_invent
     assert options[game.game_id] == ("before", 1)
 
 
-def test_single_point_query_surfaces_nearby_option_within_thirty_minutes(nearby_inventory):
-    """单点查局在无精确命中时，返回半小时内条件相容的现成桌并标注需确认时间。"""
+def test_single_point_query_surfaces_nearby_option_within_sixty_minutes(nearby_inventory):
+    """单点查局在无精确命中时，返回一小时内条件相容的现成桌并标注需确认时间。"""
     store, ids = nearby_inventory
     with using_clock(lambda: _at("18:46")):
         # 20:10 单点查局应看到 20:37 (+27m) 作为 nearby_options。
         payload = _query(store, start="20:10", end="20:10")
         assert not payload["matches"]
         assert _nearby(payload) == {ids["within"]: ("after", 27)}
-        # 超过 30 分钟的单点不进入 nearby_options（20:00 距 18:55 超过 65m、距 20:37 为 37m）。
-        far_payload = _query(store, start="20:00", end="20:00")
+        # 20:00 单点查局距 20:37 为 37m（在 60m 内）应透出，距 18:55 超过 65m 不透出。
+        mid_payload = _query(store, start="20:00", end="20:00")
+        assert _nearby(mid_payload) == {ids["within"]: ("after", 37)}
+        # 超过 60 分钟的单点不进入 nearby_options（22:20 距所有现成桌均超过 60m）。
+        far_payload = _query(store, start="22:20", end="22:20")
         assert _nearby(far_payload) == {}
-        # 直接传 planned_start_at 单点查局同样返回半小时内的只读备选，且不因互斥字段报错。
+        # 直接传 planned_start_at 单点查局同样返回一小时内的只读备选，且不因互斥字段报错。
         point_result = ToolGateway(store).execute(
             ToolCall(name="search_current_games", arguments={"requirement": {
                 "game_type": "hangzhou_mahjong", "stake": "1", "smoke_preference": "no_smoking",

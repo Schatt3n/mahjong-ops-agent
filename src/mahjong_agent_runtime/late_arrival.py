@@ -30,7 +30,7 @@ _ETA_REMINDER_GRACE = timedelta(minutes=10)
 _ACTIVE_QUESTION_STATUSES = {ScheduledTaskStatus.PENDING, ScheduledTaskStatus.PROCESSING, ScheduledTaskStatus.COMPLETED}
 _ORIGIN_LINK_TYPES = {"origin", "private_switch_created", "private_board_created"}
 _ARRIVAL_QUESTION = re.compile(
-    r"(?:^|[。！？!?，,])\s*(?:那(?:你)?|你)?\s*(?:大概|预计)?\s*几点\s*"
+    r"(?:^|[。！？!?，,])\s*(?:那(?:你)?|你)?\s*(?:大概|预计|最早)?\s*几点\s*"
     r"(?:能|会|可以)?\s*(?:到店|到场|过来|到)[？?]\s*$"
 )
 

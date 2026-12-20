@@ -24,7 +24,8 @@ from ..domains.invitation_policy import (
     invite_duration_terms,
 )
 from ..domains.delivered_game_offer import (
-    DELIVERED_GAME_OFFER, game_offer_for_review, latest_table_query_index, ordinary_private_message, own_seat_fact_for_private_reply,
+    DELIVERED_GAME_OFFER, carried_game_reference_for_review, game_offer_for_review, latest_table_query_index,
+    ordinary_private_message, own_seat_fact_for_private_reply,
     seat_facts_for_reply,
     table_duration_facts_for_reply, table_opening_fact_for_private_reply,
 )
@@ -393,6 +394,10 @@ class CustomerVisibleActionService:
             return None
         tool_evidence = list(context_payload.get("turn_tool_evidence") or context_payload.get("previous_tool_results") or [])
         offer = game_offer_for_review(self.store, message, action, tool_evidence)
+        if offer is None:
+            offer = carried_game_reference_for_review(
+                self.store, message, action, context_payload.get(DELIVERED_GAME_OFFER), tool_evidence,
+            )
         if self._may_require_pending_signup_check(
             action=action,
             message=message,
@@ -473,6 +478,10 @@ class CustomerVisibleActionService:
         tool_evidence = list(context_payload.get("turn_tool_evidence") or context_payload.get("previous_tool_results") or [])
         private = ordinary_private_message(message)
         offer = game_offer_for_review(self.store, message, action, tool_evidence)
+        if offer is None:
+            offer = carried_game_reference_for_review(
+                self.store, message, action, context_payload.get(DELIVERED_GAME_OFFER), tool_evidence,
+            )
         signup = self._pending_signup_feedback(action=action, message=message, offer=offer, context_payload=context_payload,
                                                tool_evidence=tool_evidence, trace_id=trace_id, step_index=step_index)
         if signup is not None:
@@ -634,9 +643,14 @@ class CustomerVisibleActionService:
         if offer and review_result is not None:
             reviews = review_result.result.get("item_reviews") or []
             if len(reviews) == 1:
-                if action.objective_status == "waiting_user" and reviews[0].get("reviewed_game_offer_id") == offer["game_id"]:
+                if (action.objective_status == "waiting_user"
+                        and reviews[0].get("reviewed_game_offer_id") == offer["game_id"]
+                        and not offer.get("game_reference_only")):
                     offer_receipt = {**offer, "recipient_id": message.sender_id}
-                elif reviews[0].get("reviewed_game_reference_id") == offer["game_id"]:
+                elif (reviews[0].get("reviewed_game_reference_id") == offer["game_id"]
+                      or (action.objective_status == "waiting_user"
+                          and reviews[0].get("reviewed_game_offer_id") == offer["game_id"]
+                          and offer.get("game_reference_only"))):
                     offer_receipt = {**offer, "recipient_id": message.sender_id, "game_reference_only": True}
         full_notice_id = None
         if full_notice and review_result is not None:

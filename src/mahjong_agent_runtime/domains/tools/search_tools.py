@@ -35,9 +35,10 @@ from .shared import current_game_search_reply_contract
 
 
 _NEARBY_START_WINDOW = timedelta(minutes=10)
-# 单个目标钟点（start == end，如“约 6:30”）周边半小时内的现成桌（如 7:00 三缺一）
-# 对顾客常有实际决策价值，作为需确认时间的只读备选返回，不改变精确匹配集合。
-_POINT_NEARBY_START_WINDOW = timedelta(minutes=30)
+# 单个目标钟点（start == end，如“约 6:30”）周边一小时内（±60 分钟）的同条件现成桌
+# （如 5:30 或 7:00 三缺一）对顾客和老板常有双向协调价值（如提早半小时/让现成桌稍等），
+# 作为需确认时间的只读备选返回，不改变精确匹配集合。
+_POINT_NEARBY_START_WINDOW = timedelta(minutes=60)
 
 ContactDirectoryLookup = Callable[[str, int], list[dict[str, Any]]]
 
