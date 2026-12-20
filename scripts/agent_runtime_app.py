@@ -5195,7 +5195,7 @@ def route_channel_raw_to_agent(
                 agent_wechat_self_message(payload)
                 and is_owner_self_chat_thread(
                     str(raw_id or ""),
-                    own_username=str(raw.get("account_id") or os.getenv("MAHJONG_AGENT_WECHAT_ACCOUNT") or ""),
+                    own_username=str(payload.get("sender_id") or raw.get("senderId") or "").strip(),
                 )
             )
             observe_only = (
