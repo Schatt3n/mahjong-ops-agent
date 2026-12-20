@@ -301,8 +301,8 @@ def test_recent_owner_and_short_term_memory_benchmarks_schema_and_assertions() -
 
     cases = recent_eval.load_benchmark_cases()
     ids = {c["case_id"] for c in cases}
-    assert len(cases) == 12
-    assert {"XB-01", "XB-04", "DS19-01", "DS19-04", "STM-01", "STM-04"}.issubset(ids)
+    assert len(cases) == 13
+    assert {"XB-01", "XB-04", "DS19-01", "DS19-04", "STM-01", "STM-04", "TN20-01"}.issubset(ids)
     for case in cases:
         assert case.get("turns"), case["case_id"]
         assert (case.get("acceptance") or {}).get("expected_meaning"), case["case_id"]

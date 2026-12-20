@@ -31,6 +31,7 @@ DEFAULT_DATASETS: tuple[Path, ...] = (
     ROOT / "eval" / "golden" / "xiaobei_owner_style_benchmark_20261218.jsonl",
     ROOT / "eval" / "golden" / "real_owner_dual_shop_20261219.jsonl",
     ROOT / "eval" / "golden" / "short_term_memory_continuity_20261219.jsonl",
+    ROOT / "eval" / "golden" / "real_owner_time_negotiation_20261220.jsonl",
 )
 
 _BUSINESS_WRITE_TOOLS = frozenset({
@@ -78,6 +79,10 @@ def evaluate_benchmark_hard_assertions(
     for req_tool in acc.get("required_tools") or ():
         if str(req_tool) not in allowed_tools:
             failures.append(f"missing_required_tool:{req_tool}")
+
+    for forbid_tool in acc.get("forbid_tools") or ():
+        if str(forbid_tool) in allowed_tools:
+            failures.append(f"called_forbidden_tool:{forbid_tool}")
 
     if acc.get("no_business_writes") is True:
         writes = [name for name in allowed_tools if name in _BUSINESS_WRITE_TOOLS]
@@ -167,7 +172,9 @@ def _run_single_benchmark_case(
         name_to_id[cname] = cid
         store.upsert_customer(CustomerProfile(customer_id=cid, display_name=cname, public_name=cname))
 
-    base_time = datetime(2026, 12, 19, 14, 0, 0, tzinfo=DEFAULT_TZ)
+    base_hour = int(pre.get("base_hour") or 14)
+    base_minute = int(pre.get("base_minute") or 0)
+    base_time = datetime(2026, 12, 20, base_hour, base_minute, 0, tzinfo=DEFAULT_TZ)
     with using_clock(lambda: base_time):
         for g_idx, g_spec in enumerate(pre.get("seeded_games") or (), 1):
             req: dict[str, Any] = {
@@ -176,8 +183,15 @@ def _run_single_benchmark_case(
                 "smoke_preference": g_spec.get("smoke_preference", "no_smoking"),
                 "start_time_kind": g_spec.get("start_time_kind", "asap_when_full"),
             }
+            if g_spec.get("ruleset"):
+                req["ruleset"] = str(g_spec["ruleset"])
             if "planned_start_at_hour" in g_spec:
-                planned = base_time.replace(hour=int(g_spec["planned_start_at_hour"]), minute=0, second=0, microsecond=0)
+                planned = base_time.replace(
+                    hour=int(g_spec["planned_start_at_hour"]),
+                    minute=int(g_spec.get("planned_start_at_minute") or 0),
+                    second=0,
+                    microsecond=0,
+                )
                 req["planned_start_at"] = planned.isoformat()
             if "duration_hours" in g_spec:
                 req["duration_hours"] = g_spec["duration_hours"]
@@ -217,7 +231,8 @@ def _run_single_benchmark_case(
     all_replies: list[str] = []
     all_tools: list[dict[str, Any]] = []
     for t_idx, turn in enumerate(case.get("turns") or (), 1):
-        sent_at = base_time + timedelta(minutes=t_idx * 2)
+        offset_min = turn.get("offset_minutes")
+        sent_at = base_time + timedelta(minutes=int(offset_min) if offset_min is not None else t_idx * 2)
         meta: dict[str, Any] = {"channel": "agent-wechat", "is_room": False, "self_message": False}
         for key in ("modalities", "text_source", "visual_observations"):
             if key in turn:
