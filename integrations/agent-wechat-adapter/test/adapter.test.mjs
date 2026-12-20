@@ -877,3 +877,24 @@ test('只入站拒绝没有持久接收语义的 HTTP 200', async () => {
     /did not confirm durable ingress/,
   )
 })
+
+test('getMessage 返回 HTTP 404 media_not_cached 时跳过该消息并推进游标，不阻塞后续事件', async (t) => {
+  const dir = tempDir()
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const warnings = []
+  const { adapter, config } = makeAdapter({
+    dir,
+    clientOverrides: {
+      getMessage: async () => {
+        throw Object.assign(new Error('HTTP 404 media_not_cached'), { status: 404, code: 'media_not_cached' })
+      },
+    },
+  })
+  adapter.logger = { ...silentLogger, warn: msg => warnings.push(msg) }
+  saveCursor(config.cursorPath, { cursor: '196141', accountId: 'acc' })
+  await adapter.bootstrapCursor()
+  await adapter.consumeEvent({ cursor: '196142', kind: 'message.committed', data: { messageId: 'm_uncached' } })
+  assert.equal(adapter.cursor, '196142')
+  assert.equal(loadCursor(config.cursorPath)?.cursor, '196142')
+  assert.ok(warnings.some(line => line.includes('media_not_cached') && line.includes('196142')))
+})

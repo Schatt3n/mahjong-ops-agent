@@ -402,7 +402,17 @@ export class AgentWechatAdapter {
     const messageId = String(data?.messageId || '').trim()
     if (!messageId) return
 
-    const message = await this.client.getMessage(messageId)
+    let message = null
+    try {
+      message = await this.client.getMessage(messageId)
+    } catch (error) {
+      // Hub 对未缓存媒体的消息固定返回 HTTP 404 media_not_cached；若不跳过，游标将永久卡死阻塞后续全部消息。
+      if (error?.status === 404 && error?.code === 'media_not_cached') {
+        this.logger.warn(`skip uncached media message=${messageId} cursor=${event?.cursor || '-'}: HTTP 404 media_not_cached`)
+        return
+      }
+      throw error
+    }
     if (message?.id !== messageId || (data.threadId != null && message.threadId !== data.threadId)) {
       throw new Error(`message details unavailable for ${messageId}`)
     }
