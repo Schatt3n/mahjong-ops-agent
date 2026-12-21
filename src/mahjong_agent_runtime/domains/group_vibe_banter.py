@@ -94,6 +94,7 @@ def evaluate_group_vibe_banter(
     board_summary: str = "",
     cooldown: GroupVibeCooldownTracker | None = None,
     sticker_candidates: list[dict[str, Any]] | None = None,
+    banter_mode_hint: str = "",
     trace_id: str = "group-vibe-banter",
 ) -> dict[str, Any]:
     """评估是否值得在托管群轻松接 1 句活跃气氛；返回 ``{should_reply, reply_to_user, sticker_id, reasoning_summary, reason}``。"""
@@ -119,6 +120,7 @@ def evaluate_group_vibe_banter(
         ],
         "current_message": str(current_text).strip()[:200],
         **({"sticker_candidates": candidates} if candidates else {}),
+        **({"banter_mode": "sichuan_roast_enabled", "banter_mode_hint": banter_mode_hint} if banter_mode_hint else {}),
     }
     response = llm_client.complete(
         [

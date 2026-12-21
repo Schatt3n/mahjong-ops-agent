@@ -108,6 +108,20 @@ from mahjong_agent_runtime.domains.context_builders.sticker_rag import (  # noqa
     roll_sticker_send_dice,
     validate_selected_sticker,
 )
+from mahjong_agent_runtime.domains.banter_mode import (  # noqa: E402
+    BANTER_MODE_CONTEXT_HINT,
+    is_conversation_banter_mode_enabled,
+    parse_banter_mode_command,
+    set_conversation_banter_mode,
+)
+
+
+def _banter_mode_state_path(runtime: Any) -> Path:
+    """解析按会话隔离的嘴臭互损模式本地状态文件路径（跟随老板语料目录，不入 Git）。"""
+    overlay = getattr(runtime, "owner_style_profile_path", None)
+    if isinstance(overlay, Path) and "src" not in overlay.resolve().parts:
+        return overlay.parent / "banter-mode-threads.json"
+    return ROOT / "runtime_data" / "owner-voice" / "banter-mode-threads.json"
 from mahjong_agent_runtime.domains.group_vibe_banter import (  # noqa: E402
     GroupVibeCooldownTracker,
     evaluate_group_vibe_banter,
@@ -2865,6 +2879,9 @@ def build_wechaty_casual_chat_payload(
     )
     has_customer_memory = bool(customer_memory.get("core_facts") or customer_memory.get("recalled_facts"))
     current_dt = max(now(), message.sent_at)
+    banter_enabled = is_conversation_banter_mode_enabled(
+        _banter_mode_state_path(runtime), message.conversation_id
+    )
     return {
         "runtime": "mahjong_agent_runtime",
         "task": "wechaty_casual_chat_reply",
@@ -2876,6 +2893,7 @@ def build_wechaty_casual_chat_payload(
         },
         "current_message": sanitize_current_message_for_context(message.to_dict()),
         "input_gate_decision": gate_decision,
+        **({"banter_mode": "sichuan_roast_enabled", "banter_mode_hint": BANTER_MODE_CONTEXT_HINT} if banter_enabled else {}),
         **({"member_dm_reference": member_reference} if member_reference else {}),
         **({
             "customer_memory_facts": customer_memory,
@@ -4667,6 +4685,11 @@ def _reviewed_group_vibe_banter_reply(
             resolve_sticker_index_db_path(),
             str(message.text or ""),
         )
+    banter_hint = (
+        BANTER_MODE_CONTEXT_HINT
+        if is_conversation_banter_mode_enabled(_banter_mode_state_path(runtime), message.conversation_id)
+        else ""
+    )
     try:
         with llm_conversation_scope(f"group-vibe:{room_id}"):
             outcome = evaluate_group_vibe_banter(
@@ -4677,6 +4700,7 @@ def _reviewed_group_vibe_banter_reply(
                 board_summary=board_summary,
                 cooldown=GROUP_VIBE_COOLDOWN,
                 sticker_candidates=sticker_candidates,
+                banter_mode_hint=banter_hint,
                 trace_id=trace_id,
             )
     except Exception as exc:
@@ -4976,12 +5000,34 @@ def record_agent_wechat_self_message(runtime: AgentRuntime, payload: dict, *, tr
             or payload.get("message_id") != source_id):
         return result
     if is_room:
+        room_text, _ = text_from_wechaty_payload(payload)
+        room_conv = str(payload.get("conversation_id") or f"{native_conversation_namespace(channel)}:room:{thread_id}")
+        banter_toggle = parse_banter_mode_command(room_text)
+        if banter_toggle is not None:
+            set_conversation_banter_mode(_banter_mode_state_path(runtime), room_conv, banter_toggle)
+            runtime.trace_recorder.record(
+                trace_id,
+                "banter_mode_updated",
+                {"conversation_id": room_conv, "enabled": banter_toggle, "is_room": True},
+            )
+            audit.update(reason="group_banter_mode_updated", banter_mode_enabled=banter_toggle)
+            return result
         audit["reason"] = "group_owner_reply_observed"
         return result
     conversation_id = payload.get("conversation_id")
     if conversation_id != f"{native_conversation_namespace(channel)}:contact:{thread_id}" or raw.get("recall"):
         return result
     text, _ = text_from_wechaty_payload(payload)
+    banter_toggle = parse_banter_mode_command(text)
+    if banter_toggle is not None:
+        set_conversation_banter_mode(_banter_mode_state_path(runtime), str(conversation_id), banter_toggle)
+        runtime.trace_recorder.record(
+            trace_id,
+            "banter_mode_updated",
+            {"conversation_id": str(conversation_id), "enabled": banter_toggle, "is_room": False},
+        )
+        audit.update(reason="private_banter_mode_updated", banter_mode_enabled=banter_toggle)
+        return result
     own_username = str(payload.get("sender_id") or "").strip()
     if is_owner_self_chat_thread(thread_id, own_username=own_username):
         if text.strip():
