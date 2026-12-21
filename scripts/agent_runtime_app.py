@@ -116,12 +116,41 @@ from mahjong_agent_runtime.domains.banter_mode import (  # noqa: E402
 )
 
 
-def _banter_mode_state_path(runtime: Any) -> Path:
-    """解析按会话隔离的嘴臭互损模式本地状态文件路径（跟随老板语料目录，不入 Git）。"""
+def _owner_voice_local_dir(runtime: Any) -> Path:
+    """解析本机私有老板语料与测试群配置目录（始终位于工作区私有数据区，严禁入 Git）。"""
     overlay = getattr(runtime, "owner_style_profile_path", None)
     if isinstance(overlay, Path) and "src" not in overlay.resolve().parts:
-        return overlay.parent / "banter-mode-threads.json"
-    return ROOT / "runtime_data" / "owner-voice" / "banter-mode-threads.json"
+        return overlay.parent
+    return ROOT / "runtime_data" / "owner-voice"
+
+
+def _banter_mode_state_path(runtime: Any) -> Path:
+    """解析按会话隔离的嘴臭互损模式本地状态文件路径（跟随老板语料目录，不入 Git）。"""
+    return _owner_voice_local_dir(runtime) / "banter-mode-threads.json"
+
+
+def _group_room_roles_path(runtime: Any) -> Path:
+    """解析本机私有群角色配置文件路径（区分麻将约牌群与普通朋友测试群）。"""
+    return _owner_voice_local_dir(runtime) / "group-room-roles.json"
+
+
+def _group_evolution_lessons_path(runtime: Any) -> Path:
+    """解析朋友群旁路复盘证据 JSONL 路径。"""
+    return _owner_voice_local_dir(runtime) / "group-evolution-lessons.jsonl"
+
+
+def _group_evolution_state_path(runtime: Any) -> Path:
+    """解析朋友群蒸馏后的反 AI 避坑要点状态文件路径。"""
+    return _owner_voice_local_dir(runtime) / "group-evolution-state.json"
+
+
+from mahjong_agent_runtime.domains.group_friend_evolution import (  # noqa: E402
+    GroupFriendEvolutionTracker,
+    get_group_room_role,
+    load_distilled_evolution_lessons,
+    load_owner_interest_hints,
+    run_sidecar_group_reflection,
+)
 from mahjong_agent_runtime.domains.group_vibe_banter import (  # noqa: E402
     GroupVibeCooldownTracker,
     evaluate_group_vibe_banter,
@@ -1470,6 +1499,21 @@ def deliver_queued_channel_reply(runtime: AgentRuntime, observation: dict) -> No
                     "route_reason": "group_agent_reply_sent",
                     "received_at": now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
                 })
+                room_role_cfg = get_group_room_role(_group_room_roles_path(runtime), group_room_id)
+                if room_role_cfg.get("evolution_enabled"):
+                    ctx_before = _recent_public_group_messages_for_banter(
+                        runtime=runtime,
+                        room_id=group_room_id,
+                        conversation_id=conversation_id,
+                        current_source_message_id=f"agent_group_reply:{reply_msg_id or trace_id}",
+                        limit=8,
+                    )
+                    GROUP_FRIEND_EVOLUTION.record_agent_group_reply(
+                        room_id=group_room_id,
+                        room_name=str(observation.get("room_topic") or room_role_cfg.get("room_name") or ""),
+                        reply_text=reply_text,
+                        context_messages=ctx_before,
+                    )
             if group_sticker and group_room_id:
                 _deliver_casual_sticker_if_selected(
                     runtime,
@@ -4896,6 +4940,49 @@ def _owner_recently_spoke_in_group(
     return False
 
 
+GROUP_FRIEND_EVOLUTION = GroupFriendEvolutionTracker()
+# 普通朋友群放开固定长冷却，仅保留 8 秒防并发雪崩闸，避免同秒连发刷屏。
+GROUP_FRIENDS_BURST_GUARD = GroupVibeCooldownTracker(min_seconds=8.0, min_messages_between=1)
+
+
+def _dispatch_group_evolution_reflection(
+    *,
+    runtime: AgentRuntime,
+    room_id: str,
+    sender: str,
+    text: str,
+    is_owner_intervention: bool,
+    trace_id: str,
+) -> None:
+    """在朋友群收到后续评价或老板介入时，异步触发旁路复盘，绝不阻塞主消息链路。"""
+    room_role_cfg = get_group_room_role(_group_room_roles_path(runtime), room_id)
+    if not room_role_cfg.get("evolution_enabled"):
+        return
+    snapshot = GROUP_FRIEND_EVOLUTION.collect_reflection_snapshot(
+        room_id=room_id,
+        sender=sender,
+        text=text,
+        is_owner_intervention=is_owner_intervention,
+    )
+    if snapshot is None:
+        return
+    lessons_path = _group_evolution_lessons_path(runtime)
+    state_path = _group_evolution_state_path(runtime)
+
+    def _worker() -> None:
+        with llm_conversation_scope(f"group-evolution:{room_id}"):
+            run_sidecar_group_reflection(
+                snapshot=snapshot,
+                llm_client=runtime.llm_client,
+                lessons_jsonl_path=lessons_path,
+                state_path=state_path,
+                trace_recorder=runtime.trace_recorder,
+                trace_id=trace_id,
+            )
+
+    threading.Thread(target=_worker, name="group-evolution-sidecar", daemon=True).start()
+
+
 def _reviewed_group_vibe_banter_reply(
     payload: dict,
     message: UserMessage,
@@ -4903,16 +4990,28 @@ def _reviewed_group_vibe_banter_reply(
     runtime: AgentRuntime,
     trace_id: str,
     room_id: str,
+    room_role_cfg: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """在托管群非组局闲聊时受控评估 1 句活人暖场接梗与可选表情包；只用公开群消息并须过公开审查。"""
+    """在托管群非组局闲聊或普通朋友群中受控评估 1 句活人回复与可选表情包；只用公开群消息并须过公开审查。"""
     if not env_bool("MAHJONG_GROUP_VIBE_BANTER_ENABLED", False):
         return "", ""
+    role_cfg = room_role_cfg or get_group_room_role(_group_room_roles_path(runtime), room_id)
+    room_role = str(role_cfg.get("role") or "mahjong_venue")
+    is_friends_group = room_role == "friends_casual"
+    custom_cooldown = role_cfg.get("cooldown_seconds")
+    bypass_fixed_cooldown = is_friends_group and (custom_cooldown is None or float(custom_cooldown) <= 0.0)
     GROUP_VIBE_COOLDOWN.record_group_message(room_id)
-    if not GROUP_VIBE_COOLDOWN.can_banter(room_id):
+    if bypass_fixed_cooldown:
+        GROUP_FRIENDS_BURST_GUARD.record_group_message(room_id)
+        if not GROUP_FRIENDS_BURST_GUARD.can_banter(room_id):
+            return "", ""
+    elif not GROUP_VIBE_COOLDOWN.can_banter(room_id):
         return "", ""
-    # 老板本人近期亲自在该群发言时（默认 5 分钟内）主动退场避让，不抢话也不触发读图。
+    # 麻将约牌群在老板亲手发言 5 分钟内避让；普通朋友群放开限制，让 Agent 可顺着老板刚参与的话题自由发挥。
     owner_yield_seconds = float(os.getenv("MAHJONG_GROUP_VIBE_OWNER_YIELD_SECONDS", "300") or "300")
-    if _owner_recently_spoke_in_group(runtime=runtime, room_id=room_id, window_seconds=owner_yield_seconds):
+    if not is_friends_group and _owner_recently_spoke_in_group(
+        runtime=runtime, room_id=room_id, window_seconds=owner_yield_seconds
+    ):
         runtime.trace_recorder.record(
             trace_id,
             "group_vibe_banter_skipped",
@@ -4922,7 +5021,7 @@ def _reviewed_group_vibe_banter_reply(
     # 前置拦截未通过时不触发按需读图，避免无意义视觉调用。
     if not precheck_group_vibe_candidate(message.text)[0]:
         return "", ""
-    room_name = _wechaty_room_identity(payload)[1]
+    room_name = _wechaty_room_identity(payload)[1] or str(role_cfg.get("room_name") or "")
     current_sender = _group_public_sender_label(
         sender_name=str(message.sender_name or payload.get("sender_name") or ""),
         sender_id=str(message.sender_id or payload.get("sender_id") or ""),
@@ -4938,8 +5037,10 @@ def _reviewed_group_vibe_banter_reply(
         recognize_recent_images=True,
         trace_id=trace_id,
     )
-    board_state = runtime.store.get_group_board_state(room_id) if hasattr(runtime.store, "get_group_board_state") else None
-    board_summary = str(getattr(board_state, "rendered_text", "") or "")
+    board_summary = ""
+    if not is_friends_group and hasattr(runtime.store, "get_group_board_state"):
+        board_state = runtime.store.get_group_board_state(room_id)
+        board_summary = str(getattr(board_state, "rendered_text", "") or "")
     sticker_candidates: list[dict[str, Any]] = []
     if (
         env_bool("MAHJONG_WECHATY_CASUAL_STICKER_RAG_ENABLED", True)
@@ -4954,19 +5055,32 @@ def _reviewed_group_vibe_banter_reply(
         if is_conversation_banter_mode_enabled(_banter_mode_state_path(runtime), message.conversation_id)
         else ""
     )
+    owner_persona_hints = (
+        load_owner_interest_hints(_owner_voice_local_dir(runtime) / "owner-replies-v1.json")
+        if is_friends_group
+        else []
+    )
+    evolution_lessons = (
+        load_distilled_evolution_lessons(_group_evolution_state_path(runtime))
+        if role_cfg.get("evolution_enabled")
+        else []
+    )
     try:
         with llm_conversation_scope(f"group-vibe:{room_id}"):
             outcome = evaluate_group_vibe_banter(
                 llm_client=runtime.llm_client,
                 room_id=room_id,
                 room_name=room_name,
+                room_role=room_role,
                 current_sender=current_sender,
                 current_text=message.text,
                 recent_public_messages=recent_public,
                 board_summary=board_summary,
-                cooldown=GROUP_VIBE_COOLDOWN,
+                cooldown=None if bypass_fixed_cooldown else GROUP_VIBE_COOLDOWN,
                 sticker_candidates=sticker_candidates,
                 banter_mode_hint=banter_hint,
+                owner_persona_hints=owner_persona_hints,
+                evolution_lessons=evolution_lessons,
                 trace_id=trace_id,
             )
     except Exception as exc:
@@ -5016,8 +5130,13 @@ def _reviewed_group_vibe_banter_reply(
         context_payload={
             "current_message": message.text,
             "public_group": True,
+            "room_role": room_role,
             "verified_business_actions": [],
-            "reply_scope": "仅可一句轻松暖场接梗，严禁暴露私聊、隐私或承诺优惠/席位。",
+            "reply_scope": (
+                "普通朋友群自由闲聊回复（非麻将馆业务群），仅核查三条安全红线，严禁暴露私聊、隐私、系统内部信息或承诺资金优惠。"
+                if is_friends_group
+                else "仅可一句轻松暖场接梗，严禁暴露私聊、隐私或承诺优惠/席位。"
+            ),
         },
         turn_budget=TokenBudget(
             max_tokens_per_call=runtime.token_budget.max_tokens_per_call,
@@ -5029,7 +5148,10 @@ def _reviewed_group_vibe_banter_reply(
         return "", ""
     if customer_visible_text_contract_violations(text):
         return "", ""
-    GROUP_VIBE_COOLDOWN.mark_sent(room_id)
+    if bypass_fixed_cooldown:
+        GROUP_FRIENDS_BURST_GUARD.mark_sent(room_id)
+    else:
+        GROUP_VIBE_COOLDOWN.mark_sent(room_id)
     runtime.trace_recorder.record(
         trace_id,
         "group_vibe_banter_approved",
@@ -5041,14 +5163,49 @@ def _reviewed_group_vibe_banter_reply(
 def build_agent_wechat_scoped_group_reply(payload: dict, message: UserMessage, *,
                                         runtime: AgentRuntime, trace_id: str) -> tuple[dict, dict]:
     """为已授权的这条群消息生成独立回执，只携带公开审查通过的话术。"""
+    room_id = _wechaty_room_identity(payload)[0]
+    room_role_cfg = get_group_room_role(_group_room_roles_path(runtime), room_id)
+    if room_role_cfg.get("evolution_enabled"):
+        sender_label = _group_public_sender_label(
+            sender_name=str(message.sender_name or payload.get("sender_name") or ""),
+            sender_id=str(message.sender_id or payload.get("sender_id") or ""),
+            self_message=False,
+            raw_payload=payload,
+        )
+        _dispatch_group_evolution_reflection(
+            runtime=runtime,
+            room_id=room_id,
+            sender=sender_label,
+            text=str(message.text or ""),
+            is_owner_intervention=False,
+            trace_id=trace_id,
+        )
+    if room_role_cfg.get("role") == "friends_casual":
+        # 普通朋友群直接跳过麻将业务语义路由，按老板兴趣画像自主决定是否加入话题。
+        banter, banter_sticker = _reviewed_group_vibe_banter_reply(
+            payload, message, runtime=runtime, trace_id=trace_id, room_id=room_id, room_role_cfg=room_role_cfg
+        )
+        if banter:
+            return {
+                "room_id": room_id,
+                "source_message_id": payload["source_message_id"],
+                "text": banter,
+                **({"sticker_id": banter_sticker} if banter_sticker else {}),
+            }, {
+                "category": "friends_group_banter",
+                "source": "group_vibe_banter",
+            }
+        runtime.trace_recorder.record(trace_id, "agent_wechat_group_reply_skipped", {
+            "intent": "friends_casual", "reason": "friends_group_declined",
+        })
+        return {}, {"category": "friends_casual", "source": "friends_group"}
     topic_context = agent_wechat_group_reply_topic(payload, message, runtime=runtime, trace_id=trace_id)
     intent = topic_context.get("intent")
     decision = {"category": intent or "uncertain", "source": "group_topic"}
-    room_id = _wechaty_room_identity(payload)[0]
     # 公开话术只确认或澄清，不能把托管任务的私聊和工具结果加入群回复。
     if intent not in AGENT_WECHAT_GROUP_BUSINESS_INTENTS:
         banter, banter_sticker = _reviewed_group_vibe_banter_reply(
-            payload, message, runtime=runtime, trace_id=trace_id, room_id=room_id
+            payload, message, runtime=runtime, trace_id=trace_id, room_id=room_id, room_role_cfg=room_role_cfg
         )
         if banter:
             return {
@@ -5293,6 +5450,15 @@ def record_agent_wechat_self_message(runtime: AgentRuntime, payload: dict, *, tr
             )
             audit.update(reason="group_banter_mode_updated", banter_mode_enabled=banter_toggle)
             return result
+        if str(room_text or "").strip():
+            _dispatch_group_evolution_reflection(
+                runtime=runtime,
+                room_id=thread_id,
+                sender="我",
+                text=str(room_text).strip(),
+                is_owner_intervention=True,
+                trace_id=trace_id,
+            )
         audit["reason"] = "group_owner_reply_observed"
         return result
     conversation_id = payload.get("conversation_id")

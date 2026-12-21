@@ -87,6 +87,11 @@
       "choice": "A",
       "title": "单点查局邻近窗口放宽至±60分钟，独立审查保持三红线护栏，区分放弃与赶不上",
       "rule": "单点查局 _POINT_NEARBY_START_WINDOW 放宽至 ±60 分钟以支持同条件现成桌双向协商时间；主提示词明确区分「顾客说放弃/算了（极简收口）」与「仅赶不上且未要求另起新桌（先探底线再答应去跟原桌商量，严禁未授权改原桌/占座/另建新桌）」；agent_runtime_reply_self_review.md 维持三红线 Binary Guardrail 定位，不叠加业务策略条文，未授权改桌/占座/建桌由后端权限兜底。"
+    },
+    "D17": {
+      "choice": "B",
+      "title": "普通朋友测试群放开固定长冷却与老板避让，独立审查维持三红线并透传 room_role",
+      "rule": "老板确认将本机私有白名单朋友测试群标记为 friends_casual（非麻将约牌群），不锁死 20 分钟固定冷却也不套用 5 分钟老板避让，仅在后端保留 8 秒防并发雪崩闸，把话题兴趣判断、顺着老板刚参与话题自由发挥及自然收尾交由模型自主抉择，并开启旁路复盘收集数据；麻将约牌群（mahjong_venue）继续保持原 20 分钟冷却与 5 分钟老板避让。独立审查维持 agent_runtime_reply_self_review.md 三红线 Binary Guardrail 不膨胀，仅在 context_payload 透传 room_role 与朋友群 reply_scope。"
     }
   }
 }
