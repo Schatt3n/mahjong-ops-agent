@@ -5069,8 +5069,8 @@ def _owner_recently_spoke_in_group(
 
 
 GROUP_FRIEND_EVOLUTION = GroupFriendEvolutionTracker()
-# 普通朋友群放开固定长冷却，仅保留 8 秒防并发雪崩闸，避免同秒连发刷屏。
-GROUP_FRIENDS_BURST_GUARD = GroupVibeCooldownTracker(min_seconds=8.0, min_messages_between=1)
+# 普通朋友群放开固定长冷却，仅保留 1.5 秒极短防并发雪崩闸，绝不拦截真人 3~4 秒快节奏对聊。
+GROUP_FRIENDS_BURST_GUARD = GroupVibeCooldownTracker(min_seconds=1.5, min_messages_between=1)
 
 
 def _dispatch_group_evolution_reflection(
