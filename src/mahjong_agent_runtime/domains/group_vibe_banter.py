@@ -101,6 +101,7 @@ def evaluate_group_vibe_banter(
     owner_persona_hints: list[str] | None = None,
     evolution_lessons: list[str] | None = None,
     room_member_hints: list[str] | None = None,
+    dm_private_context: dict[str, Any] | None = None,
     min_text_length: int = 3,
     trace_id: str = "group-vibe-banter",
 ) -> dict[str, Any]:
@@ -124,16 +125,17 @@ def evaluate_group_vibe_banter(
         "board_summary": str(board_summary or "").strip()[:400],
         "recent_public_messages": [
             {
-                "sender": str(item.get("sender") or "群友")[:32],
+                "sender": str(item.get("sender") or "群友")[:48],
                 "text": str(item.get("text") or "").strip()[:160],
             }
             for item in recent_public_messages[-10:]
             if str(item.get("text") or "").strip()
         ],
-        **({"current_sender": str(current_sender).strip()[:32]} if str(current_sender or "").strip() else {}),
+        **({"current_sender": str(current_sender).strip()[:48]} if str(current_sender or "").strip() else {}),
         "current_message": str(current_text).strip()[:200],
         **({"owner_persona_hints": persona_hints} if persona_hints else {}),
         **({"room_member_hints": member_hints} if member_hints else {}),
+        **({"dm_private_context_for_comprehension": dm_private_context} if isinstance(dm_private_context, dict) and dm_private_context else {}),
         **({"evolution_lessons": lessons} if lessons else {}),
         **({"sticker_candidates": candidates} if candidates else {}),
         **({"banter_mode": "sichuan_roast_enabled", "banter_mode_hint": banter_mode_hint} if banter_mode_hint else {}),

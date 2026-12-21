@@ -154,6 +154,12 @@ def _owner_interest_topics_path(runtime: Any) -> Path:
     return _owner_voice_local_dir(runtime) / "owner-interest-topics.json"
 
 
+from mahjong_agent_runtime.domains.cross_channel_context import (  # noqa: E402
+    CrossChannelContextTracker,
+    contains_private_leak_for_group_reply,
+    detect_group_to_dm_intent,
+    extract_dm_context_for_group_comprehension,
+)
 from mahjong_agent_runtime.domains.group_friend_evolution import (  # noqa: E402
     GroupFriendEvolutionTracker,
     get_group_room_role,
@@ -2964,6 +2970,7 @@ def build_wechaty_casual_chat_payload(
     banter_enabled = is_conversation_banter_mode_enabled(
         _banter_mode_state_path(runtime), message.conversation_id
     )
+    recent_group_handoff = CROSS_CHANNEL_CONTEXT.get_group_to_dm_handoff(message.sender_id)
     return {
         "runtime": "mahjong_agent_runtime",
         "task": "wechaty_casual_chat_reply",
@@ -2977,6 +2984,7 @@ def build_wechaty_casual_chat_payload(
         "input_gate_decision": gate_decision,
         **({"banter_mode": "sichuan_roast_enabled", "banter_mode_hint": BANTER_MODE_CONTEXT_HINT} if banter_enabled else {}),
         **({"member_dm_reference": member_reference} if member_reference else {}),
+        **({"recent_group_handoff": recent_group_handoff} if recent_group_handoff else {}),
         **({
             "customer_memory_facts": customer_memory,
             "customer_memory_facts_contract": (
@@ -4735,20 +4743,75 @@ def reviewed_agent_wechat_group_reply(message: UserMessage, *, runtime: AgentRun
     return text
 
 
+_CONTACT_DIR_CACHE: dict[str, Any] = {"fetched_at": 0.0, "remarks": {}, "friends": set()}
+_CONTACT_DIR_CACHE_TTL = 300.0
+CROSS_CHANNEL_CONTEXT = CrossChannelContextTracker()
+
+
+def _lookup_contact_directory_cache(
+    runtime: AgentRuntime,
+    *,
+    allow_cache: bool = True,
+) -> tuple[dict[str, str], set[str]]:
+    """读取本机通讯录备注映射与好友 ID 集合；备注读路径可复用 5 分钟缓存，写前好友校验传 allow_cache=False 实时核验。"""
+    now_mono = time.monotonic()
+    if (
+        allow_cache
+        and (now_mono - float(_CONTACT_DIR_CACHE.get("fetched_at") or 0.0)) < _CONTACT_DIR_CACHE_TTL
+        and _CONTACT_DIR_CACHE.get("friends")
+    ):
+        return dict(_CONTACT_DIR_CACHE["remarks"]), set(_CONTACT_DIR_CACHE["friends"])
+    remarks: dict[str, str] = {}
+    friends: set[str] = set()
+    try:
+        resp = request_local_json("/contacts", timeout_seconds=3.0)
+        for item in resp.get("contacts") or []:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or item.get("username") or "").strip()
+            if not cid or cid.endswith("@chatroom"):
+                continue
+            friends.add(cid)
+            remark = str(item.get("remark") or "").strip()
+            if remark:
+                remarks[cid] = remark[:32]
+    except Exception:
+        pass
+    list_customers = getattr(runtime.store, "list_customers", None)
+    if callable(list_customers):
+        try:
+            for cust in list_customers():
+                cid = str(getattr(cust, "customer_id", "") or "").strip()
+                if not cid:
+                    continue
+                remark = str(getattr(cust, "private_remark", "") or getattr(cust, "display_name", "") or "").strip()
+                if remark and cid not in remarks:
+                    remarks[cid] = remark[:32]
+        except Exception:
+            pass
+    if friends or remarks:
+        _CONTACT_DIR_CACHE["fetched_at"] = now_mono
+        _CONTACT_DIR_CACHE["remarks"] = remarks
+        _CONTACT_DIR_CACHE["friends"] = friends
+    return remarks, friends
+
+
 def _group_public_sender_label(
     *,
     sender_name: str,
     sender_id: str,
     self_message: bool = False,
     raw_payload: dict | None = None,
+    internal_remark_map: dict[str, str] | None = None,
 ) -> str:
-    """为群聊公开上下文生成稳定且可区分不同群友的发言人标签，严禁泄露私聊备注以外的敏感信息。"""
+    """为群聊上下文生成稳定且可区分不同群友的发言人标签；提供备注映射时附加内部备注供模型认人。"""
     if self_message:
         return "我"
+    base_label = ""
     cleaned_name = str(sender_name or "").strip()
     if cleaned_name and cleaned_name not in {"群成员", "群友"}:
-        return cleaned_name[:32]
-    if isinstance(raw_payload, dict):
+        base_label = cleaned_name[:32]
+    elif isinstance(raw_payload, dict):
         talker = raw_payload.get("talker")
         if isinstance(talker, dict):
             talker_payload = talker.get("payload") if isinstance(talker.get("payload"), dict) else {}
@@ -4760,8 +4823,16 @@ def _group_public_sender_label(
             ):
                 label = str(candidate or "").strip()
                 if label and label not in {"群成员", "群友"}:
-                    return label[:32]
+                    base_label = label[:32]
+                    break
     sid = str(sender_id or "").strip()
+    remark = str((internal_remark_map or {}).get(sid) or "").strip() if sid else ""
+    if remark:
+        if base_label and base_label != remark and base_label not in remark:
+            return f"{remark}({base_label})"[:48]
+        return remark[:48]
+    if base_label:
+        return base_label
     if sid:
         return f"群友({sid[-4:]})"
     return "群友"
@@ -4850,6 +4921,7 @@ def _recent_public_group_messages_for_banter(
     current_source_message_id: str = "",
     limit: int = 10,
     recognize_recent_images: bool = False,
+    internal_remark_map: dict[str, str] | None = None,
     trace_id: str = "group-vibe-banter",
 ) -> list[dict[str, str]]:
     """按时间正序提取本群近期公开消息（含发言人与非文本占位），并可对紧邻图片按需识图。"""
@@ -4876,6 +4948,7 @@ def _recent_public_group_messages_for_banter(
                 sender_id=str(row.get("sender_id") or ""),
                 self_message=bool(row.get("self_message")),
                 raw_payload=raw_payload,
+                internal_remark_map=internal_remark_map,
             )
             candidates.append({
                 "sender": sender,
@@ -5046,6 +5119,178 @@ def _dispatch_owner_interest_harvest(
     threading.Thread(target=_worker, name="owner-interest-sidecar", daemon=True).start()
 
 
+def _build_speaker_dm_comprehension_context(runtime: AgentRuntime, sender_id: str) -> dict[str, Any] | None:
+    """提取当前群发言人本人的长期熟人画像、记忆事实与近期私聊背景，仅供内部理解、严禁公屏泄密。"""
+    sid = str(sender_id or "").strip()
+    if not sid:
+        return None
+    dm_conv_id = f"wechaty:contact:{sid}"
+    recent_dm_turns = runtime.store.recent_turns(dm_conv_id, limit=8)
+    profile_facts: list[str] = []
+    get_customer = getattr(runtime.store, "get_customer_profile", None) or getattr(runtime.store, "get_customer", None)
+    if callable(get_customer):
+        try:
+            cust = get_customer(sid)
+            if cust is not None:
+                profile_facts.extend(list(getattr(cust, "profile_facts", []) or []))
+                if getattr(cust, "notes", ""):
+                    profile_facts.append(str(cust.notes))
+        except Exception:
+            pass
+    list_mem = getattr(runtime.store, "list_customer_memory_facts", None)
+    if callable(list_mem):
+        try:
+            for item in list_mem(customer_id=sid, limit=6):
+                content = str(getattr(item, "content", "") or (item.get("content") if isinstance(item, dict) else "") or "").strip()
+                if content and content not in profile_facts:
+                    profile_facts.append(content)
+        except Exception:
+            pass
+    return extract_dm_context_for_group_comprehension(
+        recent_dm_turns=recent_dm_turns,
+        customer_profile_facts=profile_facts,
+    )
+
+
+def _dispatch_group_to_dm_handoff(
+    *,
+    runtime: AgentRuntime,
+    payload: dict,
+    room_id: str,
+    room_name: str,
+    conversation_id: str,
+    text: str,
+    sender_id: str,
+    is_owner: bool,
+    source_message_id: str,
+    trace_id: str,
+) -> bool:
+    """识别群内「引用/@ + 转私聊」并校验好友后交接群前文；已是好友时异步发起私聊跟进。"""
+    # 现阶段严格仅限 friends_casual 朋友测试群启用群转私聊，麻将约牌群保持零侵入。
+    is_friends_group = get_group_room_role(_group_room_roles_path(runtime), room_id).get("role") == "friends_casual"
+    if not is_friends_group:
+        return False
+    raw = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    quote_obj = raw.get("quote") if isinstance(raw.get("quote"), dict) else {}
+    mentions_obj = raw.get("mentions") if isinstance(raw.get("mentions"), dict) else {}
+    own_username = str(
+        (payload.get("sender_id") if is_owner else "")
+        or os.getenv("MAHJONG_AGENT_WECHAT_OWN_USERNAME", "")
+    ).strip()
+    intent = detect_group_to_dm_intent(
+        text=text,
+        is_owner=is_owner,
+        sender_id=sender_id,
+        own_username=own_username,
+        quoted_sender_id=str(quote_obj.get("senderId") or ""),
+        mentioned_user_ids=list(mentions_obj.get("userIds") or []),
+    )
+    if intent is None:
+        return False
+    target_uid = intent["target_user_id"]
+    remark_map, friends = _lookup_contact_directory_cache(runtime, allow_cache=False)
+    # 严格 fail-closed：通讯录不可用或目标不在已确认好友集合中时绝不发起私聊。
+    if not friends or target_uid not in friends:
+        runtime.trace_recorder.record(
+            trace_id,
+            "group_to_dm_skipped_not_friend",
+            {
+                "room_id": room_id,
+                "target_user_id": target_uid,
+                "direction": intent["direction"],
+                "friends_available": bool(friends),
+            },
+        )
+        return False
+    public_ctx = _recent_public_group_messages_for_banter(
+        runtime=runtime,
+        room_id=room_id,
+        conversation_id=conversation_id,
+        current_source_message_id="",
+        limit=6,
+        internal_remark_map=remark_map,
+    )
+    handoff = CROSS_CHANNEL_CONTEXT.record_group_to_dm_handoff(
+        target_user_id=target_uid,
+        room_id=room_id,
+        room_name=room_name,
+        direction=intent["direction"],
+        trigger_text=intent["trigger_text"],
+        public_context_messages=public_ctx,
+    )
+    runtime.trace_recorder.record(
+        trace_id,
+        "group_to_dm_handoff_recorded",
+        {
+            "room_id": room_id,
+            "target_user_id": target_uid,
+            "direction": intent["direction"],
+            "context_count": len((handoff or {}).get("public_group_context") or []),
+        },
+    )
+
+    def _worker() -> None:
+        try:
+            dm_conv = f"wechaty:contact:{target_uid}"
+            dm_msg = UserMessage(
+                conversation_id=dm_conv,
+                sender_id=target_uid,
+                sender_name=remark_map.get(target_uid, target_uid),
+                text=f"[从群聊「{room_name or room_id}」转私聊] {intent['trigger_text']}",
+                message_id=f"group_to_dm:{source_message_id}",
+            )
+            gate_stub = {"action": "process_casual", "category": "casual", "reason": "group_to_dm_handoff"}
+            reply_plan = run_wechaty_casual_chat_reply(
+                dm_msg,
+                gate_decision=gate_stub,
+                trace_id=f"{trace_id}:dm",
+                runtime=runtime,
+            )
+            dm_text = str((reply_plan or {}).get("reply_to_user") or "").strip()
+            if not dm_text or (reply_plan or {}).get("needs_human"):
+                return
+            if customer_visible_text_contract_violations(dm_text):
+                return
+            leak_reason = contains_private_leak_for_group_reply(
+                dm_text,
+                internal_remarks=list(remark_map.values()),
+            )
+            if leak_reason:
+                runtime.trace_recorder.record(
+                    trace_id,
+                    "group_to_dm_blocked_private_leak",
+                    {"target_user_id": target_uid, "reason": leak_reason},
+                    level="WARN",
+                )
+                return
+            request_local_json(
+                "/send",
+                payload={
+                    "to": target_uid,
+                    "text": dm_text,
+                    "source": "group_to_dm_handoff",
+                    "source_trace_id": trace_id,
+                    "source_message_id": f"group-to-dm:{source_message_id}",
+                },
+                timeout_seconds=10.0,
+            )
+            runtime.trace_recorder.record(
+                trace_id,
+                "group_to_dm_message_sent",
+                {"target_user_id": target_uid, "text": dm_text},
+            )
+        except Exception as exc:  # noqa: BLE001 - 旁路主动私聊绝不阻塞群消息主链路
+            runtime.trace_recorder.record(
+                trace_id,
+                "group_to_dm_send_failed",
+                {"target_user_id": target_uid, "error": str(exc)},
+                level="WARN",
+            )
+
+    threading.Thread(target=_worker, name="group-to-dm-handoff", daemon=True).start()
+    return True
+
+
 def _reviewed_group_vibe_banter_reply(
     payload: dict,
     message: UserMessage,
@@ -5086,11 +5331,16 @@ def _reviewed_group_vibe_banter_reply(
     if not precheck_group_vibe_candidate(message.text, min_length=min_text_length)[0]:
         return "", ""
     room_name = _wechaty_room_identity(payload)[1] or str(role_cfg.get("room_name") or "")
+    # 群友备注与发言人本人私聊/画像内部感知严格仅限 friends_casual 朋友测试群，麻将约牌群保持零注入。
+    remark_map: dict[str, str] = {}
+    if is_friends_group:
+        remark_map, _ = _lookup_contact_directory_cache(runtime)
     current_sender = _group_public_sender_label(
         sender_name=str(message.sender_name or payload.get("sender_name") or ""),
         sender_id=str(message.sender_id or payload.get("sender_id") or ""),
         self_message=False,
         raw_payload=payload,
+        internal_remark_map=remark_map if is_friends_group else None,
     )
     recent_public = _recent_public_group_messages_for_banter(
         runtime=runtime,
@@ -5099,7 +5349,15 @@ def _reviewed_group_vibe_banter_reply(
         current_source_message_id=str(payload.get("source_message_id") or message.message_id or ""),
         limit=10,
         recognize_recent_images=True,
+        internal_remark_map=remark_map if is_friends_group else None,
         trace_id=trace_id,
+    )
+    dm_private_context = (
+        _build_speaker_dm_comprehension_context(
+            runtime, str(message.sender_id or payload.get("sender_id") or "")
+        )
+        if is_friends_group
+        else None
     )
     board_summary = ""
     if not is_friends_group and hasattr(runtime.store, "get_group_board_state"):
@@ -5154,6 +5412,7 @@ def _reviewed_group_vibe_banter_reply(
                 owner_persona_hints=owner_persona_hints,
                 evolution_lessons=evolution_lessons,
                 room_member_hints=room_member_hints,
+                dm_private_context=dm_private_context,
                 min_text_length=min_text_length,
                 trace_id=trace_id,
             )
@@ -5205,11 +5464,12 @@ def _reviewed_group_vibe_banter_reply(
             "current_message": message.text,
             "public_group": True,
             "room_role": room_role,
+            "private_dm_context_present": bool(dm_private_context),
             "verified_business_actions": [],
             "reply_scope": (
-                "普通朋友群自由闲聊回复（非麻将馆业务群），仅核查三条安全红线，严禁暴露私聊、隐私、系统内部信息或承诺资金优惠。"
+                "普通朋友群自由闲聊回复（非麻将馆业务群），仅核查三条安全红线，严禁暴露私聊原文、私有备注、隐私、系统内部信息或承诺资金优惠。"
                 if is_friends_group
-                else "仅可一句轻松暖场接梗，严禁暴露私聊、隐私或承诺优惠/席位。"
+                else "仅可一句轻松暖场接梗，严禁暴露私聊原文、私有备注、隐私或承诺优惠/席位。"
             ),
         },
         turn_budget=TokenBudget(
@@ -5221,6 +5481,19 @@ def _reviewed_group_vibe_banter_reply(
     if review is None or review.error is not None or not review.result.get("approved") or review.result.get("needs_human"):
         return "", ""
     if customer_visible_text_contract_violations(text):
+        return "", ""
+    leak_reason = contains_private_leak_for_group_reply(
+        text,
+        internal_remarks=list(remark_map.values()) if is_friends_group else None,
+        dm_private_context=dm_private_context,
+    )
+    if leak_reason:
+        runtime.trace_recorder.record(
+            trace_id,
+            "group_vibe_banter_blocked_private_leak",
+            {"room_id": room_id, "reason": leak_reason},
+            level="WARN",
+        )
         return "", ""
     if bypass_fixed_cooldown:
         GROUP_FRIENDS_BURST_GUARD.mark_sent(room_id)
@@ -5238,7 +5511,20 @@ def build_agent_wechat_scoped_group_reply(payload: dict, message: UserMessage, *
                                         runtime: AgentRuntime, trace_id: str) -> tuple[dict, dict]:
     """为已授权的这条群消息生成独立回执，只携带公开审查通过的话术。"""
     room_id = _wechaty_room_identity(payload)[0]
+    room_name_for_handoff = _wechaty_room_identity(payload)[1]
     room_role_cfg = get_group_room_role(_group_room_roles_path(runtime), room_id)
+    _dispatch_group_to_dm_handoff(
+        runtime=runtime,
+        payload=payload,
+        room_id=room_id,
+        room_name=room_name_for_handoff or str(room_role_cfg.get("room_name") or ""),
+        conversation_id=message.conversation_id,
+        text=str(message.text or ""),
+        sender_id=str(message.sender_id or payload.get("sender_id") or ""),
+        is_owner=False,
+        source_message_id=str(payload.get("source_message_id") or message.message_id or ""),
+        trace_id=trace_id,
+    )
     if room_role_cfg.get("evolution_enabled"):
         sender_label = _group_public_sender_label(
             sender_name=str(message.sender_name or payload.get("sender_name") or ""),
@@ -5525,6 +5811,18 @@ def record_agent_wechat_self_message(runtime: AgentRuntime, payload: dict, *, tr
             audit.update(reason="group_banter_mode_updated", banter_mode_enabled=banter_toggle)
             return result
         if str(room_text or "").strip():
+            _dispatch_group_to_dm_handoff(
+                runtime=runtime,
+                payload=payload,
+                room_id=thread_id,
+                room_name=_wechaty_room_identity(payload)[1],
+                conversation_id=room_conv,
+                text=str(room_text).strip(),
+                sender_id=str(payload.get("sender_id") or ""),
+                is_owner=True,
+                source_message_id=str(source_id),
+                trace_id=trace_id,
+            )
             _dispatch_group_evolution_reflection(
                 runtime=runtime,
                 room_id=thread_id,

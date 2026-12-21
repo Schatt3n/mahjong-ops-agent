@@ -92,6 +92,11 @@
       "choice": "B",
       "title": "普通朋友测试群放开固定长冷却与老板避让，独立审查维持三红线并透传 room_role",
       "rule": "老板确认将本机私有白名单朋友测试群标记为 friends_casual（非麻将约牌群），不锁死 20 分钟固定冷却也不套用 5 分钟老板避让，仅在后端保留 8 秒防并发雪崩闸，把话题兴趣判断、顺着老板刚参与话题自由发挥及自然收尾交由模型自主抉择，并开启旁路复盘收集数据；麻将约牌群（mahjong_venue）继续保持原 20 分钟冷却与 5 分钟老板避让。独立审查维持 agent_runtime_reply_self_review.md 三红线 Binary Guardrail 不膨胀，仅在 context_payload 透传 room_role 与朋友群 reply_scope。"
+    },
+    "D18": {
+      "choice": "B",
+      "title": "朋友群内部感知群友备注与发言人私聊画像，后端确定性防泄密过滤，群转私聊仅限朋友群且严格 fail-closed",
+      "rule": "老板确认仅在 friends_casual 普通朋友群中启用以下能力（麻将约牌群 mahjong_venue 保持零注入与零侵入）：① 模型内部可感知群友备注及当前发言人本人的长期画像与近 7 天私聊背景以准确认人与理解跨日话题，后端通过独立内容审查 + contains_private_leak_for_group_reply 确定性末端过滤双层拦截公屏照念备注或复述私聊原句；② 群内引用/@ 转私聊支持老板与群友双方向触发，且好友校验严格 fail-closed（通讯录不可用或非好友一律拒绝外发）。"
     }
   }
 }
