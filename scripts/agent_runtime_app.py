@@ -125,6 +125,7 @@ def _banter_mode_state_path(runtime: Any) -> Path:
 from mahjong_agent_runtime.domains.group_vibe_banter import (  # noqa: E402
     GroupVibeCooldownTracker,
     evaluate_group_vibe_banter,
+    precheck_group_vibe_candidate,
 )
 from mahjong_agent_runtime.domains.memory_consolidation import AsyncMemoryConsolidator  # noqa: E402
 from mahjong_agent_runtime.domains.owner_self_chat_sidecar import (  # noqa: E402
@@ -4685,6 +4686,76 @@ def _group_public_sender_label(
     return "群友"
 
 
+_GROUP_VISION_SUMMARY_CACHE: dict[str, str] = {}
+_GROUP_VISION_SUMMARY_CACHE_MAX = 256
+_GROUP_NON_TEXT_PLACEHOLDERS = {
+    "1": "[文件]",
+    "2": "[语音]",
+    "5": "[表情包]",
+    "6": "[图片]",
+    "15": "[视频]",
+}
+
+
+def _group_media_placeholder(row: dict, raw_payload: dict | None) -> tuple[str, bool]:
+    """为群聊中的非文本观测生成可读占位符，并返回其是否为可按需识图的静态图片。"""
+    msg_type = str(row.get("message_type") or "").strip()
+    native_type = ""
+    if isinstance(raw_payload, dict):
+        inner = raw_payload.get("payload")
+        if isinstance(inner, dict):
+            native_type = str(inner.get("native_type") or inner.get("type") or "").strip()
+    if msg_type == "6" or native_type == "3":
+        return "[图片]", True
+    if msg_type in _GROUP_NON_TEXT_PLACEHOLDERS:
+        return _GROUP_NON_TEXT_PLACEHOLDERS[msg_type], False
+    if native_type == "47":
+        return "[表情包]", False
+    if native_type == "43":
+        return "[视频]", False
+    if native_type == "34":
+        return "[语音]", False
+    return "", False
+
+
+def _describe_group_image_if_needed(
+    *,
+    source_message_id: str,
+    raw_payload: dict | None,
+    trace_id: str,
+) -> str:
+    """在已通过冷却的群聊暖场评估前，按需识别紧邻的公开群图片并缓存结果，失败时优雅回退为 [图片]。"""
+    if source_message_id and source_message_id in _GROUP_VISION_SUMMARY_CACHE:
+        return _GROUP_VISION_SUMMARY_CACHE[source_message_id]
+    if not isinstance(raw_payload, dict) or not env_bool("MAHJONG_AGENT_WECHAT_MEDIA_VISION_ENABLED", True):
+        return "[图片]"
+    visual = observed_wechat_image(raw_payload)
+    if visual is None or not visual.incoming or visual.kind != "image":
+        return "[图片]"
+    try:
+        result = recognize_wechat_image(
+            visual,
+            trace_id=trace_id,
+            token=agent_wechat_media_token(),
+            allow_group=True,
+        )
+    except Exception:
+        return "[图片]"
+    if not isinstance(result, dict) or result.get("status") != "recognized":
+        return "[图片]"
+    desc = str(result.get("description") or "").strip()[:120]
+    visible_text = str(result.get("visible_text") or "").strip()[:120]
+    parts = [f"画面：{desc}"] if desc else []
+    if visible_text:
+        parts.append(f"图上文字：{visible_text}")
+    summary = f"[图片] {'；'.join(parts)}" if parts else "[图片]"
+    if source_message_id:
+        if len(_GROUP_VISION_SUMMARY_CACHE) >= _GROUP_VISION_SUMMARY_CACHE_MAX:
+            _GROUP_VISION_SUMMARY_CACHE.clear()
+        _GROUP_VISION_SUMMARY_CACHE[source_message_id] = summary
+    return summary
+
+
 def _recent_public_group_messages_for_banter(
     *,
     runtime: AgentRuntime,
@@ -4692,32 +4763,58 @@ def _recent_public_group_messages_for_banter(
     conversation_id: str,
     current_source_message_id: str = "",
     limit: int = 10,
+    recognize_recent_images: bool = False,
+    trace_id: str = "group-vibe-banter",
 ) -> list[dict[str, str]]:
-    """按时间正序提取本群近期公开消息（含可区分的发言人标签），避免群聊暖场丢失上下文而乱插嘴。"""
+    """按时间正序提取本群近期公开消息（含发言人与非文本占位），并可对紧邻图片按需识图。"""
     list_obs = getattr(runtime.store, "list_channel_observations", None)
     if callable(list_obs):
         rows = list_obs(room_id=room_id, limit=max(limit * 3, 20))
-        collected: list[dict[str, str]] = []
+        candidates: list[dict[str, Any]] = []
         for row in reversed(rows):
             if not isinstance(row, dict):
                 continue
             src_id = str(row.get("source_message_id") or "").strip()
             if current_source_message_id and src_id == current_source_message_id:
                 continue
-            text = str(row.get("message_text") or "").strip()
-            if not text:
-                continue
             obs_payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
             raw_payload = obs_payload.get("raw_payload") if isinstance(obs_payload.get("raw_payload"), dict) else None
+            text = str(row.get("message_text") or "").strip()
+            placeholder, is_image = ("", False)
+            if not text:
+                placeholder, is_image = _group_media_placeholder(row, raw_payload)
+                if not placeholder:
+                    continue
             sender = _group_public_sender_label(
                 sender_name=str(row.get("sender_name") or ""),
                 sender_id=str(row.get("sender_id") or ""),
                 self_message=bool(row.get("self_message")),
                 raw_payload=raw_payload,
             )
-            collected.append({"sender": sender, "text": text})
-        if collected:
-            return collected[-limit:]
+            candidates.append({
+                "sender": sender,
+                "text": text or placeholder,
+                "is_image": is_image,
+                "source_message_id": src_id,
+                "raw_payload": raw_payload,
+            })
+        window = candidates[-limit:]
+        if recognize_recent_images and window:
+            # 仅对紧邻当前发言的最近 4 条内的最多 2 张图片按需读图，严格控制视觉模型调用成本。
+            vision_budget = 2
+            for entry in reversed(window[-4:]):
+                if vision_budget <= 0:
+                    break
+                if not entry["is_image"]:
+                    continue
+                entry["text"] = _describe_group_image_if_needed(
+                    source_message_id=entry["source_message_id"],
+                    raw_payload=entry["raw_payload"],
+                    trace_id=trace_id,
+                )
+                vision_budget -= 1
+        if window:
+            return [{"sender": item["sender"], "text": item["text"]} for item in window]
     fallback: list[dict[str, str]] = []
     for turn in runtime.store.recent_turns(conversation_id, limit=limit):
         content = str(getattr(turn, "content", "") or "").strip()
@@ -4742,6 +4839,9 @@ def _reviewed_group_vibe_banter_reply(
     GROUP_VIBE_COOLDOWN.record_group_message(room_id)
     if not GROUP_VIBE_COOLDOWN.can_banter(room_id):
         return "", ""
+    # 前置拦截未通过时不触发按需读图，避免无意义视觉调用。
+    if not precheck_group_vibe_candidate(message.text)[0]:
+        return "", ""
     room_name = _wechaty_room_identity(payload)[1]
     current_sender = _group_public_sender_label(
         sender_name=str(message.sender_name or payload.get("sender_name") or ""),
@@ -4755,6 +4855,8 @@ def _reviewed_group_vibe_banter_reply(
         conversation_id=message.conversation_id,
         current_source_message_id=str(payload.get("source_message_id") or message.message_id or ""),
         limit=10,
+        recognize_recent_images=True,
+        trace_id=trace_id,
     )
     board_state = runtime.store.get_group_board_state(room_id) if hasattr(runtime.store, "get_group_board_state") else None
     board_summary = str(getattr(board_state, "rendered_text", "") or "")

@@ -263,6 +263,107 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
         )
         self.assertEqual(history, [{"sender": "律", "text": "罗总你那点赞机器人发一哈安"}])
 
+    def test_recent_public_group_messages_keeps_media_placeholders_and_lazy_vision(self) -> None:
+        """验证群聊上下文保留图片/表情包占位符，且按需读图带缓存不重复调用视觉模型。"""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import scripts.agent_runtime_app as app_mod
+
+        app_mod._GROUP_VISION_SUMMARY_CACHE.clear()
+        store = InMemoryAgentStore()
+        raw_img = {
+            "channel": "agent-wechat",
+            "conversation_id": "wechaty:room:room-img@chatroom",
+            "is_room": True,
+            "message_id": "m_img",
+            "source_message_id": "m_img",
+            "payload": {
+                "account_id": "acc-1",
+                "threadId": "room-img@chatroom",
+                "id": "m_img",
+                "direction": "incoming",
+                "native_type": 3,
+                "type": 3,
+            },
+        }
+        store.upsert_channel_observation(
+            {
+                "channel": "agent-wechat",
+                "source_message_id": "m_sticker",
+                "room_id": "room-img@chatroom",
+                "sender_id": "wxid_a",
+                "sender_name": "老王",
+                "message_type": "5",
+                "message_text": "",
+                "self_message": False,
+                "received_at": "2026-12-21T21:03:10+08:00",
+            }
+        )
+        store.upsert_channel_observation(
+            {
+                "channel": "agent-wechat",
+                "source_message_id": "m_img",
+                "room_id": "room-img@chatroom",
+                "sender_id": "wxid_lin",
+                "sender_name": "林少龙",
+                "message_type": "6",
+                "message_text": "",
+                "self_message": False,
+                "received_at": "2026-12-21T21:03:16+08:00",
+                "payload": {"raw_payload": raw_img},
+            }
+        )
+
+        # 未开启按需读图时，必须保留 [表情包] 与 [图片] 占位，不能静默丢弃。
+        plain = app_mod._recent_public_group_messages_for_banter(
+            runtime=SimpleNamespace(store=store),
+            room_id="room-img@chatroom",
+            conversation_id="wechaty:room:room-img@chatroom",
+            recognize_recent_images=False,
+        )
+        self.assertEqual(
+            plain,
+            [
+                {"sender": "老王", "text": "[表情包]"},
+                {"sender": "林少龙", "text": "[图片]"},
+            ],
+        )
+
+        # 开启按需读图后，识别紧邻图片并缓存，第二次调用不重复请求模型。
+        calls: list[dict] = []
+
+        def _fake_recognize(ref, *, trace_id: str, token: str, allow_group: bool = False) -> dict:
+            calls.append({"ref": ref, "allow_group": allow_group})
+            return {
+                "status": "recognized",
+                "kind": "image",
+                "source_message_id": ref.message_id,
+                "description": "抖音视频截图，博主裹着被子躺在床上",
+                "visible_text": "营养过剩哥 下午吃早饭喽",
+            }
+
+        with patch.object(app_mod, "recognize_wechat_image", side_effect=_fake_recognize), patch.object(
+            app_mod, "agent_wechat_media_token", return_value="tok"
+        ):
+            enriched_1 = app_mod._recent_public_group_messages_for_banter(
+                runtime=SimpleNamespace(store=store),
+                room_id="room-img@chatroom",
+                conversation_id="wechaty:room:room-img@chatroom",
+                recognize_recent_images=True,
+                trace_id="t-vision",
+            )
+            enriched_2 = app_mod._recent_public_group_messages_for_banter(
+                runtime=SimpleNamespace(store=store),
+                room_id="room-img@chatroom",
+                conversation_id="wechaty:room:room-img@chatroom",
+                recognize_recent_images=True,
+                trace_id="t-vision-2",
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]["allow_group"])
+        self.assertIn("营养过剩哥", enriched_1[1]["text"])
+        self.assertEqual(enriched_1, enriched_2)
+
 
 if __name__ == "__main__":
     unittest.main()

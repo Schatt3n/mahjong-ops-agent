@@ -245,9 +245,16 @@ def _write_sticker_vision_cache(
         return
 
 
-def recognize_wechat_image(ref: WeChatImageRef, *, trace_id: str, token: str) -> dict:
-    """从私聊入站图片或表情包提取视觉与语用观察，表情包按字节 MD5 缓存，避免重复调用模型。"""
-    if not ref.incoming or ref.thread_id.endswith("@chatroom"):
+def recognize_wechat_image(
+    ref: WeChatImageRef,
+    *,
+    trace_id: str,
+    token: str,
+    allow_group: bool = False,
+) -> dict:
+    """从授权私聊（或显式允许的托管群）入站图片/表情包提取视觉与语用观察；表情包按字节 MD5 缓存。"""
+    is_group = ref.thread_id.endswith("@chatroom")
+    if not ref.incoming or (is_group and not allow_group):
         return {"status": "skipped", "reason": "vision_outside_private_ingress"}
     config = AgentLLMConfig.from_env()
     if config is None or config.api_protocol != "chat_completions" or not (
@@ -302,7 +309,7 @@ def recognize_wechat_image(ref: WeChatImageRef, *, trace_id: str, token: str) ->
         config=replace(config, max_tokens=1024, thinking_mode="disabled", response_format="json_object", retry_attempts=1),
         urlopen=_open_vision,
     )
-    session_scope = f"wechaty:contact:{ref.thread_id}"
+    session_scope = f"wechaty:{'room' if is_group else 'contact'}:{ref.thread_id}"
     try:
         # The input gate uses this same conversation scope. The client derives an opaque provider session from it.
         with llm_conversation_scope(session_scope):
