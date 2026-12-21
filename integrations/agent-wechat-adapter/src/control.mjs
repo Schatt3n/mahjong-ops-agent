@@ -11,6 +11,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { UpstreamError } from './client.mjs'
 import { readObservedMedia } from './media.mjs'
 import { listSavedStickers, readSavedStickerPreview, sendSavedSticker, validStickerId } from './stickers.mjs'
+import { getMoment, likeMoment, listMoments, unlikeMoment, validMomentId } from './moments.mjs'
 import { displayNameOf, isChatroomId, isPersonalContact, sendIdempotencyKey } from './normalize.mjs'
 import { filterListedGroups } from './group-directory.mjs'
 import { directAutomation, groupAutomation, groupPermissionMode, hasManualRecipientScope, isDirectContactId,
@@ -542,6 +543,70 @@ export async function startControlServer({ config, client, directory, switches, 
         // SSE 监听独立于健康检查；只返回有据可查的连接状态和已确认游标。
         sendJson(response, 200, { ok: true, transport: 'agent-wechat-native',
           listener: { ready: false, ...adapter?.listener, confirmed_cursor: adapter?.cursor ?? null } })
+        return
+      }
+
+      if (['/moments', '/moments/detail'].includes(pathname) && request.method === 'GET') {
+        // 朋友圈动态属于当前账号的私有数据，回环调用也必须携带受信任控制面凭证。
+        const token = config.controlToken || config.agentToken
+        if (!token || !tokenMatches(requestToken(request), token)) {
+          sendJson(response, 401, { ok: false, error: 'unauthorized' })
+          return
+        }
+        if (config.dryRun) {
+          sendJson(response, 409, { ok: false, error: 'moments is disabled in dry-run mode', code: 'moments_dry_run' })
+          return
+        }
+        const query = new URL(request.url, 'http://127.0.0.1').searchParams
+        const refresh = ['1', 'true', 'yes'].includes(String(query.get('refresh') || '').toLowerCase())
+        const controller = new AbortController()
+        response.once('close', () => controller.abort())
+        if (pathname === '/moments') {
+          const payload = await listMoments(
+            client,
+            {
+              author: query.get('author') || '',
+              before: query.get('before') || '',
+              limit: query.get('limit') || undefined,
+              refresh,
+            },
+            controller.signal,
+          )
+          sendJson(response, 200, payload)
+        } else {
+          const ids = query.getAll('id')
+          if (ids.length !== 1 || !validMomentId(ids[0])) throw new HttpError(400, 'invalid moment id')
+          const payload = await getMoment(client, ids[0], { refresh }, controller.signal)
+          sendJson(response, 200, payload)
+        }
+        return
+      }
+
+      if (['/moments/like', '/moments/unlike'].includes(pathname) && request.method === 'POST') {
+        // 朋友圈写操作同时受控制面鉴权与外发总开关约束，默认仅允许显式手动触发。
+        const token = config.controlToken || config.agentToken
+        if (!token || !tokenMatches(requestToken(request), token)) {
+          sendJson(response, 401, { ok: false, error: 'unauthorized' })
+          return
+        }
+        if (config.dryRun) {
+          sendJson(response, 409, { ok: false, error: 'moments is disabled in dry-run mode', code: 'moments_dry_run' })
+          return
+        }
+        if (!switches.sendChannelEnabled) {
+          sendJson(response, 403, { ok: false, error: 'send channel is disabled', code: 'send_channel_disabled' })
+          return
+        }
+        const body = await readJsonBody(request, 8192)
+        const momentId = typeof body.id === 'string' ? body.id.trim() : ''
+        if (!validMomentId(momentId)) throw new HttpError(400, 'invalid moment id')
+        const controller = new AbortController()
+        response.once('close', () => controller.abort())
+        const result = pathname === '/moments/like'
+          ? await likeMoment(client, momentId, controller.signal)
+          : await unlikeMoment(client, momentId, controller.signal)
+        logger.info?.(`moments ${pathname === '/moments/like' ? 'like' : 'unlike'} id=${momentId}`)
+        sendJson(response, 200, result)
         return
       }
 

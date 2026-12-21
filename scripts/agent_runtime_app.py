@@ -5685,6 +5685,7 @@ def open_local_control_request(path: str, *, payload: dict | None = None, timeou
         "/deliver-ingress-reply", "/typing", "/contacts/refresh", "/contact-policy", "/contact-policy/refresh",
         "/permission-roster", "/group-permission", "/console-conversations", "/console-conversation",
         "/send-image", "/send-sticker", "/stickers", "/stickers/preview", FRIEND_REQUESTS_PATH,
+        "/moments", "/moments/detail", "/moments/like", "/moments/unlike",
     ):
         outbound_token = runtime_api_token()
     if outbound_token:
