@@ -25,7 +25,10 @@ from .owner_voice_harvester import _extract_json_object
 _LOCK = threading.Lock()
 _MAX_DISTILLED_LESSONS = 6
 _DISTILL_EVERY_N = 3
-_OBSERVATION_TTL_SECONDS = 600.0
+_OBSERVATION_TTL_SECONDS = 900.0
+_MAX_DYNAMIC_INTERESTS = 6
+_INTEREST_SUMMARIZE_EVERY_N = 8
+_INTEREST_INITIAL_MIN_SAMPLES = 4
 _SUSPECT_FEEDBACK_RE = re.compile(
     r"假人|伪人|人机|机器人|\bAI\b|串台|好假|太假|怪怪的|有点怪|答非所问|没看图|没读图|露馅|不像本人|开智|人工",
     re.IGNORECASE,
@@ -33,16 +36,25 @@ _SUSPECT_FEEDBACK_RE = re.compile(
 
 _REFLECT_SYSTEM_PROMPT = (
     "你是微信群聊拟真度旁路复盘助手。你会看到：Agent 刚才以群主/本人身份在朋友群里发的一句话、"
-    "发送前的群聊上下文，以及发送后群友的真实反馈（或本人的介入解释）。\n"
+    "发送前的群聊上下文，以及发送后群友的真实反馈或本人（我）的介入点评。\n"
     "请客观判断这次发言是否被群友看出来是 AI、或者显得很假/答非所问/抢话串台。\n"
     "注意区分：\n"
+    "- 若出现「我(本人介入/点评)」，本人的评价与纠偏权重最高：本人指出哪里像 AI、哪里答非所问或解释露馅原因 → exposed_as_ai=true；\n"
     "- 真实露馅/显得怪（例如没看懂图、接错对象、语气端着、强行端水、莫名其妙扯无关话题）→ exposed_as_ai=true；\n"
     "- 群友只是日常互损拿“假人/人机”开玩笑，但回复本身其实很自然 → reaction_type=teasing_joke, exposed_as_ai=false；\n"
-    "- 群友自然接梗或正常聊下去 → reaction_type=natural_accepted, exposed_as_ai=false。\n\n"
+    "- 群友自然接梗或本人称赞回复自然精准 → reaction_type=natural_accepted, exposed_as_ai=false。\n\n"
     "只输出 JSON object：\n"
     '{"exposed_as_ai": false, "reaction_type": "natural_accepted", "why_exposed": "", "avoid_next_time": ""}\n'
     "要求：avoid_next_time 仅在 exposed_as_ai=true 或 reaction_type=awkward_context 时填写，"
     "必须是 1 条 ≤30 字的通用可复用行为原则，严禁出现具体人名或单句原话。"
+)
+
+_INTEREST_SUMMARY_SYSTEM_PROMPT = (
+    "你是个人兴趣话题提炼助手。你会看到真人在微信群里主动发言或回复群友的多条近期记录（含少量前文）。\n"
+    f"请提炼出他真正感兴趣、愿意主动参与讨论的最多 {_MAX_DYNAMIC_INTERESTS} 个高频话题或关注领域"
+    "（每条 ≤24 字，简洁具体，如「股票/量化交易与盘面异动」「AI Agent 与实用工具」「大厂八卦与职场吐槽」）。\n"
+    "过滤掉纯寒暄、纯骂战口癖、无意义短词和具体私人隐私细节。\n"
+    '只输出 JSON object：{"topics": ["话题1", "话题2"]}'
 )
 
 _DISTILL_SYSTEM_PROMPT = (
@@ -83,30 +95,147 @@ def get_group_room_role(roles_path: Path | None, room_id: str) -> dict[str, Any]
     }
 
 
-def load_owner_interest_hints(overlay_path: Path | None, *, max_items: int = 6) -> list[str]:
-    """从本机私有风格库提取老板兴趣与性格维度，供朋友群判断是否值得主动加入话题。"""
-    if overlay_path is None or not overlay_path.is_file():
+def load_owner_dynamic_interests(topics_path: Path | None) -> list[str]:
+    """读取从老板群聊主动发言中自动提炼出的动态兴趣话题（最多 6 条）。"""
+    if topics_path is None or not topics_path.is_file():
         return []
     try:
-        raw = json.loads(overlay_path.read_text(encoding="utf-8"))
+        raw = json.loads(topics_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
-    dims = raw.get("persona_dimensions") if isinstance(raw, dict) else None
-    if not isinstance(dims, list):
+    topics = raw.get("topics") if isinstance(raw, dict) else None
+    if not isinstance(topics, list):
         return []
+    return [str(item).strip()[:40] for item in topics if str(item or "").strip()][:_MAX_DYNAMIC_INTERESTS]
+
+
+def load_owner_interest_hints(
+    overlay_path: Path | None,
+    *,
+    dynamic_topics_path: Path | None = None,
+    max_items: int = 8,
+) -> list[str]:
+    """合并本机静态性格维度与从群聊自动提炼的老板兴趣话题，供朋友群判断是否值得主动加入。"""
     hints: list[str] = []
-    for item in dims:
-        if not isinstance(item, dict):
-            continue
-        trait = str(item.get("trait") or "").strip()
-        guidance = str(item.get("guidance") or "").strip()
-        if trait and guidance:
-            hints.append(f"{trait}：{guidance}"[:90])
-        elif guidance:
-            hints.append(guidance[:90])
-        if len(hints) >= max_items:
-            break
-    return hints
+    if overlay_path is not None and overlay_path.is_file():
+        try:
+            raw = json.loads(overlay_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        dims = raw.get("persona_dimensions") if isinstance(raw, dict) else None
+        if isinstance(dims, list):
+            for item in dims:
+                if not isinstance(item, dict):
+                    continue
+                trait = str(item.get("trait") or "").strip()
+                guidance = str(item.get("guidance") or "").strip()
+                if trait and guidance:
+                    hints.append(f"{trait}：{guidance}"[:90])
+                elif guidance:
+                    hints.append(guidance[:90])
+                if len(hints) >= max_items:
+                    break
+    dynamic_topics = load_owner_dynamic_interests(dynamic_topics_path)
+    if dynamic_topics:
+        hints.append(f"近期主动关注的群聊话题：{'、'.join(dynamic_topics)}"[:140])
+    return hints[:max_items]
+
+
+def record_owner_group_speech_and_maybe_summarize(
+    *,
+    room_id: str,
+    room_name: str,
+    text: str,
+    context_before: list[dict[str, str]],
+    samples_jsonl_path: Path,
+    topics_path: Path,
+    llm_client: Any,
+    trace_recorder: Any = None,
+    trace_id: str = "owner-interest-harvest",
+) -> list[str]:
+    """记录老板在群里的主动发言/回复，达到阈值后自动提炼兴趣话题写入本机私有文件。"""
+    clean_text = str(text or "").strip()
+    # 过滤极短口癖或纯标点，避免把无信息量的单字送进兴趣提炼。
+    if len(clean_text) < 4:
+        return []
+    sample = {
+        "recorded_at": now().isoformat(),
+        "room_id": str(room_id or "").strip(),
+        "room_name": str(room_name or "").strip(),
+        "text": clean_text[:200],
+        "context_before": [
+            {"sender": str(item.get("sender") or "")[:24], "text": str(item.get("text") or "")[:120]}
+            for item in (context_before or [])[-4:]
+            if str(item.get("text") or "").strip()
+        ],
+    }
+    with _LOCK:
+        _append_lesson_record(samples_jsonl_path, sample)
+        samples: list[dict[str, Any]] = []
+        try:
+            for line in samples_jsonl_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                item = json.loads(line)
+                if isinstance(item, dict) and str(item.get("text") or "").strip():
+                    samples.append(item)
+        except (OSError, ValueError):
+            samples = []
+        existing: dict[str, Any] = {}
+        if topics_path.is_file():
+            try:
+                parsed_existing = json.loads(topics_path.read_text(encoding="utf-8"))
+                if isinstance(parsed_existing, dict):
+                    existing = parsed_existing
+            except (OSError, ValueError):
+                existing = {}
+        last_count = int(existing.get("last_summarized_count") or 0)
+        has_topics = bool(existing.get("topics"))
+        need_summarize = (
+            (not has_topics and len(samples) >= _INTEREST_INITIAL_MIN_SAMPLES)
+            or (len(samples) - last_count >= _INTEREST_SUMMARIZE_EVERY_N)
+        )
+        if not need_summarize or llm_client is None:
+            return []
+        recent_samples = samples[-25:]
+        try:
+            resp = llm_client.complete(
+                [
+                    {"role": "system", "content": _INTEREST_SUMMARY_SYSTEM_PROMPT},
+                    {"role": "user", "content": json.dumps({"owner_group_speeches": recent_samples}, ensure_ascii=False)},
+                ],
+                trace_id=f"{trace_id}:topics",
+                timeout_seconds=20.0,
+            )
+            raw_content = resp if isinstance(resp, str) else str(getattr(resp, "content", "") or "")
+            parsed_resp = _extract_json_object(raw_content)
+        except Exception as exc:
+            if trace_recorder is not None:
+                trace_recorder.record(trace_id, "owner_interest_summary_failed", {"error": str(exc)}, level="WARN")
+            return []
+        raw_topics = parsed_resp.get("topics") if isinstance(parsed_resp, dict) else None
+        if not isinstance(raw_topics, list):
+            return []
+        topics = [str(item).strip()[:40] for item in raw_topics if str(item or "").strip()][:_MAX_DYNAMIC_INTERESTS]
+        if not topics:
+            return []
+        _write_evolution_state(
+            topics_path,
+            {
+                "version": 1,
+                "updated_at": now().isoformat(),
+                "last_summarized_count": len(samples),
+                "topics": topics,
+            },
+        )
+    if trace_recorder is not None:
+        trace_recorder.record(
+            trace_id,
+            "owner_interest_topics_updated",
+            {"sample_count": len(samples), "topics": topics},
+        )
+    return topics
 
 
 def load_distilled_evolution_lessons(state_path: Path | None) -> list[str]:
@@ -256,7 +385,8 @@ class GroupFriendEvolutionTracker:
                 "sent_monotonic": ts,
                 "sent_at": now().isoformat(),
                 "followups": [],
-                "reflected": False,
+                "peer_reflected": False,
+                "owner_reflected": False,
             }
 
     def collect_reflection_snapshot(
@@ -268,7 +398,7 @@ class GroupFriendEvolutionTracker:
         is_owner_intervention: bool = False,
         now_monotonic: float | None = None,
     ) -> dict[str, Any] | None:
-        """收集群内后续反馈；当命中疑似露馅信号、老板救场或攒够 3 条评价时返回待复盘快照。"""
+        """收集群内后续反馈；群友疑似露馅/满 3 条与老板本人点评各自独立可触发一次复盘。"""
         rid = str(room_id or "").strip()
         msg = str(text or "").strip()
         if not rid or not msg:
@@ -276,23 +406,33 @@ class GroupFriendEvolutionTracker:
         ts = time.monotonic() if now_monotonic is None else float(now_monotonic)
         with self._lock:
             entry = self._pending.get(rid)
-            if entry is None or entry.get("reflected"):
+            if entry is None:
                 return None
             if (ts - float(entry["sent_monotonic"])) > self._ttl:
                 self._pending.pop(rid, None)
                 return None
             entry["followups"].append(
                 {
-                    "sender": "我(本人介入)" if is_owner_intervention else str(sender or "群友")[:32],
+                    "sender": "我(本人介入/点评)" if is_owner_intervention else str(sender or "群友")[:32],
                     "text": msg[:200],
                     "is_owner_intervention": bool(is_owner_intervention),
                 }
             )
-            suspect_hit = bool(_SUSPECT_FEEDBACK_RE.search(msg))
-            enough_samples = len(entry["followups"]) >= 3
-            if not (is_owner_intervention or suspect_hit or enough_samples):
-                return None
-            entry["reflected"] = True
+            if is_owner_intervention:
+                if entry.get("owner_reflected"):
+                    return None
+                entry["owner_reflected"] = True
+                trigger = "owner_critique"
+            else:
+                if entry.get("peer_reflected"):
+                    return None
+                suspect_hit = bool(_SUSPECT_FEEDBACK_RE.search(msg))
+                peer_count = sum(1 for item in entry["followups"] if not item.get("is_owner_intervention"))
+                enough_samples = peer_count >= 3
+                if not (suspect_hit or enough_samples):
+                    return None
+                entry["peer_reflected"] = True
+                trigger = "suspect_ai_feedback" if suspect_hit else "followup_batch"
             return {
                 "room_id": entry["room_id"],
                 "room_name": entry["room_name"],
@@ -300,11 +440,7 @@ class GroupFriendEvolutionTracker:
                 "context_before": list(entry["context_before"]),
                 "followups": list(entry["followups"]),
                 "sent_at": entry["sent_at"],
-                "trigger": (
-                    "owner_intervention"
-                    if is_owner_intervention
-                    else ("suspect_ai_feedback" if suspect_hit else "followup_batch")
-                ),
+                "trigger": trigger,
             }
 
 

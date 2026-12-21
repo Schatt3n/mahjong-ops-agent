@@ -144,11 +144,22 @@ def _group_evolution_state_path(runtime: Any) -> Path:
     return _owner_voice_local_dir(runtime) / "group-evolution-state.json"
 
 
+def _owner_interest_samples_path(runtime: Any) -> Path:
+    """解析老板群聊主动发言采样 JSONL 路径（本机私有，不入 Git）。"""
+    return _owner_voice_local_dir(runtime) / "owner-interest-samples.jsonl"
+
+
+def _owner_interest_topics_path(runtime: Any) -> Path:
+    """解析自动提炼的老板兴趣话题 JSON 路径（本机私有，不入 Git）。"""
+    return _owner_voice_local_dir(runtime) / "owner-interest-topics.json"
+
+
 from mahjong_agent_runtime.domains.group_friend_evolution import (  # noqa: E402
     GroupFriendEvolutionTracker,
     get_group_room_role,
     load_distilled_evolution_lessons,
     load_owner_interest_hints,
+    record_owner_group_speech_and_maybe_summarize,
     run_sidecar_group_reflection,
 )
 from mahjong_agent_runtime.domains.group_vibe_banter import (  # noqa: E402
@@ -4989,6 +5000,51 @@ def _dispatch_group_evolution_reflection(
     threading.Thread(target=_worker, name="group-evolution-sidecar", daemon=True).start()
 
 
+def _dispatch_owner_interest_harvest(
+    *,
+    runtime: AgentRuntime,
+    room_id: str,
+    room_name: str,
+    conversation_id: str,
+    text: str,
+    source_message_id: str,
+    trace_id: str,
+) -> None:
+    """异步记录老板在朋友群的主动发言/回复，攒够阈值后自动提炼兴趣话题，绝不阻塞主链路。"""
+    room_role_cfg = get_group_room_role(_group_room_roles_path(runtime), room_id)
+    if room_role_cfg.get("role") != "friends_casual":
+        return
+    clean_text = str(text or "").strip()
+    if len(clean_text) < 4:
+        return
+    ctx_before = _recent_public_group_messages_for_banter(
+        runtime=runtime,
+        room_id=room_id,
+        conversation_id=conversation_id,
+        current_source_message_id=source_message_id,
+        limit=4,
+    )
+    samples_path = _owner_interest_samples_path(runtime)
+    topics_path = _owner_interest_topics_path(runtime)
+    resolved_room_name = room_name or str(room_role_cfg.get("room_name") or "")
+
+    def _worker() -> None:
+        with llm_conversation_scope(f"owner-interest:{room_id}"):
+            record_owner_group_speech_and_maybe_summarize(
+                room_id=room_id,
+                room_name=resolved_room_name,
+                text=clean_text,
+                context_before=ctx_before,
+                samples_jsonl_path=samples_path,
+                topics_path=topics_path,
+                llm_client=runtime.llm_client,
+                trace_recorder=runtime.trace_recorder,
+                trace_id=trace_id,
+            )
+
+    threading.Thread(target=_worker, name="owner-interest-sidecar", daemon=True).start()
+
+
 def _reviewed_group_vibe_banter_reply(
     payload: dict,
     message: UserMessage,
@@ -5062,7 +5118,10 @@ def _reviewed_group_vibe_banter_reply(
         else ""
     )
     owner_persona_hints = (
-        load_owner_interest_hints(_owner_voice_local_dir(runtime) / "owner-replies-v1.json")
+        load_owner_interest_hints(
+            _owner_voice_local_dir(runtime) / "owner-replies-v1.json",
+            dynamic_topics_path=_owner_interest_topics_path(runtime),
+        )
         if is_friends_group
         else []
     )
@@ -5463,6 +5522,15 @@ def record_agent_wechat_self_message(runtime: AgentRuntime, payload: dict, *, tr
                 sender="我",
                 text=str(room_text).strip(),
                 is_owner_intervention=True,
+                trace_id=trace_id,
+            )
+            _dispatch_owner_interest_harvest(
+                runtime=runtime,
+                room_id=thread_id,
+                room_name=_wechaty_room_identity(payload)[1],
+                conversation_id=room_conv,
+                text=str(room_text).strip(),
+                source_message_id=str(source_id),
                 trace_id=trace_id,
             )
         audit["reason"] = "group_owner_reply_observed"

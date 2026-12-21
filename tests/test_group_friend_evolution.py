@@ -11,7 +11,9 @@ from mahjong_agent_runtime.domains.group_friend_evolution import (
     GroupFriendEvolutionTracker,
     get_group_room_role,
     load_distilled_evolution_lessons,
+    load_owner_dynamic_interests,
     load_owner_interest_hints,
+    record_owner_group_speech_and_maybe_summarize,
     run_sidecar_group_reflection,
 )
 
@@ -136,6 +138,79 @@ class GroupFriendEvolutionTests(unittest.TestCase):
             distilled = load_distilled_evolution_lessons(state_path)
             self.assertEqual(len(distilled), 1)
             self.assertIn("没看清前文图片", distilled[0])
+
+    def test_owner_critique_still_triggers_reflection_after_peer_feedback(self) -> None:
+        """群友已触发过一次复盘后，老板随后亲自在群里点评仍应独立触发高权重 owner_critique 复盘。"""
+        tracker = GroupFriendEvolutionTracker(observation_ttl_seconds=900.0)
+        tracker.record_agent_group_reply(
+            room_id="53058355206@chatroom",
+            room_name="珂颜乐色2.0",
+            reply_text="谁绑他了，他自己赖着不走[抠鼻]",
+            context_messages=[{"sender": "罗睿", "text": "哪个喊你把杰哥绑起的？"}],
+            now_monotonic=100.0,
+        )
+        peer_snap = tracker.collect_reflection_snapshot(
+            room_id="53058355206@chatroom",
+            sender="罗睿",
+            text="你是假人吧，自己不认识自己",
+            is_owner_intervention=False,
+            now_monotonic=120.0,
+        )
+        self.assertIsNotNone(peer_snap)
+        self.assertEqual(peer_snap["trigger"], "suspect_ai_feedback")
+
+        # 老板 3 分钟后在群里点评，依然能够独立触发一次 owner_critique 复盘。
+        owner_snap = tracker.collect_reflection_snapshot(
+            room_id="53058355206@chatroom",
+            sender="我",
+            text="笑死，AI没意识到自己真名叫王杰",
+            is_owner_intervention=True,
+            now_monotonic=300.0,
+        )
+        self.assertIsNotNone(owner_snap)
+        self.assertEqual(owner_snap["trigger"], "owner_critique")
+        self.assertEqual(len(owner_snap["followups"]), 2)
+        self.assertTrue(owner_snap["followups"][-1]["is_owner_intervention"])
+
+    def test_owner_group_speech_harvests_and_merges_dynamic_interests(self) -> None:
+        """老板在朋友群主动发言攒够 4 条后自动提炼兴趣话题，并自动并入 owner_persona_hints。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            samples_path = Path(tmp) / "owner-interest-samples.jsonl"
+            topics_path = Path(tmp) / "owner-interest-topics.json"
+            overlay_path = Path(tmp) / "owner-replies-v1.json"
+            overlay_path.write_text(
+                json.dumps(
+                    {"persona_dimensions": [{"trait": "本人身份与称呼", "guidance": "我叫王杰，常被叫杰哥。"}]},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            stub = _StubEvolutionLLM(
+                [{"topics": ["量化交易与尾盘量能", "AI Agent 与群聊拟真", "大厂职场与八卦"]}]
+            )
+            speeches = [
+                "早上我就说今天量能不对劲",
+                "这波量化抢筹太狠了，散户根本追不上",
+                "我在给我的微信Agent加群聊自进化功能",
+                "阿里P6现在卷得也太离谱了吧",
+            ]
+            topics: list[str] = []
+            for idx, text in enumerate(speeches):
+                topics = record_owner_group_speech_and_maybe_summarize(
+                    room_id="51595357390@chatroom",
+                    room_name="天才交易员",
+                    text=text,
+                    context_before=[{"sender": "群友", "text": f"前文{idx}"}],
+                    samples_jsonl_path=samples_path,
+                    topics_path=topics_path,
+                    llm_client=stub,
+                    trace_id=f"t-{idx}",
+                )
+            self.assertEqual(len(stub.calls), 1)
+            self.assertEqual(topics, ["量化交易与尾盘量能", "AI Agent 与群聊拟真", "大厂职场与八卦"])
+            self.assertEqual(load_owner_dynamic_interests(topics_path), topics)
+            merged = load_owner_interest_hints(overlay_path, dynamic_topics_path=topics_path)
+            self.assertTrue(any("量化交易与尾盘量能" in item for item in merged))
 
 
 if __name__ == "__main__":
