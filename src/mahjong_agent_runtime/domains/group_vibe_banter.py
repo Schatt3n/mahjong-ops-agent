@@ -91,6 +91,8 @@ def evaluate_group_vibe_banter(
     room_id: str,
     current_text: str,
     recent_public_messages: list[dict[str, str]],
+    room_name: str = "",
+    current_sender: str = "",
     board_summary: str = "",
     cooldown: GroupVibeCooldownTracker | None = None,
     sticker_candidates: list[dict[str, Any]] | None = None,
@@ -109,15 +111,17 @@ def evaluate_group_vibe_banter(
     prompt_text = GROUP_VIBE_PROMPT_PATH.read_text(encoding="utf-8")
     candidates = [item for item in (sticker_candidates or []) if isinstance(item, dict)]
     payload = {
+        **({"room_name": str(room_name).strip()[:60]} if str(room_name or "").strip() else {}),
         "board_summary": str(board_summary or "").strip()[:400],
         "recent_public_messages": [
             {
-                "sender": str(item.get("sender") or "群友")[:24],
+                "sender": str(item.get("sender") or "群友")[:32],
                 "text": str(item.get("text") or "").strip()[:160],
             }
-            for item in recent_public_messages[-8:]
+            for item in recent_public_messages[-10:]
             if str(item.get("text") or "").strip()
         ],
+        **({"current_sender": str(current_sender).strip()[:32]} if str(current_sender or "").strip() else {}),
         "current_message": str(current_text).strip()[:200],
         **({"sticker_candidates": candidates} if candidates else {}),
         **({"banter_mode": "sichuan_roast_enabled", "banter_mode_hint": banter_mode_hint} if banter_mode_hint else {}),

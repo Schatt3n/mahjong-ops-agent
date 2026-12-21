@@ -189,6 +189,80 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
         self.assertEqual(parse_owner_outreach_approval("发 1, 3"), ("send_selected", [1, 3]))
         self.assertEqual(parse_owner_outreach_approval("算了"), ("cancel", []))
 
+    def test_group_vibe_banter_receives_room_name_and_distinguished_senders(self) -> None:
+        """验证群聊暖场向模型传入群名、当前发言人及带发言人区分的近期公开群消息。"""
+        captured: list[dict] = []
+
+        class _CapturingLLM:
+            def complete(self, messages, *, trace_id: str, timeout_seconds: float) -> str:
+                del trace_id, timeout_seconds
+                captured.append(json.loads(messages[1]["content"]))
+                return json.dumps(
+                    {
+                        "should_reply": False,
+                        "reasoning_summary": "群友两人互相问答，不插嘴",
+                        "reply_to_user": "",
+                    },
+                    ensure_ascii=False,
+                )
+
+        res = evaluate_group_vibe_banter(
+            llm_client=_CapturingLLM(),
+            room_id="53058355206@chatroom",
+            room_name="珂颜乐色2.0",
+            current_sender="21D海工-罗睿-资阳",
+            current_text="你是啥子手机？",
+            recent_public_messages=[
+                {"sender": "律", "text": "罗总你那点赞机器人发一哈安"},
+            ],
+        )
+        self.assertFalse(res["should_reply"])
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["room_name"], "珂颜乐色2.0")
+        self.assertEqual(captured[0]["current_sender"], "21D海工-罗睿-资阳")
+        self.assertEqual(
+            captured[0]["recent_public_messages"],
+            [{"sender": "律", "text": "罗总你那点赞机器人发一哈安"}],
+        )
+
+    def test_recent_public_group_messages_reads_channel_observations(self) -> None:
+        """验证 recent_turns 为空时，暖场上下文从 channel_observations 按正序提取可区分群友发言。"""
+        from types import SimpleNamespace
+        from scripts.agent_runtime_app import _recent_public_group_messages_for_banter
+
+        store = InMemoryAgentStore()
+        store.upsert_channel_observation(
+            {
+                "channel": "agent-wechat",
+                "source_message_id": "m1",
+                "room_id": "room-friends@chatroom",
+                "sender_id": "wxid_liu",
+                "sender_name": "律",
+                "message_text": "罗总你那点赞机器人发一哈安",
+                "self_message": False,
+                "received_at": "2026-12-21T17:47:37+08:00",
+            }
+        )
+        store.upsert_channel_observation(
+            {
+                "channel": "agent-wechat",
+                "source_message_id": "m2",
+                "room_id": "room-friends@chatroom",
+                "sender_id": "wxid_luo",
+                "sender_name": "群成员",
+                "message_text": "你是啥子手机？",
+                "self_message": False,
+                "received_at": "2026-12-21T17:49:32+08:00",
+            }
+        )
+        history = _recent_public_group_messages_for_banter(
+            runtime=SimpleNamespace(store=store),
+            room_id="room-friends@chatroom",
+            conversation_id="wechaty:room:room-friends@chatroom",
+            current_source_message_id="m2",
+        )
+        self.assertEqual(history, [{"sender": "律", "text": "罗总你那点赞机器人发一哈安"}])
+
 
 if __name__ == "__main__":
     unittest.main()

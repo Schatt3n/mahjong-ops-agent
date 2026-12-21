@@ -4653,6 +4653,81 @@ def reviewed_agent_wechat_group_reply(message: UserMessage, *, runtime: AgentRun
     return text
 
 
+def _group_public_sender_label(
+    *,
+    sender_name: str,
+    sender_id: str,
+    self_message: bool = False,
+    raw_payload: dict | None = None,
+) -> str:
+    """为群聊公开上下文生成稳定且可区分不同群友的发言人标签，严禁泄露私聊备注以外的敏感信息。"""
+    if self_message:
+        return "我"
+    cleaned_name = str(sender_name or "").strip()
+    if cleaned_name and cleaned_name not in {"群成员", "群友"}:
+        return cleaned_name[:32]
+    if isinstance(raw_payload, dict):
+        talker = raw_payload.get("talker")
+        if isinstance(talker, dict):
+            talker_payload = talker.get("payload") if isinstance(talker.get("payload"), dict) else {}
+            for candidate in (
+                talker.get("name"),
+                talker.get("alias"),
+                talker_payload.get("displayName"),
+                talker_payload.get("nickname"),
+            ):
+                label = str(candidate or "").strip()
+                if label and label not in {"群成员", "群友"}:
+                    return label[:32]
+    sid = str(sender_id or "").strip()
+    if sid:
+        return f"群友({sid[-4:]})"
+    return "群友"
+
+
+def _recent_public_group_messages_for_banter(
+    *,
+    runtime: AgentRuntime,
+    room_id: str,
+    conversation_id: str,
+    current_source_message_id: str = "",
+    limit: int = 10,
+) -> list[dict[str, str]]:
+    """按时间正序提取本群近期公开消息（含可区分的发言人标签），避免群聊暖场丢失上下文而乱插嘴。"""
+    list_obs = getattr(runtime.store, "list_channel_observations", None)
+    if callable(list_obs):
+        rows = list_obs(room_id=room_id, limit=max(limit * 3, 20))
+        collected: list[dict[str, str]] = []
+        for row in reversed(rows):
+            if not isinstance(row, dict):
+                continue
+            src_id = str(row.get("source_message_id") or "").strip()
+            if current_source_message_id and src_id == current_source_message_id:
+                continue
+            text = str(row.get("message_text") or "").strip()
+            if not text:
+                continue
+            obs_payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+            raw_payload = obs_payload.get("raw_payload") if isinstance(obs_payload.get("raw_payload"), dict) else None
+            sender = _group_public_sender_label(
+                sender_name=str(row.get("sender_name") or ""),
+                sender_id=str(row.get("sender_id") or ""),
+                self_message=bool(row.get("self_message")),
+                raw_payload=raw_payload,
+            )
+            collected.append({"sender": sender, "text": text})
+        if collected:
+            return collected[-limit:]
+    fallback: list[dict[str, str]] = []
+    for turn in runtime.store.recent_turns(conversation_id, limit=limit):
+        content = str(getattr(turn, "content", "") or "").strip()
+        if not content:
+            continue
+        sender = "我" if turn.role == ConversationRole.ASSISTANT else "群友"
+        fallback.append({"sender": sender, "text": content})
+    return fallback
+
+
 def _reviewed_group_vibe_banter_reply(
     payload: dict,
     message: UserMessage,
@@ -4667,13 +4742,20 @@ def _reviewed_group_vibe_banter_reply(
     GROUP_VIBE_COOLDOWN.record_group_message(room_id)
     if not GROUP_VIBE_COOLDOWN.can_banter(room_id):
         return "", ""
-    recent_public: list[dict[str, str]] = []
-    for turn in runtime.store.recent_turns(message.conversation_id, limit=10):
-        content = str(getattr(turn, "content", "") or "").strip()
-        if not content:
-            continue
-        sender = "店长" if turn.role == ConversationRole.ASSISTANT else "群友"
-        recent_public.append({"sender": sender, "text": content})
+    room_name = _wechaty_room_identity(payload)[1]
+    current_sender = _group_public_sender_label(
+        sender_name=str(message.sender_name or payload.get("sender_name") or ""),
+        sender_id=str(message.sender_id or payload.get("sender_id") or ""),
+        self_message=False,
+        raw_payload=payload,
+    )
+    recent_public = _recent_public_group_messages_for_banter(
+        runtime=runtime,
+        room_id=room_id,
+        conversation_id=message.conversation_id,
+        current_source_message_id=str(payload.get("source_message_id") or message.message_id or ""),
+        limit=10,
+    )
     board_state = runtime.store.get_group_board_state(room_id) if hasattr(runtime.store, "get_group_board_state") else None
     board_summary = str(getattr(board_state, "rendered_text", "") or "")
     sticker_candidates: list[dict[str, Any]] = []
@@ -4695,6 +4777,8 @@ def _reviewed_group_vibe_banter_reply(
             outcome = evaluate_group_vibe_banter(
                 llm_client=runtime.llm_client,
                 room_id=room_id,
+                room_name=room_name,
+                current_sender=current_sender,
                 current_text=message.text,
                 recent_public_messages=recent_public,
                 board_summary=board_summary,
