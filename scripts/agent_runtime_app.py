@@ -1444,7 +1444,32 @@ def deliver_queued_channel_reply(runtime: AgentRuntime, observation: dict) -> No
                 str(scoped_payload.get("room_id") or "").strip()
                 if isinstance(scoped_payload, dict)
                 else ""
-            )
+            ) or str(observation.get("room_id") or "").strip()
+            reply_text = str(
+                receipt.get("text")
+                or (scoped_payload.get("text") if isinstance(scoped_payload, dict) else "")
+                or ""
+            ).strip()
+            reply_msg_id = str(receipt.get("message_id") or "").strip()
+            if group_room_id and reply_text and hasattr(runtime.store, "upsert_channel_observation"):
+                # 把 Agent 实际外发成功的群回复写入公开观测流，避免后续上下文断档。
+                runtime.store.upsert_channel_observation({
+                    "channel": str(observation.get("channel") or "agent-wechat"),
+                    "source_message_id": f"agent_group_reply:{reply_msg_id or trace_id}",
+                    "conversation_id": conversation_id,
+                    "room_id": group_room_id,
+                    "room_topic": str(observation.get("room_topic") or ""),
+                    "sender_id": "agent_self",
+                    "sender_name": "我",
+                    "message_text": reply_text,
+                    "message_type": "7",
+                    "is_room": True,
+                    "self_message": True,
+                    "route_status": "sent",
+                    "route_mode": "agent_reply",
+                    "route_reason": "group_agent_reply_sent",
+                    "received_at": now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                })
             if group_sticker and group_room_id:
                 _deliver_casual_sticker_if_selected(
                     runtime,
@@ -4825,6 +4850,52 @@ def _recent_public_group_messages_for_banter(
     return fallback
 
 
+def _parse_observation_timestamp(raw_ts: str, *, tz: Any) -> datetime | None:
+    """解析观测表中的本地时间或 ISO 时间戳，解析失败时返回 None。"""
+    text = str(raw_ts or "").strip()
+    if not text:
+        return None
+    normalized = text.replace(" ", "T", 1) if "T" not in text else text
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=tz)
+
+
+def _owner_recently_spoke_in_group(
+    *,
+    runtime: AgentRuntime,
+    room_id: str,
+    window_seconds: float = 300.0,
+    current_time: datetime | None = None,
+) -> bool:
+    """检查老板本人是否在近期（默认 5 分钟内）亲自在该群发言，若是则群聊暖场主动退场避让。"""
+    if window_seconds <= 0:
+        return False
+    list_obs = getattr(runtime.store, "list_channel_observations", None)
+    if not callable(list_obs):
+        return False
+    ref_now = current_time if current_time is not None else now()
+    for row in list_obs(room_id=room_id, limit=20):
+        if not isinstance(row, dict):
+            continue
+        if not bool(row.get("self_message")):
+            continue
+        if str(row.get("route_reason") or "").strip() != "group_owner_reply_observed":
+            continue
+        spoke_at = _parse_observation_timestamp(str(row.get("received_at") or ""), tz=ref_now.tzinfo)
+        if spoke_at is None:
+            continue
+        delta = (ref_now - spoke_at).total_seconds()
+        if -30.0 <= delta < window_seconds:
+            return True
+        return False
+    return False
+
+
 def _reviewed_group_vibe_banter_reply(
     payload: dict,
     message: UserMessage,
@@ -4838,6 +4909,15 @@ def _reviewed_group_vibe_banter_reply(
         return "", ""
     GROUP_VIBE_COOLDOWN.record_group_message(room_id)
     if not GROUP_VIBE_COOLDOWN.can_banter(room_id):
+        return "", ""
+    # 老板本人近期亲自在该群发言时（默认 5 分钟内）主动退场避让，不抢话也不触发读图。
+    owner_yield_seconds = float(os.getenv("MAHJONG_GROUP_VIBE_OWNER_YIELD_SECONDS", "300") or "300")
+    if _owner_recently_spoke_in_group(runtime=runtime, room_id=room_id, window_seconds=owner_yield_seconds):
+        runtime.trace_recorder.record(
+            trace_id,
+            "group_vibe_banter_skipped",
+            {"room_id": room_id, "reason": "owner_recently_spoke", "window_seconds": owner_yield_seconds},
+        )
         return "", ""
     # 前置拦截未通过时不触发按需读图，避免无意义视觉调用。
     if not precheck_group_vibe_candidate(message.text)[0]:
@@ -4892,6 +4972,21 @@ def _reviewed_group_vibe_banter_reply(
     except Exception as exc:
         runtime.trace_recorder.record(trace_id, "group_vibe_banter_failed", {"error": str(exc)}, level="WARN")
         return "", ""
+    runtime.trace_recorder.record(
+        trace_id,
+        "group_vibe_banter_evaluated",
+        {
+            "room_id": room_id,
+            "room_name": room_name,
+            "current_sender": current_sender,
+            "current_message": message.text,
+            "recent_public_messages": recent_public,
+            "should_reply": bool(outcome.get("should_reply")),
+            "reason": str(outcome.get("reason") or ""),
+            "reasoning_summary": str(outcome.get("reasoning_summary") or ""),
+            "reply_to_user": str(outcome.get("reply_to_user") or ""),
+        },
+    )
     if not outcome.get("should_reply") or not outcome.get("reply_to_user"):
         return "", ""
     text = str(outcome["reply_to_user"]).strip()

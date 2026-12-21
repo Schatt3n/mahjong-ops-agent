@@ -364,6 +364,85 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
         self.assertIn("营养过剩哥", enriched_1[1]["text"])
         self.assertEqual(enriched_1, enriched_2)
 
+    def test_owner_recently_spoke_yields_group_banter_and_keeps_agent_replies_in_context(self) -> None:
+        """验证老板 5 分钟内亲手发言会触发退场避让，而 Agent 自身群回复既进入上下文又不误触发老板避让。"""
+        from types import SimpleNamespace
+        import scripts.agent_runtime_app as app_mod
+
+        store = InMemoryAgentStore()
+        # 1. Agent 自己在 21:03 发出的群回复写入观测流，应作为「我」进入上下文，但不算老板亲手发言。
+        store.upsert_channel_observation(
+            {
+                "channel": "agent-wechat",
+                "source_message_id": "agent_group_reply:msg-1",
+                "room_id": "room-yield@chatroom",
+                "sender_id": "agent_self",
+                "sender_name": "我",
+                "message_text": "哪个博主，发来看看？",
+                "message_type": "7",
+                "is_room": True,
+                "self_message": True,
+                "route_reason": "group_agent_reply_sent",
+                "received_at": "2026-12-21 21:03:23.000",
+            }
+        )
+        t_2104 = datetime(2026, 12, 21, 21, 4, 0, tzinfo=TZ)
+        self.assertFalse(
+            app_mod._owner_recently_spoke_in_group(
+                runtime=SimpleNamespace(store=store),
+                room_id="room-yield@chatroom",
+                window_seconds=300.0,
+                current_time=t_2104,
+            )
+        )
+
+        # 2. 老板本人在 21:15 亲手发言后，21:17（2 分钟后）必须避让，21:21（6 分钟后）恢复。
+        store.upsert_channel_observation(
+            {
+                "channel": "agent-wechat",
+                "source_message_id": "owner_msg_1",
+                "room_id": "room-yield@chatroom",
+                "sender_id": "wxid_owner",
+                "sender_name": "群成员",
+                "message_text": "没有把图片读进去",
+                "message_type": "7",
+                "is_room": True,
+                "self_message": True,
+                "route_reason": "group_owner_reply_observed",
+                "received_at": "2026-12-21 21:15:57.148",
+            }
+        )
+        self.assertTrue(
+            app_mod._owner_recently_spoke_in_group(
+                runtime=SimpleNamespace(store=store),
+                room_id="room-yield@chatroom",
+                window_seconds=300.0,
+                current_time=datetime(2026, 12, 21, 21, 17, 38, tzinfo=TZ),
+            )
+        )
+        self.assertFalse(
+            app_mod._owner_recently_spoke_in_group(
+                runtime=SimpleNamespace(store=store),
+                room_id="room-yield@chatroom",
+                window_seconds=300.0,
+                current_time=datetime(2026, 12, 21, 21, 21, 38, tzinfo=TZ),
+            )
+        )
+
+        # 3. 老板亲手发言和 Agent 群回复均完整按序进入群公开上下文。
+        history = app_mod._recent_public_group_messages_for_banter(
+            runtime=SimpleNamespace(store=store),
+            room_id="room-yield@chatroom",
+            conversation_id="wechaty:room:room-yield@chatroom",
+        )
+        self.assertEqual(
+            history,
+            [
+                {"sender": "我", "text": "哪个博主，发来看看？"},
+                {"sender": "我", "text": "没有把图片读进去"},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
