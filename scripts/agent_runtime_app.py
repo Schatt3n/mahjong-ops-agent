@@ -1490,7 +1490,7 @@ def deliver_queued_channel_reply(runtime: AgentRuntime, observation: dict) -> No
                     "room_topic": str(observation.get("room_topic") or ""),
                     "sender_id": "agent_self",
                     "sender_name": "我",
-                    "message_text": reply_text,
+                    "text": reply_text,
                     "message_type": "7",
                     "is_room": True,
                     "self_message": True,
@@ -4848,7 +4848,7 @@ def _recent_public_group_messages_for_banter(
                 continue
             obs_payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
             raw_payload = obs_payload.get("raw_payload") if isinstance(obs_payload.get("raw_payload"), dict) else None
-            text = str(row.get("message_text") or "").strip()
+            text = str(row.get("text") or row.get("message_text") or "").strip()
             placeholder, is_image = ("", False)
             if not text:
                 placeholder, is_image = _group_media_placeholder(row, raw_payload)
@@ -5808,6 +5808,25 @@ def route_channel_raw_to_agent(
             }
         # 控制台配置下，公开审查独立交付群回复；未配置的群继续使用既有托管优先级。
         separate_scoped_reply = scoped_allowed and explicit_group_automation
+        room_id_for_role = _wechaty_room_identity(payload)[0]
+        if (
+            group_topic_retry is None
+            and separate_scoped_reply
+            and get_group_room_role(_group_room_roles_path(runtime), room_id_for_role).get("role") == "friends_casual"
+        ):
+            # 普通朋友测试群彻底跳过麻将馆托管语义路由，避免浪费 Token 与触发无关的麻将合同报错。
+            audit.update({"routed_to_agent": False, "reason": "friends_casual_group_processed"})
+            scoped_reply, _ = build_agent_wechat_scoped_group_reply(
+                payload, message, runtime=runtime, trace_id=trace_id,
+            )
+            return {
+                "routed_to_agent": False,
+                "managed_group": True,
+                "audit": audit,
+                "group_result": {"action": "friends_casual", "game_id": None, "reply": "", "detail": {}},
+                "agent_result": None,
+                **({"scoped_group_reply": scoped_reply} if scoped_reply else {}),
+            }
         handler = (get_group_message_handler(runtime, suppress_group_reply=True)
                    if separate_scoped_reply or "auto_reply" in group_rule else get_group_message_handler(runtime))
         if group_topic_retry is None:

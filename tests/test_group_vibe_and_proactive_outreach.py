@@ -443,6 +443,53 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
             ],
         )
 
+    def test_recent_public_group_messages_reads_sqlite_text_field_correctly(self) -> None:
+        """验证真实 SQLiteStore 返回的 text 字段能被群聊公开上下文完整读取（防 message_text 键名错位）。"""
+        import tempfile
+        from types import SimpleNamespace
+        import scripts.agent_runtime_app as app_mod
+        from mahjong_agent_runtime.stores.sqlite import SQLiteAgentStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sqlite_store = SQLiteAgentStore(str(Path(tmp) / "test.sqlite3"))
+            sqlite_store.upsert_channel_observation(
+                {
+                    "channel": "agent-wechat",
+                    "source_message_id": "sql-m1",
+                    "room_id": "53058355206@chatroom",
+                    "sender_id": "wxid_owner",
+                    "sender_name": "群成员",
+                    "text": "@律 说话",
+                    "message_type": "7",
+                    "is_room": True,
+                    "self_message": True,
+                    "route_reason": "group_owner_reply_observed",
+                    "received_at": "2026-12-21 23:57:39.255",
+                }
+            )
+            sqlite_store.upsert_channel_observation(
+                {
+                    "channel": "agent-wechat",
+                    "source_message_id": "sql-m2",
+                    "room_id": "53058355206@chatroom",
+                    "sender_id": "wxid_liu",
+                    "sender_name": "律",
+                    "text": "wsnd",
+                    "message_type": "7",
+                    "is_room": True,
+                    "self_message": False,
+                    "route_reason": "friends_casual_group_processed",
+                    "received_at": "2026-12-21 23:57:48.235",
+                }
+            )
+            history = app_mod._recent_public_group_messages_for_banter(
+                runtime=SimpleNamespace(store=sqlite_store),
+                room_id="53058355206@chatroom",
+                conversation_id="wechaty:room:53058355206@chatroom",
+                current_source_message_id="sql-m2",
+            )
+            self.assertEqual(history, [{"sender": "我", "text": "@律 说话"}])
+
 
 if __name__ == "__main__":
     unittest.main()
