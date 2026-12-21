@@ -945,3 +945,48 @@ test('同一游标连续非临时毒丸错误达上限后转入死信并推进�
   assert.equal(dlq.cursor, '201')
   assert.equal(dlq.attempts, 3)
 })
+
+test('群聊自动回复紧邻上一条时不引用，中间插入新消息隔行后才自动引用', async () => {
+  const dir = tempDir()
+  const groupReplyPolicyPath = path.join(dir, 'group-replies.json')
+  const roomId = '123@chatroom'
+  fs.writeFileSync(groupReplyPolicyPath, JSON.stringify({
+    account_id: 'acc',
+    room_ids: [roomId],
+    enabled_at: '2026-04-01T00:00:00Z',
+  }))
+  const sent = []
+  const { adapter } = makeAdapter({
+    dir,
+    messages: new Map(),
+    configOverrides: { outboundAllowlistPath: 'configured.json', groupReplyPolicyPath },
+    switches: { sendChannelEnabled: true, autoSendReply: true },
+    clientOverrides: {
+      sendText: async (request) => {
+        sent.push(request)
+        return { id: `send-${sent.length}` }
+      },
+    },
+  })
+  const msg1 = incoming('msg-1', { threadId: roomId, serverId: '90071992547409931', createdAt: '2026-04-02T00:00:01Z' })
+  const payload1 = await adapter.buildPayload(msg1)
+  const reply1 = {
+    channel: 'agent-wechat',
+    route_result: { scoped_group_reply: { room_id: roomId, source_message_id: 'msg-1', text: '紧邻裸发' } },
+  }
+  adapter.latestRoomMessageId.set(roomId, 'msg-1')
+  await adapter.maybeSendReply(payload1, reply1)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].quote, null)
+
+  const msg3 = incoming('msg-3', { threadId: roomId, serverId: '90071992547409933', createdAt: '2026-04-02T00:00:05Z' })
+  const payload3 = await adapter.buildPayload(msg3)
+  const reply3 = {
+    channel: 'agent-wechat',
+    route_result: { scoped_group_reply: { room_id: roomId, source_message_id: 'msg-3', text: '隔行引用' } },
+  }
+  adapter.latestRoomMessageId.set(roomId, 'msg-4-newer')
+  await adapter.maybeSendReply(payload3, reply3)
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1].quote, { messageId: 'msg-3', serverId: '90071992547409933' })
+})

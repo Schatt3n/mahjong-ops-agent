@@ -286,6 +286,21 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
                 "type": 3,
             },
         }
+        raw_sticker = {
+            "channel": "agent-wechat",
+            "conversation_id": "wechaty:room:room-img@chatroom",
+            "is_room": True,
+            "message_id": "m_sticker",
+            "source_message_id": "m_sticker",
+            "payload": {
+                "account_id": "acc-1",
+                "threadId": "room-img@chatroom",
+                "id": "m_sticker",
+                "direction": "incoming",
+                "native_type": 47,
+                "type": 47,
+            },
+        }
         store.upsert_channel_observation(
             {
                 "channel": "agent-wechat",
@@ -297,6 +312,7 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
                 "message_text": "",
                 "self_message": False,
                 "received_at": "2026-12-21T21:03:10+08:00",
+                "payload": {"raw_payload": raw_sticker},
             }
         )
         store.upsert_channel_observation(
@@ -334,6 +350,14 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
 
         def _fake_recognize(ref, *, trace_id: str, token: str, allow_group: bool = False) -> dict:
             calls.append({"ref": ref, "allow_group": allow_group})
+            if ref.kind == "sticker":
+                return {
+                    "status": "recognized",
+                    "kind": "sticker",
+                    "source_message_id": ref.message_id,
+                    "description": "柴犬斜眼笑调侃",
+                    "visible_text": "就这？",
+                }
             return {
                 "status": "recognized",
                 "kind": "image",
@@ -359,8 +383,9 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
                 recognize_recent_images=True,
                 trace_id="t-vision-2",
             )
-        self.assertEqual(len(calls), 1)
-        self.assertTrue(calls[0]["allow_group"])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(item["allow_group"] for item in calls))
+        self.assertIn("就这？", enriched_1[0]["text"])
         self.assertIn("营养过剩哥", enriched_1[1]["text"])
         self.assertEqual(enriched_1, enriched_2)
 

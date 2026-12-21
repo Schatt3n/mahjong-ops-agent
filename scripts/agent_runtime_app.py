@@ -4767,19 +4767,21 @@ _GROUP_NON_TEXT_PLACEHOLDERS = {
 
 
 def _group_media_placeholder(row: dict, raw_payload: dict | None) -> tuple[str, bool]:
-    """为群聊中的非文本观测生成可读占位符，并返回其是否为可按需识图的静态图片。"""
+    """为群聊中的非文本观测生成可读占位符，并返回其是否为可按需识图的图片或表情包。"""
     msg_type = str(row.get("message_type") or "").strip()
     native_type = ""
+    app_msg_type = ""
     if isinstance(raw_payload, dict):
         inner = raw_payload.get("payload")
         if isinstance(inner, dict):
             native_type = str(inner.get("native_type") or inner.get("type") or "").strip()
+            app_msg_type = str(inner.get("appMessageType") or "").strip()
     if msg_type == "6" or native_type == "3":
         return "[图片]", True
+    if msg_type == "5" or native_type == "47" or (native_type == "49" and app_msg_type == "8"):
+        return "[表情包]", True
     if msg_type in _GROUP_NON_TEXT_PLACEHOLDERS:
         return _GROUP_NON_TEXT_PLACEHOLDERS[msg_type], False
-    if native_type == "47":
-        return "[表情包]", False
     if native_type == "43":
         return "[视频]", False
     if native_type == "34":
@@ -4791,16 +4793,18 @@ def _describe_group_image_if_needed(
     *,
     source_message_id: str,
     raw_payload: dict | None,
+    placeholder: str,
     trace_id: str,
 ) -> str:
-    """在已通过冷却的群聊暖场评估前，按需识别紧邻的公开群图片并缓存结果，失败时优雅回退为 [图片]。"""
+    """在群聊暖场评估前按需识别紧邻的图片/表情包并缓存结果（表情包底层自带 MD5 永久缓存），失败时优雅回退。"""
+    fallback = placeholder or "[图片]"
     if source_message_id and source_message_id in _GROUP_VISION_SUMMARY_CACHE:
         return _GROUP_VISION_SUMMARY_CACHE[source_message_id]
     if not isinstance(raw_payload, dict) or not env_bool("MAHJONG_AGENT_WECHAT_MEDIA_VISION_ENABLED", True):
-        return "[图片]"
+        return fallback
     visual = observed_wechat_image(raw_payload)
-    if visual is None or not visual.incoming or visual.kind != "image":
-        return "[图片]"
+    if visual is None or not visual.incoming or visual.kind not in {"image", "sticker"}:
+        return fallback
     try:
         result = recognize_wechat_image(
             visual,
@@ -4809,15 +4813,16 @@ def _describe_group_image_if_needed(
             allow_group=True,
         )
     except Exception:
-        return "[图片]"
+        return fallback
     if not isinstance(result, dict) or result.get("status") != "recognized":
-        return "[图片]"
+        return fallback
     desc = str(result.get("description") or "").strip()[:120]
     visible_text = str(result.get("visible_text") or "").strip()[:120]
     parts = [f"画面：{desc}"] if desc else []
     if visible_text:
-        parts.append(f"图上文字：{visible_text}")
-    summary = f"[图片] {'；'.join(parts)}" if parts else "[图片]"
+        parts.append(f"配字：{visible_text}" if visual.kind == "sticker" else f"图上文字：{visible_text}")
+    tag = "[表情包]" if visual.kind == "sticker" else "[图片]"
+    summary = f"{tag} {'；'.join(parts)}" if parts else tag
     if source_message_id:
         if len(_GROUP_VISION_SUMMARY_CACHE) >= _GROUP_VISION_SUMMARY_CACHE_MAX:
             _GROUP_VISION_SUMMARY_CACHE.clear()
@@ -4879,6 +4884,7 @@ def _recent_public_group_messages_for_banter(
                 entry["text"] = _describe_group_image_if_needed(
                     source_message_id=entry["source_message_id"],
                     raw_payload=entry["raw_payload"],
+                    placeholder=entry["text"],
                     trace_id=trace_id,
                 )
                 vision_budget -= 1

@@ -256,6 +256,8 @@ export class AgentWechatAdapter {
       sendChannelEnabled: Boolean(config.sendEnabled),
       autoSendReply: Boolean(config.autoSendReply),
     }
+    // 记录每个群最新观测到的消息 ID，用于群回复“紧邻上一条不引用、隔行被顶上去才引用”。
+    this.latestRoomMessageId = new Map()
     this.fetchImpl = fetchImpl
     this.deferAutomaticReplies = deferAutomaticReplies
     this.delivered = loadDeliveryLedger(config.deliveryLedgerPath)
@@ -470,6 +472,9 @@ export class AgentWechatAdapter {
     }
     const ownerMessage = message.direction === 'outgoing' &&
       isOwnerMessageEvent(event, message.threadId) && !message.recall && Number(message.type) !== SYSTEM_MESSAGE_TYPE
+    if (isChatroomId(message.threadId) && !roomRecall && !message.recall && Number(message.type) !== SYSTEM_MESSAGE_TYPE) {
+      this.latestRoomMessageId.set(message.threadId, String(message.id || messageId))
+    }
     if (
       !roomRecall && !shouldForwardMessage(message, {
         forwardSelfMessages: ownerMessage || this.config.forwardSelfMessages,
@@ -598,7 +603,14 @@ export class AgentWechatAdapter {
       request = await scopedGroupReplyRequest(
         this.account?.id, payload, result, this.config.groupReplyPolicyPath, explicitGroupReply ? rule : null,
       )
-      if (request) scopedGroupReply = { receivedAt: payload.payload.createdAt, legacy: !explicitGroupReply }
+      if (request) {
+        // 紧邻上一条群消息（期间无他人新消息插入）时裸发不引用，避免机器感；隔行被顶上去再引用。
+        const currentSourceId = String(payload?.source_message_id || payload?.message_id || '')
+        if (request.quote && currentSourceId && this.latestRoomMessageId.get(threadId) === currentSourceId) {
+          request = { ...request, quote: null }
+        }
+        scopedGroupReply = { receivedAt: payload.payload.createdAt, legacy: !explicitGroupReply }
+      }
     } else {
       privatePlan = extractPrivateReplyPlan(result)
       if (!privatePlan.text) return null
