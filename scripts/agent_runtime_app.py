@@ -4745,7 +4745,33 @@ def reviewed_agent_wechat_group_reply(message: UserMessage, *, runtime: AgentRun
 
 _CONTACT_DIR_CACHE: dict[str, Any] = {"fetched_at": 0.0, "remarks": {}, "friends": set()}
 _CONTACT_DIR_CACHE_TTL = 300.0
+_GROUP_MEMBER_NICKNAME_CACHE: dict[str, dict[str, Any]] = {}
 CROSS_CHANNEL_CONTEXT = CrossChannelContextTracker()
+
+
+def _lookup_group_member_nicknames(room_id: str) -> dict[str, str]:
+    """按群读取成员的公开群昵称（roomDisplayName，5 分钟缓存），让模型感知群友在群里自设的名片。"""
+    rid = str(room_id or "").strip()
+    if not rid:
+        return {}
+    now_mono = time.monotonic()
+    cached = _GROUP_MEMBER_NICKNAME_CACHE.get(rid)
+    if cached and (now_mono - float(cached.get("fetched_at") or 0.0)) < _CONTACT_DIR_CACHE_TTL:
+        return dict(cached.get("nicknames") or {})
+    nicknames: dict[str, str] = {}
+    try:
+        resp = request_local_json(f"/group-members?room_id={quote(rid, safe='')}", timeout_seconds=3.0)
+        for item in resp.get("members") or []:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("id") or item.get("username") or "").strip()
+            room_nick = str(item.get("roomDisplayName") or "").strip()
+            if uid and room_nick:
+                nicknames[uid] = room_nick[:32]
+    except Exception:
+        return dict(cached.get("nicknames") or {}) if cached else {}
+    _GROUP_MEMBER_NICKNAME_CACHE[rid] = {"fetched_at": now_mono, "nicknames": nicknames}
+    return nicknames
 
 
 def _lookup_contact_directory_cache(
@@ -4803,8 +4829,9 @@ def _group_public_sender_label(
     self_message: bool = False,
     raw_payload: dict | None = None,
     internal_remark_map: dict[str, str] | None = None,
+    room_nickname_map: dict[str, str] | None = None,
 ) -> str:
-    """为群聊上下文生成稳定且可区分不同群友的发言人标签；提供备注映射时附加内部备注供模型认人。"""
+    """为群聊上下文生成稳定且可区分的发言人标签；支持附带群友公开群昵称与朋友群内部备注。"""
     if self_message:
         return "我"
     base_label = ""
@@ -4827,12 +4854,20 @@ def _group_public_sender_label(
                     break
     sid = str(sender_id or "").strip()
     remark = str((internal_remark_map or {}).get(sid) or "").strip() if sid else ""
+    room_nick = str((room_nickname_map or {}).get(sid) or "").strip() if sid else ""
+    extras: list[str] = []
+    if base_label and base_label != remark and base_label not in remark:
+        extras.append(base_label)
+    if room_nick and room_nick != remark and room_nick != base_label:
+        extras.append(f"群昵称:{room_nick}")
     if remark:
-        if base_label and base_label != remark and base_label not in remark:
-            return f"{remark}({base_label})"[:48]
-        return remark[:48]
+        return f"{remark}({' / '.join(extras)})"[:64] if extras else remark[:48]
     if base_label:
+        if room_nick and room_nick != base_label:
+            return f"{base_label}(群昵称:{room_nick})"[:64]
         return base_label
+    if room_nick:
+        return room_nick[:48]
     if sid:
         return f"群友({sid[-4:]})"
     return "群友"
@@ -4922,6 +4957,7 @@ def _recent_public_group_messages_for_banter(
     limit: int = 10,
     recognize_recent_images: bool = False,
     internal_remark_map: dict[str, str] | None = None,
+    room_nickname_map: dict[str, str] | None = None,
     trace_id: str = "group-vibe-banter",
 ) -> list[dict[str, str]]:
     """按时间正序提取本群近期公开消息（含发言人与非文本占位），并可对紧邻图片按需识图。"""
@@ -4949,6 +4985,7 @@ def _recent_public_group_messages_for_banter(
                 self_message=bool(row.get("self_message")),
                 raw_payload=raw_payload,
                 internal_remark_map=internal_remark_map,
+                room_nickname_map=room_nickname_map,
             )
             candidates.append({
                 "sender": sender,
@@ -5335,12 +5372,14 @@ def _reviewed_group_vibe_banter_reply(
     remark_map: dict[str, str] = {}
     if is_friends_group:
         remark_map, _ = _lookup_contact_directory_cache(runtime)
+    room_nickname_map = _lookup_group_member_nicknames(room_id)
     current_sender = _group_public_sender_label(
         sender_name=str(message.sender_name or payload.get("sender_name") or ""),
         sender_id=str(message.sender_id or payload.get("sender_id") or ""),
         self_message=False,
         raw_payload=payload,
         internal_remark_map=remark_map if is_friends_group else None,
+        room_nickname_map=room_nickname_map,
     )
     recent_public = _recent_public_group_messages_for_banter(
         runtime=runtime,
@@ -5350,6 +5389,7 @@ def _reviewed_group_vibe_banter_reply(
         limit=10,
         recognize_recent_images=True,
         internal_remark_map=remark_map if is_friends_group else None,
+        room_nickname_map=room_nickname_map,
         trace_id=trace_id,
     )
     dm_private_context = (
@@ -6448,7 +6488,7 @@ def open_local_control_request(path: str, *, payload: dict | None = None, timeou
         "/deliver-ingress-reply", "/typing", "/contacts/refresh", "/contact-policy", "/contact-policy/refresh",
         "/permission-roster", "/group-permission", "/console-conversations", "/console-conversation",
         "/send-image", "/send-sticker", "/stickers", "/stickers/preview", FRIEND_REQUESTS_PATH,
-        "/moments", "/moments/detail", "/moments/like", "/moments/unlike",
+        "/moments", "/moments/detail", "/moments/like", "/moments/unlike", "/group-members",
     ):
         outbound_token = runtime_api_token()
     if outbound_token:

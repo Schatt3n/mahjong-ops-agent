@@ -116,6 +116,14 @@ class CrossChannelContextTests(unittest.TestCase):
         )
         self.assertEqual(label, "刘峻甫-21M-高分子-宜宾(律)")
 
+        label_with_room_nick = app_mod._group_public_sender_label(
+            sender_name="Eric",
+            sender_id="wxid_eric",
+            internal_remark_map={"wxid_eric": "21D海工-罗睿-资阳"},
+            room_nickname_map={"wxid_eric": "哥哥姐姐们照顾哈弟弟"},
+        )
+        self.assertEqual(label_with_room_nick, "21D海工-罗睿-资阳(Eric / 群昵称:哥哥姐姐们照顾哈弟弟)")
+
         # 非好友群友触发转私聊时必须跳过，不记录交接也不发送。
         store = InMemoryAgentStore()
         traces: list[tuple[str, dict]] = []

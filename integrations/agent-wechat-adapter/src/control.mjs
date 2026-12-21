@@ -797,6 +797,40 @@ export async function startControlServer({ config, client, directory, switches, 
         return
       }
 
+      if (pathname === '/group-members' && request.method === 'GET') {
+        const token = config.controlToken || config.agentToken
+        if (!token || !tokenMatches(requestToken(request), token)) {
+          sendJson(response, 401, { ok: false, error: 'unauthorized' })
+          return
+        }
+        const query = new URL(request.url, 'http://127.0.0.1').searchParams
+        const roomId = String(query.get('room_id') || '').trim()
+        if (!isChatroomId(roomId)) throw new HttpError(400, 'invalid room_id')
+        const members = []
+        let cursor = null
+        for (let pageIdx = 0; pageIdx < 5; pageIdx += 1) {
+          const page = await client.listGroupMembers(roomId, cursor)
+          const items = Array.isArray(page?.items) ? page.items : []
+          for (const item of items) {
+            if (!item || typeof item !== 'object') continue
+            const id = String(item.id || item.username || '').trim()
+            if (!id) continue
+            members.push({
+              id,
+              username: String(item.username || id),
+              nickname: typeof item.nickname === 'string' ? item.nickname : '',
+              roomDisplayName: typeof item.roomDisplayName === 'string' ? item.roomDisplayName : '',
+              displayName: typeof item.displayName === 'string' ? item.displayName : '',
+            })
+          }
+          const next = typeof page?.nextCursor === 'string' ? page.nextCursor : (typeof page?.next === 'string' ? page.next : '')
+          if (!next || next === cursor || members.length >= 150) break
+          cursor = next
+        }
+        sendJson(response, 200, { ok: true, room_id: roomId, members })
+        return
+      }
+
       if (pathname === '/resolve' && request.method === 'GET') {
         const url = new URL(request.url || '/', 'http://127.0.0.1')
         const query = url.searchParams.get('query') || ''
