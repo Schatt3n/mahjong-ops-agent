@@ -159,6 +159,7 @@ from mahjong_agent_runtime.domains.group_friend_evolution import (  # noqa: E402
     get_group_room_role,
     load_distilled_evolution_lessons,
     load_owner_interest_hints,
+    load_room_member_aliases,
     record_owner_group_speech_and_maybe_summarize,
     run_sidecar_group_reflection,
 )
@@ -5080,8 +5081,9 @@ def _reviewed_group_vibe_banter_reply(
             {"room_id": room_id, "reason": "owner_recently_spoke", "window_seconds": owner_yield_seconds},
         )
         return "", ""
-    # 前置拦截未通过时不触发按需读图，避免无意义视觉调用。
-    if not precheck_group_vibe_candidate(message.text)[0]:
+    # 前置拦截未通过时不触发按需读图，避免无意义视觉调用；普通朋友群不设最小字数限制，单字/双字也能结合上下文评估。
+    min_text_length = 1 if is_friends_group else 3
+    if not precheck_group_vibe_candidate(message.text, min_length=min_text_length)[0]:
         return "", ""
     room_name = _wechaty_room_identity(payload)[1] or str(role_cfg.get("room_name") or "")
     current_sender = _group_public_sender_label(
@@ -5130,6 +5132,11 @@ def _reviewed_group_vibe_banter_reply(
         if role_cfg.get("evolution_enabled")
         else []
     )
+    room_member_hints = (
+        load_room_member_aliases(_group_evolution_state_path(runtime), room_id)
+        if role_cfg.get("evolution_enabled")
+        else []
+    )
     try:
         with llm_conversation_scope(f"group-vibe:{room_id}"):
             outcome = evaluate_group_vibe_banter(
@@ -5146,6 +5153,8 @@ def _reviewed_group_vibe_banter_reply(
                 banter_mode_hint=banter_hint,
                 owner_persona_hints=owner_persona_hints,
                 evolution_lessons=evolution_lessons,
+                room_member_hints=room_member_hints,
+                min_text_length=min_text_length,
                 trace_id=trace_id,
             )
     except Exception as exc:

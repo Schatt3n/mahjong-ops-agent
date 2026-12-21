@@ -71,10 +71,10 @@ class GroupVibeCooldownTracker:
             self._messages_since_sent[rid] = 0
 
 
-def precheck_group_vibe_candidate(text: str) -> tuple[bool, str]:
+def precheck_group_vibe_candidate(text: str, *, min_length: int = 3) -> tuple[bool, str]:
     """确定性前置过滤：点名他人、要收款码、撤回或极短无意义文本直接静默跳过。"""
     raw = str(text or "").strip()
-    if len(raw) < 3:
+    if len(raw) < max(1, int(min_length)):
         return False, "too_short"
     if _RECALL_OR_SYSTEM_RE.match(raw):
         return False, "recalled_or_system"
@@ -100,10 +100,12 @@ def evaluate_group_vibe_banter(
     banter_mode_hint: str = "",
     owner_persona_hints: list[str] | None = None,
     evolution_lessons: list[str] | None = None,
+    room_member_hints: list[str] | None = None,
+    min_text_length: int = 3,
     trace_id: str = "group-vibe-banter",
 ) -> dict[str, Any]:
     """评估是否值得在托管群轻松接 1 句活跃气氛；返回 ``{should_reply, reply_to_user, sticker_id, reasoning_summary, reason}``。"""
-    allowed, reason = precheck_group_vibe_candidate(current_text)
+    allowed, reason = precheck_group_vibe_candidate(current_text, min_length=min_text_length)
     if not allowed:
         return {"should_reply": False, "reply_to_user": "", "sticker_id": "", "reasoning_summary": "", "reason": reason}
     if cooldown is not None and not cooldown.can_banter(room_id):
@@ -113,8 +115,9 @@ def evaluate_group_vibe_banter(
 
     prompt_text = GROUP_VIBE_PROMPT_PATH.read_text(encoding="utf-8")
     candidates = [item for item in (sticker_candidates or []) if isinstance(item, dict)]
-    persona_hints = [str(item).strip() for item in (owner_persona_hints or []) if str(item or "").strip()][:6]
+    persona_hints = [str(item).strip() for item in (owner_persona_hints or []) if str(item or "").strip()][:8]
     lessons = [str(item).strip() for item in (evolution_lessons or []) if str(item or "").strip()][:6]
+    member_hints = [str(item).strip() for item in (room_member_hints or []) if str(item or "").strip()][:12]
     payload = {
         **({"room_name": str(room_name).strip()[:60]} if str(room_name or "").strip() else {}),
         **({"room_role": str(room_role).strip()} if str(room_role or "").strip() else {}),
@@ -130,6 +133,7 @@ def evaluate_group_vibe_banter(
         **({"current_sender": str(current_sender).strip()[:32]} if str(current_sender or "").strip() else {}),
         "current_message": str(current_text).strip()[:200],
         **({"owner_persona_hints": persona_hints} if persona_hints else {}),
+        **({"room_member_hints": member_hints} if member_hints else {}),
         **({"evolution_lessons": lessons} if lessons else {}),
         **({"sticker_candidates": candidates} if candidates else {}),
         **({"banter_mode": "sichuan_roast_enabled", "banter_mode_hint": banter_mode_hint} if banter_mode_hint else {}),

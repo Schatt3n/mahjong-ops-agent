@@ -44,9 +44,10 @@ _REFLECT_SYSTEM_PROMPT = (
     "- 群友只是日常互损拿“假人/人机”开玩笑，但回复本身其实很自然 → reaction_type=teasing_joke, exposed_as_ai=false；\n"
     "- 群友自然接梗或本人称赞回复自然精准 → reaction_type=natural_accepted, exposed_as_ai=false。\n\n"
     "只输出 JSON object：\n"
-    '{"exposed_as_ai": false, "reaction_type": "natural_accepted", "why_exposed": "", "avoid_next_time": ""}\n'
+    '{"exposed_as_ai": false, "reaction_type": "natural_accepted", "why_exposed": "", "avoid_next_time": "", "member_alias_facts": []}\n'
     "要求：avoid_next_time 仅在 exposed_as_ai=true 或 reaction_type=awkward_context 时填写，"
-    "必须是 1 条 ≤30 字的通用可复用行为原则，严禁出现具体人名或单句原话。"
+    "必须是 1 条 ≤30 字的通用可复用行为原则，严禁出现具体人名或单句原话；"
+    "若对话中明确指出了本群某位成员的外号/缩写指代（例如某外号对应某群友、不是本人），可将其提炼为简短事实放入 member_alias_facts（每条 ≤30 字），否则返回空数组。"
 )
 
 _INTEREST_SUMMARY_SYSTEM_PROMPT = (
@@ -252,6 +253,51 @@ def load_distilled_evolution_lessons(state_path: Path | None) -> list[str]:
     return [str(item).strip()[:60] for item in lessons if str(item or "").strip()][:_MAX_DISTILLED_LESSONS]
 
 
+def load_room_member_aliases(state_path: Path | None, room_id: str) -> list[str]:
+    """读取指定群沉淀的成员外号/称呼指代事实（按群严格隔离，最多 12 条）。"""
+    rid = str(room_id or "").strip()
+    if not rid or state_path is None or not state_path.is_file():
+        return []
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    mapping = raw.get("room_member_aliases") if isinstance(raw, dict) else None
+    entries = mapping.get(rid) if isinstance(mapping, dict) else None
+    if not isinstance(entries, list):
+        return []
+    return [str(item).strip()[:60] for item in entries if str(item or "").strip()][:12]
+
+
+def _merge_room_member_aliases(state_path: Path, room_id: str, new_facts: list[str]) -> list[str]:
+    """将复盘识别出的本群人物外号指代去重合并写入状态文件，仅影响当前群。"""
+    rid = str(room_id or "").strip()
+    cleaned = [str(item).strip()[:60] for item in (new_facts or []) if str(item or "").strip()]
+    if not rid or not cleaned:
+        return []
+    existing_state: dict[str, Any] = {}
+    if state_path.is_file():
+        try:
+            parsed = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing_state = parsed
+        except (OSError, ValueError):
+            existing_state = {}
+    mapping = existing_state.get("room_member_aliases")
+    if not isinstance(mapping, dict):
+        mapping = {}
+    current = [str(item).strip()[:60] for item in (mapping.get(rid) or []) if str(item or "").strip()]
+    for fact in cleaned:
+        if fact not in current:
+            current.append(fact)
+    mapping[rid] = current[-12:]
+    existing_state.setdefault("version", 1)
+    existing_state["updated_at"] = now().isoformat()
+    existing_state["room_member_aliases"] = mapping
+    _write_evolution_state(state_path, existing_state)
+    return mapping[rid]
+
+
 def _append_lesson_record(lessons_jsonl_path: Path, record: dict[str, Any]) -> None:
     """以 JSONL 追加写入单条旁路复盘证据，便于后续回溯与人工抽检。"""
     lessons_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
@@ -341,15 +387,11 @@ def _maybe_distill_lessons(
                 break
         distilled.reverse()
 
-    _write_evolution_state(
-        state_path,
-        {
-            "version": 1,
-            "updated_at": now().isoformat(),
-            "last_distilled_count": len(actionable),
-            "distilled_lessons": distilled,
-        },
-    )
+    existing_state["version"] = 1
+    existing_state["updated_at"] = now().isoformat()
+    existing_state["last_distilled_count"] = len(actionable)
+    existing_state["distilled_lessons"] = distilled
+    _write_evolution_state(state_path, existing_state)
     return distilled
 
 
@@ -480,6 +522,12 @@ def run_sidecar_group_reflection(
     if not isinstance(parsed, dict):
         return None
 
+    raw_aliases = parsed.get("member_alias_facts")
+    member_alias_facts = (
+        [str(item).strip()[:60] for item in raw_aliases if str(item or "").strip()][:4]
+        if isinstance(raw_aliases, list)
+        else []
+    )
     record = {
         "recorded_at": now().isoformat(),
         "room_id": snapshot.get("room_id", ""),
@@ -491,6 +539,7 @@ def run_sidecar_group_reflection(
         "reaction_type": str(parsed.get("reaction_type") or "unknown").strip(),
         "why_exposed": str(parsed.get("why_exposed") or "").strip()[:200],
         "avoid_next_time": str(parsed.get("avoid_next_time") or "").strip()[:80],
+        "member_alias_facts": member_alias_facts,
     }
     with _LOCK:
         _append_lesson_record(lessons_jsonl_path, record)
@@ -502,6 +551,8 @@ def run_sidecar_group_reflection(
                 state_path=state_path,
                 trace_id=trace_id,
             )
+        if member_alias_facts:
+            _merge_room_member_aliases(state_path, str(record["room_id"]), member_alias_facts)
     if trace_recorder is not None:
         trace_recorder.record(
             trace_id,

@@ -13,9 +13,11 @@ from mahjong_agent_runtime.domains.group_friend_evolution import (
     load_distilled_evolution_lessons,
     load_owner_dynamic_interests,
     load_owner_interest_hints,
+    load_room_member_aliases,
     record_owner_group_speech_and_maybe_summarize,
     run_sidecar_group_reflection,
 )
+from mahjong_agent_runtime.domains.group_vibe_banter import precheck_group_vibe_candidate
 
 
 class _StubEvolutionLLM:
@@ -211,6 +213,43 @@ class GroupFriendEvolutionTests(unittest.TestCase):
             self.assertEqual(load_owner_dynamic_interests(topics_path), topics)
             merged = load_owner_interest_hints(overlay_path, dynamic_topics_path=topics_path)
             self.assertTrue(any("量化交易与尾盘量能" in item for item in merged))
+
+    def test_room_member_aliases_isolated_per_room_and_single_char_allowed(self) -> None:
+        """验证旁路复盘沉淀的群成员外号事实按群严格隔离，且 min_length=1 允许单字/双字进模型评估。"""
+        self.assertEqual(precheck_group_vibe_candidate("人机", min_length=1), (True, "ok"))
+        self.assertEqual(precheck_group_vibe_candidate("滚", min_length=1), (True, "ok"))
+        self.assertEqual(precheck_group_vibe_candidate("人机", min_length=3), (False, "too_short"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lessons_path = Path(tmp) / "lessons.jsonl"
+            state_path = Path(tmp) / "state.json"
+            stub = _StubEvolutionLLM(
+                [
+                    {
+                        "exposed_as_ai": True,
+                        "reaction_type": "awkward_context",
+                        "why_exposed": "把群友外号认成自己",
+                        "avoid_next_time": "陌生缩写不确认时别认领为自己",
+                        "member_alias_facts": ["jfgg = 刘峻甫（律），不是我本人"],
+                    }
+                ]
+            )
+            run_sidecar_group_reflection(
+                snapshot={
+                    "room_id": "room-a@chatroom",
+                    "room_name": "测试群A",
+                    "trigger": "owner_critique",
+                    "agent_reply": "睡不着",
+                    "context_before": [{"sender": "Eric", "text": "jfgg怎么还不睡"}],
+                    "followups": [{"sender": "我(本人介入/点评)", "text": "jfgg是指刘峻甫", "is_owner_intervention": True}],
+                },
+                llm_client=stub,
+                lessons_jsonl_path=lessons_path,
+                state_path=state_path,
+                trace_id="test-alias",
+            )
+            self.assertEqual(load_room_member_aliases(state_path, "room-a@chatroom"), ["jfgg = 刘峻甫（律），不是我本人"])
+            self.assertEqual(load_room_member_aliases(state_path, "room-b@chatroom"), [])
 
 
 if __name__ == "__main__":
