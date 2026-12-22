@@ -5328,6 +5328,28 @@ def _dispatch_group_to_dm_handoff(
     return True
 
 
+def _is_stale_group_message_for_banter(
+    payload: dict,
+    *,
+    max_age_seconds: float = 300.0,
+    current_time: datetime | None = None,
+) -> tuple[bool, float]:
+    """检查群消息原始发送时间是否已过时（如 Mac 休眠唤醒/断网重连补读的旧消息），防止挖坟逐条刷屏。"""
+    if max_age_seconds <= 0:
+        return False, 0.0
+    raw = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    native_src = payload.get("native_reply_source") if isinstance(payload.get("native_reply_source"), dict) else {}
+    raw_ts = str(raw.get("createdAt") or native_src.get("created_at") or "").strip()
+    if not raw_ts:
+        return False, 0.0
+    ref_now = current_time if current_time is not None else now()
+    created_at = _parse_observation_timestamp(raw_ts, tz=ref_now.tzinfo)
+    if created_at is None:
+        return False, 0.0
+    age_seconds = (ref_now - created_at).total_seconds()
+    return age_seconds > max_age_seconds, age_seconds
+
+
 def _reviewed_group_vibe_banter_reply(
     payload: dict,
     message: UserMessage,
@@ -5339,6 +5361,21 @@ def _reviewed_group_vibe_banter_reply(
 ) -> tuple[str, str]:
     """在托管群非组局闲聊或普通朋友群中受控评估 1 句活人回复与可选表情包；只用公开群消息并须过公开审查。"""
     if not env_bool("MAHJONG_GROUP_VIBE_BANTER_ENABLED", False):
+        return "", ""
+    # 休眠唤醒或断网重连补读的历史旧消息（默认超过 5 分钟）只落库留上下文，绝不挖坟逐条回复。
+    max_age_seconds = float(os.getenv("MAHJONG_GROUP_VIBE_MAX_MESSAGE_AGE_SECONDS", "300") or "300")
+    is_stale, age_seconds = _is_stale_group_message_for_banter(payload, max_age_seconds=max_age_seconds)
+    if is_stale:
+        runtime.trace_recorder.record(
+            trace_id,
+            "group_vibe_banter_skipped",
+            {
+                "room_id": room_id,
+                "reason": "stale_backlog_message",
+                "age_seconds": round(age_seconds, 1),
+                "max_age_seconds": max_age_seconds,
+            },
+        )
         return "", ""
     role_cfg = room_role_cfg or get_group_room_role(_group_room_roles_path(runtime), room_id)
     room_role = str(role_cfg.get("role") or "mahjong_venue")

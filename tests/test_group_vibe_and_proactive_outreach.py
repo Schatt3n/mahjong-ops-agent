@@ -515,6 +515,19 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
             )
             self.assertEqual(history, [{"sender": "我", "text": "@律 说话"}])
 
+    def test_stale_backlog_group_message_is_skipped_for_banter(self) -> None:
+        """休眠唤醒或重连补读的过期历史群消息（>5 分钟）必须跳过闲聊回复，防止挖坟刷屏。"""
+        import scripts.agent_runtime_app as app_mod
+
+        now_dt = datetime(2026, 12, 22, 10, 0, 0, tzinfo=TZ)
+        stale_payload = {"payload": {"createdAt": "2026-12-22T01:05:00+08:00"}}
+        fresh_payload = {"payload": {"createdAt": "2026-12-22T09:59:30+08:00"}}
+        is_stale, age = app_mod._is_stale_group_message_for_banter(stale_payload, max_age_seconds=300.0, current_time=now_dt)
+        self.assertTrue(is_stale)
+        self.assertGreater(age, 300.0)
+        is_stale_fresh, _ = app_mod._is_stale_group_message_for_banter(fresh_payload, max_age_seconds=300.0, current_time=now_dt)
+        self.assertFalse(is_stale_fresh)
+
 
 if __name__ == "__main__":
     unittest.main()
