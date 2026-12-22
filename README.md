@@ -16,6 +16,29 @@
 
 产品演进方向见 [个人 Agent 协商日常活动：产品构想](docs/personal_agent_product_vision.md)，从麻将组局切入，让个人助理与商家 Agent 按用户意愿和授权协商活动。
 
+## 动态演示
+
+### 1. 七步组局全闭环（真实模型沙盒回放）
+展示真实 `AgentRuntime` + DeepSeek 模型在 1–18 号包间规则下的完整闭环：私聊发起 → 好友池筛选邀约 → 跨私聊协商 → 大群 `371` 看板 → 末席引用认领 → 满员拉 4 人桌群锁房 → 散场自动释房并沉淀画像。
+
+![七步组局全闭环演示](docs/assets/mahjong-ops-demo.gif)
+
+> 2× 超清可暂停视频：[docs/assets/mahjong-ops-demo.mp4](docs/assets/mahjong-ops-demo.mp4)
+
+### 2. 50 人 AI 动态仿真与 Token 消耗实测
+基于真实 50 人跨两日 A2A 仿真归档（`2,060` 次模拟顾客决策含 `916` 次沉默、`1.74 亿` Token、输入占 `95.5%`、店长执行与复核占 `85.4%`），以及程序 26 项全绿但独立裁判以 `0.42%` Token 抓出语义翻车的真实记录。
+
+![50人AI动态仿真与Token消耗演示](docs/assets/mahjong-sim-tokens-demo.gif)
+
+> 2× 超清可暂停视频：[docs/assets/mahjong-sim-tokens-demo.mp4](docs/assets/mahjong-sim-tokens-demo.mp4)
+
+### 3. 麻将馆 AI 老板全景产品蓝图（已实现 + 规划）
+区分当前已落地的私域组局闭环与规划中的扩展能力：打通门店预订与智能门禁/电控系统、朋友圈空桌种草、群聊红包抽奖促活、小红书/抖音同城引流以及远期 Personal Agent A2A。
+
+![麻将馆AI老板全景产品蓝图](docs/assets/mahjong-product-vision-demo.gif)
+
+> 2× 超清可暂停视频：[docs/assets/mahjong-product-vision-demo.mp4](docs/assets/mahjong-product-vision-demo.mp4)
+
 ## 为什么做这个项目
 
 线下棋牌室的组局运营高度依赖老板经验，但真实对话往往不完整、不规范并且持续变化：

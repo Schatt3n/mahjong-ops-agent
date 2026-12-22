@@ -16,6 +16,29 @@ Pluggable channel adapters handle platform protocols, making it easier to add or
 
 The [product vision for personal agents that coordinate everyday activities](docs/personal_agent_product_vision.md) starts with organizing mahjong games. Over time, personal assistants and business agents could coordinate activities according to what users want and authorize.
 
+## Live Demos
+
+### 1. End-to-End 7-Step Game Formation (Real Model Sandbox Replay)
+Real `AgentRuntime` + DeepSeek replay with rooms 1–18: private request → friend-pool invitation → cross-DM negotiation → group `371` board → quoted claim for the final seat → 4-player table group creation & room lock → session completion, room release, and profile consolidation.
+
+![7-Step Game Formation Demo](docs/assets/mahjong-ops-demo.gif)
+
+> 2× Retina pausable video: [docs/assets/mahjong-ops-demo.mp4](docs/assets/mahjong-ops-demo.mp4)
+
+### 2. 50-Agent A2A Dynamic Simulation & Token Flow
+Driven by real 50-persona two-day simulation archives (`2,060` simulated customer decisions including `916` silent waits, `174M` tokens with `95.5%` input and `85.4%` spent on manager execution & reply review), plus a real case where all 26 deterministic checks passed while the independent judge (`0.42%` token share) caught a semantic contradiction.
+
+![50-Agent Simulation & Token Flow Demo](docs/assets/mahjong-sim-tokens-demo.gif)
+
+> 2× Retina pausable video: [docs/assets/mahjong-sim-tokens-demo.mp4](docs/assets/mahjong-sim-tokens-demo.mp4)
+
+### 3. Full Product Vision Roadmap (Implemented vs. Planned)
+Distinguishes the implemented private-domain game matching loop from planned capabilities: venue booking & smart power/access-control integration, WeChat Moments promotion, group red-packet/raffle engagement, Xiaohongshu/Douyin local acquisition, and future Personal Agent A2A.
+
+![Full Product Vision Roadmap](docs/assets/mahjong-product-vision-demo.gif)
+
+> 2× Retina pausable video: [docs/assets/mahjong-product-vision-demo.mp4](docs/assets/mahjong-product-vision-demo.mp4)
+
 ## Why this project exists
 
 Organizing games at a local venue relies heavily on the owner's experience. In practice, customers send incomplete, informal messages and often change their plans.
