@@ -900,7 +900,8 @@ def _confirmed_table_end(
     if (type(ref) is not int or ref not in customer_rows or type(clock_ref) is not int
             or type(opening_ref) is not int or opening_ref not in customer_rows
             or sources[ref][0].date() != sources[current][0].date()
-            or (ref == current and any(row["clock_ref"] == clock_ref and role != "other" for row, role in bound))):
+            # 单钟点观测会省略 clock_ref 字段，此时默认编号为 1，防止同一开场钟点被重复当成结束时间。
+            or (ref == current and any(row.get("clock_ref", 1) == clock_ref and role != "other" for row, role in bound))):
         return {}
     source_at, source_id = sources[ref]
     source_text = customer_rows[ref]

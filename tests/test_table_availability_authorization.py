@@ -4594,3 +4594,24 @@ def test_prior_personal_duration_cannot_override_current_or_unrelated_terms(faul
             has_fixed_opening_authority=True, opening_window={"start_at": opening, "end_at": opening},
             prior_personal_duration={"customer_ref": 1, "quote": quote}, supporting_customer_refs=support)]), current)
     assert checked is not None and "prior_personal_duration" not in checked
+
+
+@pytest.mark.parametrize("role", ["opening", "play_until", "other"])
+def test_confirmed_table_end_handles_single_clock_without_clock_ref(role):
+    """单钟点观测不含 clock_ref 时不得抛 KeyError；且非 other 角色的同一钟点仍不能被复用为结束时刻。"""
+    at = SENT.replace(hour=15)
+    opening = "2026-11-26T16:30:00+08:00"
+    message = _incoming("ok，4点半整开，打4小时，帮我找人吧", sent=at)
+    store = InMemoryAgentStore()
+    _activate(store, started=at)
+    _persist(store, message)
+    review = _decision(
+        clock_role=role,
+        opening_window={"start_at": opening, "end_at": opening},
+        has_fixed_opening_authority=True,
+        opening_customer_ref=1,
+        agreed_table_end={"customer_ref": 1, "clock_ref": 1},
+    )
+    facts = _check(store, ReviewClient([review]), message)
+    assert facts is not None
+    assert "agreed_table_end_at" not in facts
