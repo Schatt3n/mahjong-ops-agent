@@ -408,7 +408,7 @@ export class AgentWechatClient {
       submitted = true
       job = await this.request(`${account}/sends`, {
         ...options, method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
-        body: { threadId, kind: 'image', sourceId: upload.id },
+        body: { threadId, kind: 'image', sourceId: upload.id, imageQuality: 'original' },
       })
     } catch (error) {
       // 提交前中止或服务明确拒绝时可清理暂存。提交结果不明时保留原任务所需的源。

@@ -3710,6 +3710,7 @@ def build_wechaty_user_message(
         or _wechaty_nested_text(talker, "payload", "name")
         or sender_id
     )
+    native_sent_at = _extract_native_wechat_sent_at(payload, raw_payload)
     message = UserMessage(
         conversation_id=conversation_id,
         sender_id=(bridge_contact_scope(str(payload.get("agent_wechat_account") or "")) + sender_id
@@ -3718,6 +3719,7 @@ def build_wechaty_user_message(
         sender_name=sender_name,
         text=text,
         message_id=message_id,
+        sent_at=native_sent_at if native_sent_at is not None else now(),
         quoted_message=(None if forwarded_reference is not None or _native_forwarded_card(raw_payload.get("quote"))
                         else parse_quoted_message_ref(payload) or display_quoted_message),
         metadata=message_metadata,
@@ -5051,6 +5053,23 @@ def _recent_public_group_messages_for_banter(
         sender = "我" if turn.role == ConversationRole.ASSISTANT else "群友"
         fallback.append({"sender": sender, "text": content})
     return fallback
+
+
+def _extract_native_wechat_sent_at(payload: dict, raw_payload: dict | None) -> datetime | None:
+    """优先提取微信原生消息发送时间（createdAt）并折算到系统默认时区，缺失或非法时返回 None。"""
+    candidates: list[str] = []
+    if isinstance(raw_payload, dict):
+        candidates.append(str(raw_payload.get("createdAt") or ""))
+    if isinstance(payload, dict):
+        native_src = payload.get("native_reply_source")
+        if isinstance(native_src, dict):
+            candidates.append(str(native_src.get("created_at") or ""))
+        candidates.append(str(payload.get("createdAt") or ""))
+    for raw_ts in candidates:
+        parsed = _parse_observation_timestamp(raw_ts, tz=DEFAULT_TZ)
+        if parsed is not None:
+            return parsed.astimezone(DEFAULT_TZ)
+    return None
 
 
 def _parse_observation_timestamp(raw_ts: str, *, tz: Any) -> datetime | None:

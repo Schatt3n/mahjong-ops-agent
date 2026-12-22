@@ -528,6 +528,46 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
         is_stale_fresh, _ = app_mod._is_stale_group_message_for_banter(fresh_payload, max_age_seconds=300.0, current_time=now_dt)
         self.assertFalse(is_stale_fresh)
 
+    def test_private_user_message_prefers_native_wechat_created_at(self) -> None:
+        """私聊 UserMessage.sent_at 应优先采用微信原生 createdAt（折算默认时区），缺失时再回退本机时间。"""
+        import os
+        from unittest.mock import patch
+        import scripts.agent_runtime_app as app_mod
+
+        base_payload = {
+            "platform_name": "agent-wechat",
+            "is_room": False,
+            "self_message": False,
+            "sender_id": "wxid_native_time_user",
+            "sender_name": "熟客小王",
+            "message_id": "msg-native-ts-1",
+            "text": "今晚七点打吗",
+            "message_type": 7,
+            "payload": {
+                "id": "msg-native-ts-1",
+                "type": 1,
+                "createdAt": "2026-12-22T01:05:30Z",
+            },
+        }
+        with patch.dict(os.environ, {"MAHJONG_WECHATY_ROUTE_SCOPE": "all"}, clear=False):
+            msg, _ = app_mod.build_wechaty_user_message(base_payload, channel="agent-wechat")
+            self.assertIsNotNone(msg)
+            assert msg is not None
+            self.assertEqual(msg.sent_at, datetime(2026, 12, 22, 9, 5, 30, tzinfo=TZ))
+
+            fallback_payload = {
+                **base_payload,
+                "message_id": "msg-native-ts-2",
+                "payload": {"id": "msg-native-ts-2", "type": 1, "createdAt": "not-a-timestamp"},
+            }
+            before = app_mod.now()
+            msg_fallback, _ = app_mod.build_wechaty_user_message(fallback_payload, channel="agent-wechat")
+            after = app_mod.now()
+            self.assertIsNotNone(msg_fallback)
+            assert msg_fallback is not None
+            self.assertGreaterEqual(msg_fallback.sent_at, before)
+            self.assertLessEqual(msg_fallback.sent_at, after)
+
 
 if __name__ == "__main__":
     unittest.main()
