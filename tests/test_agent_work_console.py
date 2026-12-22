@@ -269,3 +269,40 @@ def test_model_io_supports_auxiliary_stages_and_empty_response(tmp_path, prefix)
     io = [event["model_io"] for event in snapshot["detail"]["timeline"] if event.get("model_io")]
     assert len(io) == 2 and io[0]["stage"] == io[1]["stage"]
     assert io[1]["body"] == "" and io[1]["elapsed_ms"] == 12
+
+
+def test_owner_already_replied_suppression_is_neutral_and_not_flagged_as_issue(tmp_path):
+    """老板已亲自回复导致的正常跳过应展示为中性状态，不进入需排查告警；真实外发拦截仍保留警告态。"""
+    store = InMemoryAgentStore()
+    trace = JsonlTraceRecorder(tmp_path / "trace.log")
+    store.upsert_channel_observation({
+        "channel": "agent-wechat", "source_message_id": "m-owner-skip", "trace_id": "t-owner-skip",
+        "sender_name": "老熟人", "text": "可以叫我一声爹吗", "received_at": "2026-12-22 11:13:30",
+    })
+    trace.record("t-owner-skip", "final_output", {"reply": "想得美，你先叫声哥"})
+    trace.record("t-owner-skip", "delayed_reply_delivery_skipped", {
+        "sent": False, "reason": "owner_already_replied", "target": "wxid_friend",
+    })
+
+    store.upsert_channel_observation({
+        "channel": "agent-wechat", "source_message_id": "m-native-skip", "trace_id": "t-native-skip",
+        "sender_name": "老熟人2", "text": "在干嘛", "received_at": "2026-12-22 11:13:20",
+        "payload": {"deferred_reply": {"delivery_state": "owner_already_replied", "text": "忙着呢"}},
+    })
+
+    store.upsert_channel_observation({
+        "channel": "agent-wechat", "source_message_id": "m-real-block", "trace_id": "t-real-block",
+        "sender_name": "新客", "text": "今晚有局吗", "received_at": "2026-12-22 11:13:10",
+    })
+    trace.record("t-real-block", "delayed_reply_delivery_skipped", {
+        "sent": False, "reason": "auto_send_disabled", "target": "wxid_guest",
+    })
+
+    snapshot = agent_work_snapshot(SimpleNamespace(store=store, trace_recorder=trace))
+    by_msg = {item["source_message_id"]: item for item in snapshot["records"]}
+    assert by_msg["m-owner-skip"]["phase"] == "老板已回，已跳过"
+    assert by_msg["m-owner-skip"]["tone"] == "neutral"
+    assert by_msg["m-native-skip"]["phase"] == "老板已回，已跳过"
+    assert by_msg["m-native-skip"]["tone"] == "neutral"
+    assert by_msg["m-real-block"]["phase"] == "外发已拦截"
+    assert by_msg["m-real-block"]["tone"] == "warning"

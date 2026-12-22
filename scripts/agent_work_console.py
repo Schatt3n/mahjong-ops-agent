@@ -62,6 +62,7 @@ DELIVERY_REASONS = {
     "delayed_room_send_not_supported_by_current_bridge": "当前桥接未启用此延迟群回复",
     "no_customer_visible_reply": "本次没有对外回复",
     "duplicate_of_immediate_ack": "与即时确认重复，已跳过",
+    "owner_already_replied": "老板已亲自回复，跳过自动外发",
 }
 NATIVE_DELIVERY = {
     "accepted": ("confirmed", "微信通道已确认"),
@@ -70,7 +71,7 @@ NATIVE_DELIVERY = {
     "failed": ("blocked", "微信发送失败"),
     "withheld": ("blocked", "外发已拦截"),
     "cancelled": ("blocked", "发送已取消"),
-    "owner_already_replied": ("blocked", "老板已回复，跳过自动外发"),
+    "owner_already_replied": ("skipped", "老板已回，已跳过"),
 }
 
 
@@ -231,7 +232,8 @@ def _delivery(step, data, source_message_id):
         if not outcome:
             return None
         return {
-            "kind": "reply", "label": label, "tone": {"confirmed": "success", "sending": "working"}.get(outcome, "warning"),
+            "kind": "reply", "label": label,
+            "tone": {"confirmed": "success", "sending": "working", "skipped": "neutral"}.get(outcome, "warning"),
             "status": outcome, "delivery_id": "native-ingress-reply", "target_type": "", "text": _text(data.get("text"), 1500),
             "message_id": _text(data.get("message_id"), 160), "detail": "",
         }
@@ -246,16 +248,20 @@ def _delivery(step, data, source_message_id):
     elif step == "api_reply_delivered":
         outcome = "local"
     elif step in {"delayed_reply_delivery_failed", "managed_group_outbound_suppressed"}:
-        outcome = "unconfirmed" if step.endswith("_failed") or reason == "wechaty_outbound_request_failed" else "blocked"
+        if reason == "owner_already_replied":
+            outcome = "skipped"
+        else:
+            outcome = "unconfirmed" if step.endswith("_failed") or reason == "wechaty_outbound_request_failed" else "blocked"
     elif step in {"delayed_reply_delivery_skipped", "recovered_reply_delivery_skipped"}:
         if reason in {"no_customer_visible_reply", "duplicate_of_immediate_ack", "source_channel_has_no_delayed_sender"}:
             return None
-        outcome = "blocked"
+        outcome = "skipped" if reason == "owner_already_replied" else "blocked"
     if not outcome:
         return None
     label, tone = {
         "sending": ("正提交微信发送", "working"), "confirmed": ("微信通道已确认", "success"),
         "blocked": ("外发已拦截", "warning"), "unconfirmed": ("发送结果未确认", "warning"),
+        "skipped": ("老板已回，已跳过", "neutral"),
         "local": ("已返回控制台", "success"),
     }[outcome]
     prefix = {"ack": "即时确认 · ", "notification": "其他外发 · "}.get(kind, "")
@@ -505,7 +511,7 @@ def _record_snapshot(record, events, batch_id, *, details, include_model_io=Fals
         game_id = _text(group_outcome.get("game_id"), 100)
         phase, tone, _ = _managed_group_outcome(group_outcome)
         call_started_at = None
-    if terminal and terminal["status"] in {"confirmed", "blocked", "unconfirmed", "local"}:
+    if terminal and terminal["status"] in {"confirmed", "blocked", "unconfirmed", "local", "skipped"}:
         phase, tone = terminal["label"], terminal["tone"]
         call_started_at = None
     elif record.get("route_status") == "route_failed" and not had_error:
