@@ -93,7 +93,8 @@ async function scopedGroupReplyRequest(accountId, payload, result, policyPath, r
   const serverId = raw.serverId
   const quote = typeof serverId === 'string' && /^[1-9][0-9]*$/.test(serverId)
     ? { messageId: source, serverId } : null
-  return { threadId: senderRoom, text: approved.text.trim(), quote }
+  const shouldQuote = typeof approved.should_quote === 'boolean' ? approved.should_quote : null
+  return { threadId: senderRoom, text: approved.text.trim(), quote, shouldQuote }
 }
 
 /** 向 Runtime raw 入口投递载荷；异步请求收到持久接收确认即可推进游标。 */
@@ -604,9 +605,13 @@ export class AgentWechatAdapter {
         this.account?.id, payload, result, this.config.groupReplyPolicyPath, explicitGroupReply ? rule : null,
       )
       if (request) {
-        // 紧邻上一条群消息（期间无他人新消息插入）时裸发不引用，避免机器感；隔行被顶上去再引用。
+        // 尊重模型显式 should_quote 选择：模型选 true 时保留引用；未选 true 且紧邻上一条时裸发不引用。
         const currentSourceId = String(payload?.source_message_id || payload?.message_id || '')
-        if (request.quote && currentSourceId && this.latestRoomMessageId.get(threadId) === currentSourceId) {
+        const modelWantsQuote = request.shouldQuote === true
+        const adjacentToLatest = Boolean(currentSourceId && this.latestRoomMessageId.get(threadId) === currentSourceId)
+        const { shouldQuote: _ignored, ...cleanRequest } = request
+        request = cleanRequest
+        if (request.quote && !modelWantsQuote && adjacentToLatest) {
           request = { ...request, quote: null }
         }
         scopedGroupReply = { receivedAt: payload.payload.createdAt, legacy: !explicitGroupReply }

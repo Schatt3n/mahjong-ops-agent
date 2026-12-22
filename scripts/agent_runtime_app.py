@@ -4948,6 +4948,22 @@ def _describe_group_image_if_needed(
     return summary
 
 
+def _observation_event_timestamp(row: dict, raw_payload: dict | None, *, tz: Any) -> datetime | None:
+    """优先提取微信消息真实原始发送时间（createdAt），缺失时回退到本机落库时间，避免补读乱序。"""
+    if isinstance(raw_payload, dict):
+        inner = raw_payload.get("payload")
+        if isinstance(inner, dict):
+            parsed = _parse_observation_timestamp(str(inner.get("createdAt") or ""), tz=tz)
+            if parsed is not None:
+                return parsed
+        native_src = raw_payload.get("native_reply_source")
+        if isinstance(native_src, dict):
+            parsed = _parse_observation_timestamp(str(native_src.get("created_at") or ""), tz=tz)
+            if parsed is not None:
+                return parsed
+    return _parse_observation_timestamp(str(row.get("received_at") or ""), tz=tz)
+
+
 def _recent_public_group_messages_for_banter(
     *,
     runtime: AgentRuntime,
@@ -4960,12 +4976,13 @@ def _recent_public_group_messages_for_banter(
     room_nickname_map: dict[str, str] | None = None,
     trace_id: str = "group-vibe-banter",
 ) -> list[dict[str, str]]:
-    """按时间正序提取本群近期公开消息（含发言人与非文本占位），并可对紧邻图片按需识图。"""
+    """按微信真实发送时间正序提取本群近期公开消息（含发言人与非文本占位），并可对紧邻图片按需识图。"""
     list_obs = getattr(runtime.store, "list_channel_observations", None)
     if callable(list_obs):
         rows = list_obs(room_id=room_id, limit=max(limit * 3, 20))
         candidates: list[dict[str, Any]] = []
-        for row in reversed(rows):
+        ref_tz = now().tzinfo
+        for seq, row in enumerate(reversed(rows)):
             if not isinstance(row, dict):
                 continue
             src_id = str(row.get("source_message_id") or "").strip()
@@ -4987,13 +5004,20 @@ def _recent_public_group_messages_for_banter(
                 internal_remark_map=internal_remark_map,
                 room_nickname_map=room_nickname_map,
             )
+            event_dt = _observation_event_timestamp(row, raw_payload, tz=ref_tz)
+            sort_ts = event_dt.timestamp() if event_dt is not None else float(seq)
+            time_label = event_dt.astimezone(ref_tz).strftime("%H:%M") if event_dt is not None else ""
             candidates.append({
                 "sender": sender,
                 "text": text or placeholder,
+                "time": time_label,
+                "sort_key": (sort_ts, seq),
                 "is_image": is_image,
                 "source_message_id": src_id,
                 "raw_payload": raw_payload,
             })
+        # 严格按微信原始发送时间正序排列，杜绝休眠/断网补读把旧消息排在刚发的新回复后面。
+        candidates.sort(key=lambda item: item["sort_key"])
         window = candidates[-limit:]
         if recognize_recent_images and window:
             # 仅对紧邻当前发言的最近 4 条内的最多 2 张图片按需读图，严格控制视觉模型调用成本。
@@ -5011,7 +5035,14 @@ def _recent_public_group_messages_for_banter(
                 )
                 vision_budget -= 1
         if window:
-            return [{"sender": item["sender"], "text": item["text"]} for item in window]
+            return [
+                {
+                    "sender": item["sender"],
+                    "text": item["text"],
+                    **({"time": item["time"]} if item.get("time") else {}),
+                }
+                for item in window
+            ]
     fallback: list[dict[str, str]] = []
     for turn in runtime.store.recent_turns(conversation_id, limit=limit):
         content = str(getattr(turn, "content", "") or "").strip()
@@ -5358,10 +5389,10 @@ def _reviewed_group_vibe_banter_reply(
     trace_id: str,
     room_id: str,
     room_role_cfg: dict[str, Any] | None = None,
-) -> tuple[str, str]:
-    """在托管群非组局闲聊或普通朋友群中受控评估 1 句活人回复与可选表情包；只用公开群消息并须过公开审查。"""
+) -> tuple[str, str, bool | None]:
+    """在托管群非组局闲聊或普通朋友群中受控评估 1 句活人回复、可选表情包与引用偏好；只用公开群消息并须过公开审查。"""
     if not env_bool("MAHJONG_GROUP_VIBE_BANTER_ENABLED", False):
-        return "", ""
+        return "", "", None
     # 休眠唤醒或断网重连补读的历史旧消息（默认超过 5 分钟）只落库留上下文，绝不挖坟逐条回复。
     max_age_seconds = float(os.getenv("MAHJONG_GROUP_VIBE_MAX_MESSAGE_AGE_SECONDS", "300") or "300")
     is_stale, age_seconds = _is_stale_group_message_for_banter(payload, max_age_seconds=max_age_seconds)
@@ -5376,7 +5407,7 @@ def _reviewed_group_vibe_banter_reply(
                 "max_age_seconds": max_age_seconds,
             },
         )
-        return "", ""
+        return "", "", None
     role_cfg = room_role_cfg or get_group_room_role(_group_room_roles_path(runtime), room_id)
     room_role = str(role_cfg.get("role") or "mahjong_venue")
     is_friends_group = room_role == "friends_casual"
@@ -5386,9 +5417,9 @@ def _reviewed_group_vibe_banter_reply(
     if bypass_fixed_cooldown:
         GROUP_FRIENDS_BURST_GUARD.record_group_message(room_id)
         if not GROUP_FRIENDS_BURST_GUARD.can_banter(room_id):
-            return "", ""
+            return "", "", None
     elif not GROUP_VIBE_COOLDOWN.can_banter(room_id):
-        return "", ""
+        return "", "", None
     # 麻将约牌群在老板亲手发言 5 分钟内避让；普通朋友群放开限制，让 Agent 可顺着老板刚参与的话题自由发挥。
     owner_yield_seconds = float(os.getenv("MAHJONG_GROUP_VIBE_OWNER_YIELD_SECONDS", "300") or "300")
     if not is_friends_group and _owner_recently_spoke_in_group(
@@ -5399,11 +5430,11 @@ def _reviewed_group_vibe_banter_reply(
             "group_vibe_banter_skipped",
             {"room_id": room_id, "reason": "owner_recently_spoke", "window_seconds": owner_yield_seconds},
         )
-        return "", ""
+        return "", "", None
     # 前置拦截未通过时不触发按需读图，避免无意义视觉调用；普通朋友群不设最小字数限制，单字/双字也能结合上下文评估。
     min_text_length = 1 if is_friends_group else 3
     if not precheck_group_vibe_candidate(message.text, min_length=min_text_length)[0]:
-        return "", ""
+        return "", "", None
     room_name = _wechaty_room_identity(payload)[1] or str(role_cfg.get("room_name") or "")
     # 群友备注与发言人本人私聊/画像内部感知严格仅限 friends_casual 朋友测试群，麻将约牌群保持零注入。
     remark_map: dict[str, str] = {}
@@ -5495,7 +5526,7 @@ def _reviewed_group_vibe_banter_reply(
             )
     except Exception as exc:
         runtime.trace_recorder.record(trace_id, "group_vibe_banter_failed", {"error": str(exc)}, level="WARN")
-        return "", ""
+        return "", "", None
     runtime.trace_recorder.record(
         trace_id,
         "group_vibe_banter_evaluated",
@@ -5506,15 +5537,17 @@ def _reviewed_group_vibe_banter_reply(
             "current_message": message.text,
             "recent_public_messages": recent_public,
             "should_reply": bool(outcome.get("should_reply")),
+            "should_quote": outcome.get("should_quote"),
             "reason": str(outcome.get("reason") or ""),
             "reasoning_summary": str(outcome.get("reasoning_summary") or ""),
             "reply_to_user": str(outcome.get("reply_to_user") or ""),
         },
     )
     if not outcome.get("should_reply") or not outcome.get("reply_to_user"):
-        return "", ""
+        return "", "", None
     text = str(outcome["reply_to_user"]).strip()
     selected_sticker_id = str(outcome.get("sticker_id") or "").strip()
+    should_quote = outcome.get("should_quote") if isinstance(outcome.get("should_quote"), bool) else None
     public_message = UserMessage(
         conversation_id=message.conversation_id,
         sender_id="group_participant",
@@ -5556,9 +5589,9 @@ def _reviewed_group_vibe_banter_reply(
         review_scope="group_auto_reply",
     )
     if review is None or review.error is not None or not review.result.get("approved") or review.result.get("needs_human"):
-        return "", ""
+        return "", "", None
     if customer_visible_text_contract_violations(text):
-        return "", ""
+        return "", "", None
     leak_reason = contains_private_leak_for_group_reply(
         text,
         internal_remarks=list(remark_map.values()) if is_friends_group else None,
@@ -5571,7 +5604,7 @@ def _reviewed_group_vibe_banter_reply(
             {"room_id": room_id, "reason": leak_reason},
             level="WARN",
         )
-        return "", ""
+        return "", "", None
     if bypass_fixed_cooldown:
         GROUP_FRIENDS_BURST_GUARD.mark_sent(room_id)
     else:
@@ -5579,9 +5612,14 @@ def _reviewed_group_vibe_banter_reply(
     runtime.trace_recorder.record(
         trace_id,
         "group_vibe_banter_approved",
-        {"room_id": room_id, "reply": text, **({"sticker_id": selected_sticker_id} if selected_sticker_id else {})},
+        {
+            "room_id": room_id,
+            "reply": text,
+            **({"should_quote": should_quote} if should_quote is not None else {}),
+            **({"sticker_id": selected_sticker_id} if selected_sticker_id else {}),
+        },
     )
-    return text, selected_sticker_id
+    return text, selected_sticker_id, should_quote
 
 
 def build_agent_wechat_scoped_group_reply(payload: dict, message: UserMessage, *,
@@ -5619,7 +5657,7 @@ def build_agent_wechat_scoped_group_reply(payload: dict, message: UserMessage, *
         )
     if room_role_cfg.get("role") == "friends_casual":
         # 普通朋友群直接跳过麻将业务语义路由，按老板兴趣画像自主决定是否加入话题。
-        banter, banter_sticker = _reviewed_group_vibe_banter_reply(
+        banter, banter_sticker, banter_quote = _reviewed_group_vibe_banter_reply(
             payload, message, runtime=runtime, trace_id=trace_id, room_id=room_id, room_role_cfg=room_role_cfg
         )
         if banter:
@@ -5627,6 +5665,7 @@ def build_agent_wechat_scoped_group_reply(payload: dict, message: UserMessage, *
                 "room_id": room_id,
                 "source_message_id": payload["source_message_id"],
                 "text": banter,
+                **({"should_quote": banter_quote} if banter_quote is not None else {}),
                 **({"sticker_id": banter_sticker} if banter_sticker else {}),
             }, {
                 "category": "friends_group_banter",
@@ -5641,7 +5680,7 @@ def build_agent_wechat_scoped_group_reply(payload: dict, message: UserMessage, *
     decision = {"category": intent or "uncertain", "source": "group_topic"}
     # 公开话术只确认或澄清，不能把托管任务的私聊和工具结果加入群回复。
     if intent not in AGENT_WECHAT_GROUP_BUSINESS_INTENTS:
-        banter, banter_sticker = _reviewed_group_vibe_banter_reply(
+        banter, banter_sticker, banter_quote = _reviewed_group_vibe_banter_reply(
             payload, message, runtime=runtime, trace_id=trace_id, room_id=room_id, room_role_cfg=room_role_cfg
         )
         if banter:
@@ -5649,6 +5688,7 @@ def build_agent_wechat_scoped_group_reply(payload: dict, message: UserMessage, *
                 "room_id": room_id,
                 "source_message_id": payload["source_message_id"],
                 "text": banter,
+                **({"should_quote": banter_quote} if banter_quote is not None else {}),
                 **({"sticker_id": banter_sticker} if banter_sticker else {}),
             }, {
                 "category": "group_vibe_banter",

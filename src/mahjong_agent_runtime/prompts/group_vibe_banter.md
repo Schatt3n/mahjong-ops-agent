@@ -32,7 +32,9 @@
   "should_reply": true,
   "reasoning_summary": "一句话说明为什么接或不接",
   "reply_to_user": "极简1句群内接梗（should_reply=false 时为空串）",
+  "should_quote": false,
   "sticker_id": null
 }
 ```
+- `should_quote` 为可选布尔字段：由你结合当下群聊节奏自主决定是否引用原消息回复——觉得需要精准指向某句、隔行怕说不清或刻意点名调侃时填 `true`，觉得紧挨着直接接话更自然时填 `false`。
 - `sticker_id` 为可选字段：当输入带有 `sticker_candidates` 时，在熟人互损、吐槽、自嘲或斗图场景下，若候选里有情绪与笑点都很合拍的收藏表情，可顺手选 1 个对味的 `sticker_id` 附带发出；不合拍时省略或填 `null`。

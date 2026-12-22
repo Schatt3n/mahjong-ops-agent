@@ -261,7 +261,7 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
             conversation_id="wechaty:room:room-friends@chatroom",
             current_source_message_id="m2",
         )
-        self.assertEqual(history, [{"sender": "律", "text": "罗总你那点赞机器人发一哈安"}])
+        self.assertEqual(history, [{"sender": "律", "text": "罗总你那点赞机器人发一哈安", "time": "17:47"}])
 
     def test_recent_public_group_messages_keeps_media_placeholders_and_lazy_vision(self) -> None:
         """验证群聊上下文保留图片/表情包占位符，且按需读图带缓存不重复调用视觉模型。"""
@@ -340,8 +340,8 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
         self.assertEqual(
             plain,
             [
-                {"sender": "老王", "text": "[表情包]"},
-                {"sender": "林少龙", "text": "[图片]"},
+                {"sender": "老王", "text": "[表情包]", "time": "21:03"},
+                {"sender": "林少龙", "text": "[图片]", "time": "21:03"},
             ],
         )
 
@@ -463,8 +463,8 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
         self.assertEqual(
             history,
             [
-                {"sender": "我", "text": "哪个博主，发来看看？"},
-                {"sender": "我", "text": "没有把图片读进去"},
+                {"sender": "我", "text": "哪个博主，发来看看？", "time": "21:03"},
+                {"sender": "我", "text": "没有把图片读进去", "time": "21:15"},
             ],
         )
 
@@ -513,7 +513,7 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
                 conversation_id="wechaty:room:53058355206@chatroom",
                 current_source_message_id="sql-m2",
             )
-            self.assertEqual(history, [{"sender": "我", "text": "@律 说话"}])
+            self.assertEqual(history, [{"sender": "我", "text": "@律 说话", "time": "23:57"}])
 
     def test_stale_backlog_group_message_is_skipped_for_banter(self) -> None:
         """休眠唤醒或重连补读的过期历史群消息（>5 分钟）必须跳过闲聊回复，防止挖坟刷屏。"""

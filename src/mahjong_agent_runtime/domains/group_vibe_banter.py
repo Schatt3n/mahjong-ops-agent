@@ -127,6 +127,7 @@ def evaluate_group_vibe_banter(
             {
                 "sender": str(item.get("sender") or "群友")[:48],
                 "text": str(item.get("text") or "").strip()[:160],
+                **({"time": str(item.get("time") or "").strip()[:16]} if str(item.get("time") or "").strip() else {}),
             }
             for item in recent_public_messages[-10:]
             if str(item.get("text") or "").strip()
@@ -169,10 +170,13 @@ def evaluate_group_vibe_banter(
             "reason": "reply_exceeds_single_short_line",
         }
     selected_sticker_id = validate_selected_sticker(parsed.get("sticker_id"), candidates) if candidates else ""
+    raw_should_quote = parsed.get("should_quote")
+    should_quote = raw_should_quote if isinstance(raw_should_quote, bool) else None
     return {
         "should_reply": True,
         "reply_to_user": reply,
         "sticker_id": selected_sticker_id,
+        "should_quote": should_quote,
         "reasoning_summary": str(parsed.get("reasoning_summary") or ""),
         "reason": "approved_candidate",
     }
