@@ -147,6 +147,7 @@ def evaluate_group_vibe_banter(
     recent_public_messages: list[dict[str, str]],
     room_name: str = "",
     room_role: str = "mahjong_venue",
+    room_background: str = "",
     current_sender: str = "",
     current_time: str = "",
     board_summary: str = "",
@@ -179,6 +180,7 @@ def evaluate_group_vibe_banter(
     payload = {
         **({"room_name": str(room_name).strip()[:60]} if str(room_name or "").strip() else {}),
         **({"room_role": str(room_role).strip()} if str(room_role or "").strip() else {}),
+        **({"room_background": str(room_background).strip()[:240]} if str(room_background or "").strip() else {}),
         "board_summary": str(board_summary or "").strip()[:400],
         "recent_public_messages": [
             {

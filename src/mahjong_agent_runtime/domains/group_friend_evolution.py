@@ -68,10 +68,11 @@ _DISTILL_SYSTEM_PROMPT = (
 
 
 def get_group_room_role(roles_path: Path | None, room_id: str) -> dict[str, Any]:
-    """读取指定群的本机私有角色配置；未配置时默认返回 ``mahjong_venue``。"""
+    """读取指定群的本机私有角色与群背景配置；未配置时默认返回 ``mahjong_venue``。"""
     default: dict[str, Any] = {
         "role": "mahjong_venue",
         "room_name": "",
+        "room_background": "",
         "cooldown_seconds": None,
         "min_messages_between": None,
         "evolution_enabled": False,
@@ -91,6 +92,7 @@ def get_group_room_role(roles_path: Path | None, room_id: str) -> dict[str, Any]
     return {
         "role": role,
         "room_name": str(entry.get("room_name") or "").strip(),
+        "room_background": str(entry.get("room_background") or "").strip()[:240],
         "cooldown_seconds": entry.get("cooldown_seconds"),
         "min_messages_between": entry.get("min_messages_between"),
         "evolution_enabled": bool(entry.get("evolution_enabled", role == "friends_casual")),

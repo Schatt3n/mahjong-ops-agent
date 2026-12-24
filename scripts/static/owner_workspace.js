@@ -2189,6 +2189,6 @@ function initOwnerWorkspace(){
     void loadState();
     void loadWechatConversations({quiet:true});
     void loadWechatConversation({quiet:true});
-  }, 6000);
+  }, 2500);
 }
 initOwnerWorkspace();

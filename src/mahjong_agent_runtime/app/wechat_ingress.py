@@ -699,6 +699,7 @@ def _reviewed_group_vibe_banter_reply(
                 room_id=room_id,
                 room_name=room_name,
                 room_role=room_role,
+                room_background=str(role_cfg.get("room_background") or ""),
                 current_sender=current_sender,
                 current_time=message.sent_at.astimezone(app_mod.now().tzinfo).strftime("%H:%M") if getattr(message, "sent_at", None) else "",
                 current_text=message.text,

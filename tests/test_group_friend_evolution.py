@@ -48,6 +48,7 @@ class GroupFriendEvolutionTests(unittest.TestCase):
                             "53058355206@chatroom": {
                                 "room_name": "珂颜乐色2.0",
                                 "role": "friends_casual",
+                                "room_background": "大学四川老铁吹水群，平时互损玩梗。",
                                 "cooldown_seconds": 0,
                                 "evolution_enabled": True,
                             }
@@ -59,11 +60,13 @@ class GroupFriendEvolutionTests(unittest.TestCase):
             )
             friends_cfg = get_group_room_role(roles_path, "53058355206@chatroom")
             self.assertEqual(friends_cfg["role"], "friends_casual")
+            self.assertIn("四川老铁", friends_cfg["room_background"])
             self.assertEqual(friends_cfg["cooldown_seconds"], 0)
             self.assertTrue(friends_cfg["evolution_enabled"])
 
             default_cfg = get_group_room_role(roles_path, "other-mahjong@chatroom")
             self.assertEqual(default_cfg["role"], "mahjong_venue")
+            self.assertEqual(default_cfg["room_background"], "")
             self.assertFalse(default_cfg["evolution_enabled"])
 
     def test_owner_interest_hints_projection(self) -> None:
