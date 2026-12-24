@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from ..models import UserMessage
 from ..runtime import AgentRuntime
+from .daily_metrics import compute_daily_metrics
 from .wechat_console_api import (
     WECHATY_CONTROL_ACTIONS,
     WECHATY_CONTROL_PATH,
@@ -100,6 +101,20 @@ class BaseAgentRuntimeHandler(BaseHTTPRequestHandler):
             return
         if not self._authorized():
             self._json({"error": "unauthorized"}, status=401)
+            return
+        if parsed.path == "/api/metrics/daily":
+            query = parse_qs(parsed.query)
+            raw_days = (query.get("days") or ["7"])[0]
+            try:
+                days = max(1, min(90, int(raw_days)))
+            except ValueError:
+                days = 7
+            report = compute_daily_metrics(
+                self._app_module.TRACE_PATH,
+                owner_voice_dir=self._app_module.ROOT / "runtime_data" / "owner-voice",
+                days=days,
+            )
+            self._json(report, no_store=True)
             return
         if parsed.path == "/api/channels/wechaty/preflight":
             if not self._has_wechat_control_token():
@@ -363,6 +378,20 @@ class BaseAgentRuntimeHandler(BaseHTTPRequestHandler):
         """统一执行鉴权、限流、大小限制和并发保护，再进入业务端点路由。"""
         if not self._authorized():
             self._json({"error": "unauthorized"}, status=401)
+            return
+        if parsed.path == "/api/metrics/daily":
+            query = parse_qs(parsed.query)
+            raw_days = (query.get("days") or ["7"])[0]
+            try:
+                days = max(1, min(90, int(raw_days)))
+            except ValueError:
+                days = 7
+            report = compute_daily_metrics(
+                self._app_module.TRACE_PATH,
+                owner_voice_dir=self._app_module.ROOT / "runtime_data" / "owner-voice",
+                days=days,
+            )
+            self._json(report, no_store=True)
             return
         client_key = self.client_address[0] if self.client_address else "unknown"
         if not self._app_module.REQUEST_RATE_LIMITER.allow(client_key):
