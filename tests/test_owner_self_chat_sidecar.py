@@ -81,6 +81,34 @@ class OwnerSelfChatSidecarTests(unittest.TestCase):
         r_emergency.post_ack_callback()
         self.assertFalse(state["channel"])
 
+    def test_takeover_command_routes_group_direct_and_auto(self) -> None:
+        calls: list[tuple[str, str, bool]] = []
+
+        def _fake_toggle(kind: str, query: str, enabled: bool) -> tuple[bool, str]:
+            calls.append((kind, query, enabled))
+            return True, f"{kind}:{query}:{enabled}"
+
+        for text, expected in [
+            ("接管测试吹水群 2.0", ("auto", "测试吹水群 2.0", True)),
+            ("接管群测试吹水群", ("group", "测试吹水群", True)),
+            ("取消接管群 测试吹水群2.0", ("group", "测试吹水群2.0", False)),
+            ("接管私聊 老张", ("direct", "老张", True)),
+            ("停止接管老张的聊天", ("auto", "老张", False)),
+        ]:
+            res = handle_owner_self_chat_command(
+                text=text,
+                store=InMemoryAgentStore(),
+                llm_client=None,
+                overlay_path=None,
+                resolve_contact=lambda _: [],
+                set_auto_send=lambda _: True,
+                set_send_channel=lambda _: True,
+                get_health=lambda: {},
+                toggle_takeover=_fake_toggle,
+            )
+            self.assertEqual(calls[-1], expected)
+            self.assertIn("[旁路]", res.ack_text)
+
     def test_record_customer_memory_and_ambiguous_guard(self) -> None:
         store = InMemoryAgentStore()
         stub = _StubLLM(

@@ -568,6 +568,205 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
             self.assertGreaterEqual(msg_fallback.sent_at, before)
             self.assertLessEqual(msg_fallback.sent_at, after)
 
+    def test_burst_cooldown_schedule_escalates_and_resets_after_window(self) -> None:
+        """连发阻尼应按档位拉长冷却并在窗口过期后复位，避免群聊连刷成辩论机。"""
+        tracker = GroupVibeCooldownTracker(
+            min_seconds=15.0,
+            min_messages_between=1,
+            burst_window_seconds=300.0,
+            burst_cooldown_schedule=(15.0, 90.0, 360.0),
+        )
+        room = "53058355206@chatroom"
+        self.assertTrue(tracker.can_banter(room, now_monotonic=100.0))
+
+        tracker.mark_sent(room, now_monotonic=100.0)
+        tracker.record_group_message(room)
+        self.assertFalse(tracker.can_banter(room, now_monotonic=110.0))
+        self.assertTrue(tracker.can_banter(room, now_monotonic=116.0))
+
+        tracker.mark_sent(room, now_monotonic=116.0)
+        tracker.record_group_message(room)
+        self.assertFalse(tracker.can_banter(room, now_monotonic=190.0))
+        self.assertTrue(tracker.can_banter(room, now_monotonic=207.0))
+
+        tracker.mark_sent(room, now_monotonic=207.0)
+        tracker.record_group_message(room)
+        self.assertFalse(tracker.can_banter(room, now_monotonic=500.0))
+        self.assertTrue(tracker.can_banter(room, now_monotonic=570.0))
+
+    def test_precheck_blocks_pure_punctuation_even_when_min_length_is_one(self) -> None:
+        """纯标点消息（如单发问号）即使在允许单字的朋友群也应直接静默跳过。"""
+        for text in ("？", "?", "...", "！！", "  。 "):
+            ok, reason = precheck_group_vibe_candidate(text, min_length=1)
+            self.assertFalse(ok, text)
+            self.assertEqual(reason, "pure_punctuation")
+        ok_word, _ = precheck_group_vibe_candidate("行", min_length=1)
+        self.assertTrue(ok_word)
+
+    def test_recent_group_messages_splits_stale_topic_gap_and_reuses_vision_cache(self) -> None:
+        """群聊热窗口应按时间断层截断数小时前的旧话题，并整窗复用已缓存的识图摘要。"""
+        import scripts.agent_runtime_app as app_mod
+
+        room_id = "53058355206@chatroom"
+        observations = [
+            # 11:51 的旧话题，距 14:17 超过 45 分钟，应被时间断层切掉。
+            {
+                "source_message_id": "m-old",
+                "sender_id": "u1",
+                "sender_name": "老铁A",
+                "text": "勾八AI",
+                "received_at": "2026-12-24T11:51:00+08:00",
+                "payload": {},
+            },
+            # 14:17 的新话题图片，已滑到倒数第 5 条，但命中缓存应零成本回填画面描述。
+            {
+                "source_message_id": "m-img",
+                "sender_id": "u2",
+                "sender_name": "老铁B",
+                "text": "",
+                "received_at": "2026-12-24T14:17:00+08:00",
+                "payload": {"raw_payload": {"payload": {"type": 3, "createdAt": "2026-12-24T06:17:00Z"}}},
+            },
+            {
+                "source_message_id": "m-t1",
+                "sender_id": "u2",
+                "sender_name": "老铁B",
+                "text": "真的难绷",
+                "received_at": "2026-12-24T14:18:00+08:00",
+                "payload": {},
+            },
+            {
+                "source_message_id": "m-t2",
+                "sender_id": "u2",
+                "sender_name": "老铁B",
+                "text": "何不食肉糜现代版",
+                "received_at": "2026-12-24T14:18:10+08:00",
+                "payload": {},
+            },
+            {
+                "source_message_id": "m-t3",
+                "sender_id": "owner",
+                "sender_name": "我",
+                "self_message": True,
+                "text": "打工度假还给发意外险不",
+                "received_at": "2026-12-24T14:18:20+08:00",
+                "payload": {},
+            },
+            {
+                "source_message_id": "m-t4",
+                "sender_id": "u3",
+                "sender_name": "老铁C",
+                "text": "真不是串吗",
+                "received_at": "2026-12-24T14:18:40+08:00",
+                "payload": {},
+            },
+        ]
+
+        class _FakeStore:
+            def list_channel_observations(self, *, room_id: str, limit: int = 20):
+                return list(reversed(observations))[:limit]
+
+        class _FakeRuntime:
+            store = _FakeStore()
+
+        app_mod._GROUP_VISION_SUMMARY_CACHE["m-img"] = "[图片] 画面：央视新闻评论区截图；图上文字：我真串不过央视新闻"
+        try:
+            recent = app_mod._recent_public_group_messages_for_banter(
+                runtime=_FakeRuntime(),
+                room_id=room_id,
+                conversation_id=f"wechaty:room:{room_id}",
+                limit=18,
+                recognize_recent_images=False,
+                reference_dt=datetime(2026, 12, 24, 14, 20, 0, tzinfo=TZ),
+            )
+        finally:
+            app_mod._GROUP_VISION_SUMMARY_CACHE.pop("m-img", None)
+
+        texts = [item["text"] for item in recent]
+        self.assertNotIn("勾八AI", texts)
+        self.assertEqual(len(texts), 5)
+        self.assertIn("我真串不过央视新闻", texts[0])
+
+    def test_group_vibe_debounce_gate_merges_burst_messages_to_latest(self) -> None:
+        """群聊暖场防抖窗口内连发多条消息时，仅最后一条胜出评估，前序消息自动让位。"""
+        import threading
+        import time
+        import scripts.agent_runtime_app as app_mod
+
+        gate = app_mod.GroupVibeDebounceGate()
+        room = "53058355206@chatroom"
+        results: dict[int, bool] = {}
+
+        def _worker(idx: int, start_delay: float) -> None:
+            time.sleep(start_delay)
+            results[idx] = gate.wait_and_claim(room, delay_seconds=0.08)
+
+        threads = [
+            threading.Thread(target=_worker, args=(1, 0.0)),
+            threading.Thread(target=_worker, args=(2, 0.02)),
+            threading.Thread(target=_worker, args=(3, 0.04)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(results, {1: False, 2: False, 3: True})
+
+    def test_group_vibe_debounce_gate_wakes_early_when_http_ingress_marks_newer_message(self) -> None:
+        """同群串行消费时，HTTP 入站提前落库新消息应立刻唤醒前一条防抖线程让位释放锁。"""
+        import threading
+        import time
+        import scripts.agent_runtime_app as app_mod
+
+        gate = app_mod.GroupVibeDebounceGate()
+        room = "53058355206@chatroom"
+        gate.mark_arrived(room, "msg-1")
+
+        def _incoming_msg2() -> None:
+            time.sleep(0.03)
+            gate.mark_arrived(room, "msg-2")
+
+        t = threading.Thread(target=_incoming_msg2)
+        t.start()
+        t0 = time.monotonic()
+        won_first = gate.wait_and_claim(room, delay_seconds=1.0, message_id="msg-1")
+        elapsed = time.monotonic() - t0
+        t.join()
+
+        self.assertFalse(won_first)
+        self.assertLess(elapsed, 0.4)
+        self.assertTrue(gate.wait_and_claim(room, delay_seconds=0.05, message_id="msg-2"))
+
+    def test_tag_scoped_owner_facts_only_visible_to_matching_contact_tags(self) -> None:
+        """按 contact_tags 分层注入老板私域近况，未打标麻将客物理隔离零泄露。"""
+        import json
+        import tempfile
+        from pathlib import Path
+        from mahjong_agent_runtime.domains.group_friend_evolution import load_tag_scoped_owner_facts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            facts_path = Path(tmp) / "tag-scoped-owner-facts.json"
+            facts_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "tags": {
+                            "股友": ["本人A股持仓示例标的A目前浮亏"],
+                            "同校哥们": ["老家四川宜宾人"],
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(load_tag_scoped_owner_facts(facts_path, ["mahjong_player"]), [])
+            self.assertEqual(load_tag_scoped_owner_facts(facts_path, []), [])
+            matched = load_tag_scoped_owner_facts(facts_path, ["私人好友", "股友", "同校哥们"])
+            self.assertEqual(len(matched), 2)
+            self.assertIn("示例标的A", matched[0])
+            self.assertIn("宜宾", matched[1])
+
 
 if __name__ == "__main__":
     unittest.main()

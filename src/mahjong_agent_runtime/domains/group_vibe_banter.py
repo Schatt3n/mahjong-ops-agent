@@ -26,17 +26,34 @@ GROUP_VIBE_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "g
 _MENTION_OTHER_RE = re.compile(r"@(?!所有人\b|all\b)\S+", re.IGNORECASE)
 _PAYMENT_OR_PRIVATE_RE = re.compile(r"收款码|二维码|转账|微信转|支付宝|发红包|🐴发出来|码发出来|我扫|转给你|AA")
 _RECALL_OR_SYSTEM_RE = re.compile(r"^\s*\[(?:message recalled|撤回|系统|type=\d+)\]\s*$", re.IGNORECASE)
+_HAS_MEANINGFUL_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 
 
 class GroupVibeCooldownTracker:
-    """按群维护暖场冷却：防止老板在群里连刷抢话，确保点热气氛即退场。"""
+    """按群维护暖场冷却：防止老板在群里连刷抢话，确保点热气氛即退场。
 
-    def __init__(self, *, min_seconds: float = 1200.0, min_messages_between: int = 3) -> None:
+    支持可选的连续发言衰减阻尼（``burst_cooldown_schedule``）：当同一群在
+    ``burst_window_seconds`` 内连续发言多次时，按档位逐步拉长冷静时间，
+    避免把群聊变成句句必回的辩论发球机。
+    """
+
+    def __init__(
+        self,
+        *,
+        min_seconds: float = 1200.0,
+        min_messages_between: int = 3,
+        burst_window_seconds: float = 0.0,
+        burst_cooldown_schedule: tuple[float, ...] = (),
+    ) -> None:
         self._min_seconds = max(0.0, float(min_seconds))
         self._min_messages_between = max(1, int(min_messages_between))
+        self._burst_window_seconds = max(0.0, float(burst_window_seconds))
+        self._burst_cooldown_schedule = tuple(max(0.0, float(item)) for item in burst_cooldown_schedule)
         self._lock = threading.Lock()
         self._last_sent_at: dict[str, float] = {}
+        self._cooldown_until: dict[str, float] = {}
         self._messages_since_sent: dict[str, int] = {}
+        self._recent_sent_times: dict[str, list[float]] = {}
 
     def record_group_message(self, room_id: str) -> None:
         """记录群内收到一条非老板新消息。"""
@@ -56,12 +73,13 @@ class GroupVibeCooldownTracker:
             last_at = self._last_sent_at.get(rid)
             if last_at is None:
                 return True
-            if (now_val - last_at) < self._min_seconds:
+            until = self._cooldown_until.get(rid, last_at + self._min_seconds)
+            if now_val < until:
                 return False
             return self._messages_since_sent.get(rid, 0) >= self._min_messages_between
 
     def mark_sent(self, room_id: str, *, now_monotonic: float | None = None) -> None:
-        """记录本群刚发过一次暖场接梗，立即重置冷却计数。"""
+        """记录本群刚发过一次暖场接梗，立即锁定本次冷却截止时间。"""
         rid = str(room_id or "").strip()
         if not rid:
             return
@@ -69,6 +87,17 @@ class GroupVibeCooldownTracker:
         with self._lock:
             self._last_sent_at[rid] = now_val
             self._messages_since_sent[rid] = 0
+            required_seconds = self._min_seconds
+            if self._burst_window_seconds > 0.0 and self._burst_cooldown_schedule:
+                history = [
+                    ts for ts in self._recent_sent_times.get(rid, ())
+                    if (now_val - ts) <= self._burst_window_seconds
+                ]
+                history.append(now_val)
+                self._recent_sent_times[rid] = history
+                idx = min(len(history) - 1, len(self._burst_cooldown_schedule) - 1)
+                required_seconds = max(self._min_seconds, self._burst_cooldown_schedule[idx])
+            self._cooldown_until[rid] = now_val + required_seconds
 
 
 def precheck_group_vibe_candidate(text: str, *, min_length: int = 3) -> tuple[bool, str]:
@@ -78,6 +107,8 @@ def precheck_group_vibe_candidate(text: str, *, min_length: int = 3) -> tuple[bo
         return False, "too_short"
     if _RECALL_OR_SYSTEM_RE.match(raw):
         return False, "recalled_or_system"
+    if not _HAS_MEANINGFUL_CHAR_RE.search(raw):
+        return False, "pure_punctuation"
     if _MENTION_OTHER_RE.search(raw):
         return False, "mentions_specific_person"
     if _PAYMENT_OR_PRIVATE_RE.search(raw):
@@ -94,6 +125,7 @@ def evaluate_group_vibe_banter(
     room_name: str = "",
     room_role: str = "mahjong_venue",
     current_sender: str = "",
+    current_time: str = "",
     board_summary: str = "",
     cooldown: GroupVibeCooldownTracker | None = None,
     sticker_candidates: list[dict[str, Any]] | None = None,
@@ -116,8 +148,8 @@ def evaluate_group_vibe_banter(
 
     prompt_text = GROUP_VIBE_PROMPT_PATH.read_text(encoding="utf-8")
     candidates = [item for item in (sticker_candidates or []) if isinstance(item, dict)]
-    persona_hints = [str(item).strip() for item in (owner_persona_hints or []) if str(item or "").strip()][:8]
-    lessons = [str(item).strip() for item in (evolution_lessons or []) if str(item or "").strip()][:6]
+    persona_hints = [str(item).strip() for item in (owner_persona_hints or []) if str(item or "").strip()][:12]
+    lessons = [str(item).strip() for item in (evolution_lessons or []) if str(item or "").strip()][:12]
     member_hints = [str(item).strip() for item in (room_member_hints or []) if str(item or "").strip()][:12]
     payload = {
         **({"room_name": str(room_name).strip()[:60]} if str(room_name or "").strip() else {}),
@@ -129,10 +161,11 @@ def evaluate_group_vibe_banter(
                 "text": str(item.get("text") or "").strip()[:160],
                 **({"time": str(item.get("time") or "").strip()[:16]} if str(item.get("time") or "").strip() else {}),
             }
-            for item in recent_public_messages[-10:]
+            for item in recent_public_messages[-18:]
             if str(item.get("text") or "").strip()
         ],
         **({"current_sender": str(current_sender).strip()[:48]} if str(current_sender or "").strip() else {}),
+        **({"current_time": str(current_time).strip()[:16]} if str(current_time or "").strip() else {}),
         "current_message": str(current_text).strip()[:200],
         **({"owner_persona_hints": persona_hints} if persona_hints else {}),
         **({"room_member_hints": member_hints} if member_hints else {}),

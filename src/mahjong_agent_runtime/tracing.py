@@ -81,9 +81,11 @@ class InMemoryTraceRecorder:
 
 @dataclass(slots=True)
 class JsonlTraceRecorder:
-    """以 JSONL 追加写入追踪事件，并用进程内锁保证并发写完整。"""
+    """以 JSONL 追加写入追踪事件，用进程内锁保证并发写完整，并按体积自动轮转防单文件膨胀。"""
 
     path: str | Path
+    max_bytes: int = 50 * 1024 * 1024
+    backup_count: int = 3
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -91,9 +93,35 @@ class JsonlTraceRecorder:
         self.path = Path(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
+    def _rotate_if_needed(self) -> None:
+        """主日志文件超过阈值时在锁内轮转备份，避免长期运行撑爆磁盘与检索耗时。"""
+        if self.max_bytes <= 0 or not self.path.exists():
+            return
+        try:
+            if self.path.stat().st_size < self.max_bytes:
+                return
+        except OSError:
+            return
+        backups = max(0, int(self.backup_count))
+        if backups == 0:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+            return
+        for idx in range(backups, 0, -1):
+            src = self.path if idx == 1 else self.path.with_name(f"{self.path.name}.{idx - 1}")
+            dst = self.path.with_name(f"{self.path.name}.{idx}")
+            if src.exists():
+                try:
+                    src.replace(dst)
+                except OSError:
+                    pass
+
     def record(self, trace_id: str, step: str, content: dict[str, Any], *, level: str = "INFO") -> None:
         event = TraceEvent(trace_id=trace_id, step=step, content=content, level=level)
         with self._lock:
+            self._rotate_if_needed()
             with self.path.open("a", encoding="utf-8") as file:
                 file.write(event.to_log_line() + "\n")
 

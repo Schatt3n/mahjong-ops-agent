@@ -114,11 +114,45 @@ def load_owner_interest_hints(
     overlay_path: Path | None,
     *,
     dynamic_topics_path: Path | None = None,
-    max_items: int = 8,
+    friends_style_path: Path | None = None,
+    max_items: int = 12,
 ) -> list[str]:
-    """合并本机静态性格维度与从群聊自动提炼的老板兴趣话题，供朋友群判断是否值得主动加入。"""
+    """合并本机静态风格/调侃范例与群聊动态兴趣话题，供朋友群判断节奏与自由发挥。
+
+    当存在独立的朋友群风格文件 ``friends_style_path`` 时，优先使用其中的老铁群真人范例，
+    避免把麻将馆对客的“礼貌分寸/反感抖机灵”人设串进熟人吹水群。
+    """
     hints: list[str] = []
-    if overlay_path is not None and overlay_path.is_file():
+    loaded_friends_style = False
+    if friends_style_path is not None and friends_style_path.is_file():
+        try:
+            friends_raw = json.loads(friends_style_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            friends_raw = {}
+        if isinstance(friends_raw, dict):
+            notes = friends_raw.get("style_notes")
+            if isinstance(notes, list):
+                for note in notes:
+                    text = str(note or "").strip()
+                    if text:
+                        hints.append(text[:120])
+                        loaded_friends_style = True
+            examples = friends_raw.get("dialogue_examples")
+            if isinstance(examples, list):
+                for ex in examples:
+                    if not isinstance(ex, dict):
+                        continue
+                    ctx = str(ex.get("context") or "").strip()
+                    reply = str(ex.get("reply") or "").strip()
+                    tag = str(ex.get("tag") or "").strip()
+                    if ctx and reply:
+                        prefix = f"真人范例({tag})：" if tag else "真人范例："
+                        hints.append(f"{prefix}{ctx} -> {reply}"[:160])
+                        loaded_friends_style = True
+                    if len(hints) >= max_items - 1:
+                        break
+
+    if not loaded_friends_style and overlay_path is not None and overlay_path.is_file():
         try:
             raw = json.loads(overlay_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -140,6 +174,45 @@ def load_owner_interest_hints(
     if dynamic_topics:
         hints.append(f"近期主动关注的群聊话题：{'、'.join(dynamic_topics)}"[:140])
     return hints[:max_items]
+
+
+def load_tag_scoped_owner_facts(
+    facts_path: Path | None,
+    contact_tags: list[str] | tuple[str, ...] | None,
+    *,
+    max_items: int = 8,
+) -> list[str]:
+    """按联系人 contact_tags 精确匹配并加载本机私有老板背景事实。
+
+    未命中任何标签时返回空列表，确保麻将馆普通客源与未打标好友物理隔离、零泄密。
+    """
+    if facts_path is None or not facts_path.is_file() or not contact_tags:
+        return []
+    normalized_tags = [str(tag or "").strip() for tag in contact_tags if str(tag or "").strip()]
+    if not normalized_tags:
+        return []
+    try:
+        raw = json.loads(facts_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    tag_map = raw.get("tags") if isinstance(raw, dict) and isinstance(raw.get("tags"), dict) else raw
+    if not isinstance(tag_map, dict):
+        return []
+    collected: list[str] = []
+    seen: set[str] = set()
+    for tag in normalized_tags:
+        entries = tag_map.get(tag)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            text = str(item or "").strip()[:180]
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            collected.append(text)
+            if len(collected) >= max_items:
+                return collected
+    return collected
 
 
 def record_owner_group_speech_and_maybe_summarize(

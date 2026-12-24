@@ -4,6 +4,7 @@
 - 架构理由与案例：[设计准则](docs/design_principles.md)
 - 老板业务决策与对客规则（调整提示词、业务决策或样本前必读）：[老板和运营 Agent 的做事规则](docs/owner_operating_rules.md)
 - 营业仿真与进度（涉及仿真、回放、评审前必读）：[营业仿真必读约定](docs/venue_simulation.md#营业仿真必读约定) · [阶段进度与证据](docs/venue_simulation_progress.md)
+- 老板实盘引用纠偏日志（跨 Agent 接手排查实盘翻车必查）：本机 `runtime_data/owner-voice/owner-quote-corrections.jsonl`（不入 Git），每条含被引用原话、老板示范、前后上下文及 `quoted_source_trace_id` / `trace_log_path`，可直接按 `quoted_source_trace_id` 回溯 `logs/agent_runtime_trace.log` 定位代码或口吻根因。
 
 ## 1. 北极星目标
 

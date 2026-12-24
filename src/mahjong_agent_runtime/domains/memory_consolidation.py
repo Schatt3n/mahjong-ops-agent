@@ -158,6 +158,25 @@ def apply_consolidation_operations(
     return written
 
 
+def _known_profile_facts_for_customer(store: Any, customer_id: str) -> list[str]:
+    """读取当前客户已建档的稳定画像事实（只读参考，避免记忆整理器与既有档案冲突或重复抽取）。"""
+    customers = getattr(store, "customers", None)
+    if not isinstance(customers, dict):
+        return []
+    profile = customers.get(customer_id)
+    raw_facts = getattr(profile, "profile_facts", None) if profile is not None else None
+    if not isinstance(raw_facts, list):
+        return []
+    cleaned: list[str] = []
+    for item in raw_facts:
+        text = str(item or "").strip()
+        if text:
+            cleaned.append(text[:160])
+        if len(cleaned) >= 20:
+            break
+    return cleaned
+
+
 def _turn_role_for_consolidation(turn: Any) -> str | None:
     """将历史轮次映射为记忆抽取可见的权威角色（owner_confirmed / customer / agent）。"""
     meta = turn.metadata if isinstance(getattr(turn, "metadata", None), dict) else {}
@@ -207,11 +226,13 @@ def consolidate_customer_memory(
         return []
 
     existing = store.list_customer_memory_facts(cid, active_only=True, current_time=ref_time)
+    known_profile_facts = _known_profile_facts_for_customer(store, cid)
     prompt_text = CONSOLIDATION_PROMPT_PATH.read_text(encoding="utf-8")
     user_payload = {
         "current_date": ref_time.date().isoformat(),
         "weekday": ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][ref_time.weekday()],
         "existing_facts": [fact_for_model_context(fact) for fact in existing[:30]],
+        **({"known_profile_facts": known_profile_facts} if known_profile_facts else {}),
         "recent_turns": dialogue,
     }
     response = llm_client.complete(

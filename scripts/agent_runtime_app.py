@@ -104,6 +104,7 @@ from mahjong_agent_runtime.domains.context_builders.owner_style_profile import (
 from mahjong_agent_runtime.domains.context_builders.sticker_rag import (  # noqa: E402
     StickerCooldownTracker,
     resolve_sticker_index_db_path,
+    resolve_sticker_pack_id,
     retrieve_sticker_candidates,
     roll_sticker_send_dice,
     validate_selected_sticker,
@@ -166,6 +167,7 @@ from mahjong_agent_runtime.domains.group_friend_evolution import (  # noqa: E402
     load_distilled_evolution_lessons,
     load_owner_interest_hints,
     load_room_member_aliases,
+    load_tag_scoped_owner_facts,
     record_owner_group_speech_and_maybe_summarize,
     run_sidecar_group_reflection,
 )
@@ -178,6 +180,10 @@ from mahjong_agent_runtime.domains.memory_consolidation import AsyncMemoryConsol
 from mahjong_agent_runtime.domains.owner_self_chat_sidecar import (  # noqa: E402
     handle_owner_self_chat_command,
     is_owner_self_chat_thread,
+)
+from mahjong_agent_runtime.domains.owner_quote_feedback import (  # noqa: E402
+    analyze_and_record_owner_quote_feedback,
+    extract_owner_quoted_self_reply,
 )
 from mahjong_agent_runtime.domains.owner_voice_harvester import AsyncOwnerVoiceHarvester  # noqa: E402
 from mahjong_agent_runtime.domains.proactive_outreach import OutreachBatchManager  # noqa: E402
@@ -331,6 +337,9 @@ WECHAT_MANUAL_IMAGE_MAX_BYTES = 5 * 1024 * 1024
 WECHAT_MANUAL_IMAGE_MAX_BASE64 = 4 * ((WECHAT_MANUAL_IMAGE_MAX_BYTES + 2) // 3)
 WECHAT_MANUAL_IMAGE_REQUEST_BYTES = WECHAT_MANUAL_IMAGE_MAX_BASE64 + 8192
 WECHAT_MANUAL_IMAGE_SIGNATURES = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
+WECHAT_MANUAL_FILE_MAX_BYTES = 20 * 1024 * 1024
+WECHAT_MANUAL_FILE_MAX_BASE64 = 4 * ((WECHAT_MANUAL_FILE_MAX_BYTES + 2) // 3)
+WECHAT_MANUAL_FILE_REQUEST_BYTES = WECHAT_MANUAL_FILE_MAX_BASE64 + 16384
 WECHAT_STICKER_ID = re.compile(r"[0-9a-f]{32}")
 WECHAT_STICKER_PREVIEW_MAX_BYTES = 8 * 1024 * 1024
 MAX_CONCURRENT_REQUESTS = 8
@@ -1215,6 +1224,10 @@ def queue_agent_wechat_raw(runtime: AgentRuntime, payload: dict, *, deferred_rep
     recall = _verified_group_reference_recall(payload, channel) if payload.get("event_type") == "message_recalled" else None
     saved, inserted = runtime.store.enqueue_channel_ingress(observation, group_recall=recall)
     if inserted:
+        room_id_for_debounce = str(observation.get("room_id") or "").strip()
+        src_id_for_debounce = str(observation.get("source_message_id") or "").strip()
+        if room_id_for_debounce and src_id_for_debounce:
+            GROUP_VIBE_DEBOUNCE_GATE.mark_arrived(room_id_for_debounce, src_id_for_debounce)
         try:
             append_channel_raw_evidence(
                 record, channel=channel, log_path=channel_raw_log_path(channel),
@@ -1367,6 +1380,7 @@ def _deliver_casual_sticker_if_selected(
         return
     binding = {key: raw_payload.get(key) for key in BRIDGE_BINDING_FIELDS if raw_payload.get(key)}
     primary = os.getenv("MAHJONG_AGENT_WECHAT_ACCOUNT", "").strip()
+    pack_id = resolve_sticker_pack_id(resolve_sticker_index_db_path(), sticker_id)
     try:
         resp, status = wechat_console_bridge(
             "/send-sticker",
@@ -1376,6 +1390,7 @@ def _deliver_casual_sticker_if_selected(
                 "exact_target": True,
                 "source_trace_id": f"{trace_id}:sticker",
                 "sticker_id": sticker_id,
+                **({"pack_id": pack_id} if pack_id else {}),
                 **binding,
                 **({"agent_wechat_primary_account": primary} if binding and primary else {}),
             },
@@ -2966,6 +2981,15 @@ def build_wechaty_casual_chat_payload(
         else {"core_facts": [], "recalled_facts": [], "total_active_count": 0}
     )
     has_customer_memory = bool(customer_memory.get("core_facts") or customer_memory.get("recalled_facts"))
+    contact_profile = (
+        runtime.store.customers.get(message.sender_id)
+        if is_private_msg and hasattr(runtime.store, "customers")
+        else None
+    )
+    tag_scoped_owner_facts = load_tag_scoped_owner_facts(
+        _owner_voice_local_dir(runtime) / "tag-scoped-owner-facts.json",
+        getattr(contact_profile, "contact_tags", None),
+    )
     current_dt = max(now(), message.sent_at)
     banter_enabled = is_conversation_banter_mode_enabled(
         _banter_mode_state_path(runtime), message.conversation_id
@@ -2993,6 +3017,13 @@ def build_wechaty_casual_chat_payload(
                 "严禁推翻老板刚亲口确认过的话，也不要重复追问已记住的事实。"
             ),
         } if has_customer_memory else {}),
+        **({
+            "owner_tag_scoped_facts": tag_scoped_owner_facts,
+            "owner_tag_scoped_facts_contract": (
+                "owner_tag_scoped_facts 是仅对当前熟人标签开放的老板本人近况背景；"
+                "仅在对方聊到对应话题时自然接话，不主动生硬推销或向其他联系人转述。"
+            ),
+        } if tag_scoped_owner_facts else {}),
         **context,
         "policy": {
             "purpose": "只处理未进入麻将运营主流程的闲聊或非运营消息。",
@@ -4748,7 +4779,29 @@ def reviewed_agent_wechat_group_reply(message: UserMessage, *, runtime: AgentRun
 _CONTACT_DIR_CACHE: dict[str, Any] = {"fetched_at": 0.0, "remarks": {}, "friends": set()}
 _CONTACT_DIR_CACHE_TTL = 300.0
 _GROUP_MEMBER_NICKNAME_CACHE: dict[str, dict[str, Any]] = {}
+_WECHAT_OWN_USERNAME_CACHE: dict[str, Any] = {"username": "", "fetched_at": 0.0}
 CROSS_CHANNEL_CONTEXT = CrossChannelContextTracker()
+
+
+def _lookup_wechat_own_username() -> str:
+    """读取当前登录微信账号本人的 wxid（优先环境变量，否则经适配器 /health 读取并缓存 5 分钟）。"""
+    env_val = str(os.getenv("MAHJONG_AGENT_WECHAT_OWN_USERNAME") or "").strip()
+    if env_val:
+        return env_val
+    now_mono = time.monotonic()
+    cached = str(_WECHAT_OWN_USERNAME_CACHE.get("username") or "").strip()
+    if cached and (now_mono - float(_WECHAT_OWN_USERNAME_CACHE.get("fetched_at") or 0.0)) < _CONTACT_DIR_CACHE_TTL:
+        return cached
+    try:
+        health = request_local_json("/health", timeout_seconds=2.0)
+        uid = str(health.get("own_username") or "").strip()
+        if uid:
+            _WECHAT_OWN_USERNAME_CACHE["username"] = uid
+            _WECHAT_OWN_USERNAME_CACHE["fetched_at"] = now_mono
+            return uid
+    except Exception:
+        return cached
+    return cached
 
 
 def _lookup_group_member_nicknames(room_id: str) -> dict[str, str]:
@@ -4976,9 +5029,12 @@ def _recent_public_group_messages_for_banter(
     recognize_recent_images: bool = False,
     internal_remark_map: dict[str, str] | None = None,
     room_nickname_map: dict[str, str] | None = None,
+    reference_dt: datetime | None = None,
+    max_gap_minutes: float = 45.0,
+    max_age_minutes: float = 90.0,
     trace_id: str = "group-vibe-banter",
 ) -> list[dict[str, str]]:
-    """按微信真实发送时间正序提取本群近期公开消息（含发言人与非文本占位），并可对紧邻图片按需识图。"""
+    """按微信真实发送时间正序提取本群当前活跃话题段的公开消息，整窗复用识图缓存并对紧邻新图按需识图。"""
     list_obs = getattr(runtime.store, "list_channel_observations", None)
     if callable(list_obs):
         rows = list_obs(room_id=room_id, limit=max(limit * 3, 20))
@@ -5013,6 +5069,7 @@ def _recent_public_group_messages_for_banter(
                 "sender": sender,
                 "text": text or placeholder,
                 "time": time_label,
+                "event_ts": event_dt.timestamp() if event_dt is not None else None,
                 "sort_key": (sort_ts, seq),
                 "is_image": is_image,
                 "source_message_id": src_id,
@@ -5021,13 +5078,38 @@ def _recent_public_group_messages_for_banter(
         # 严格按微信原始发送时间正序排列，杜绝休眠/断网补读把旧消息排在刚发的新回复后面。
         candidates.sort(key=lambda item: item["sort_key"])
         window = candidates[-limit:]
+        # 按时间断层切出当前活跃话题段，防止把数小时前的旧话题混成“刚聊完”误导模型。
+        if window and max_gap_minutes > 0:
+            ref_ts = reference_dt.timestamp() if reference_dt is not None else None
+            max_gap_sec = max_gap_minutes * 60.0
+            max_age_sec = max_age_minutes * 60.0 if max_age_minutes > 0 else None
+            active_segment: list[dict[str, Any]] = []
+            next_ts = ref_ts
+            for entry in reversed(window):
+                ets = entry.get("event_ts")
+                if ets is not None:
+                    if not active_segment and ref_ts is not None and max_age_sec is not None and (ref_ts - ets) > max_age_sec:
+                        break
+                    if next_ts is not None and (next_ts - ets) > max_gap_sec:
+                        break
+                    next_ts = ets
+                active_segment.append(entry)
+            active_segment.reverse()
+            window = active_segment
+        if window:
+            # 整窗零成本复用已缓存的识图摘要，防止刚看过的截图滑出最近 4 条后退回干瘪占位。
+            for entry in window:
+                if entry["is_image"] and entry["source_message_id"] in _GROUP_VISION_SUMMARY_CACHE:
+                    entry["text"] = _GROUP_VISION_SUMMARY_CACHE[entry["source_message_id"]]
         if recognize_recent_images and window:
-            # 仅对紧邻当前发言的最近 4 条内的最多 2 张图片按需读图，严格控制视觉模型调用成本。
+            # 仅对紧邻当前发言的最近 4 条内未命中缓存的新图按需识图，严格控制视觉模型调用成本。
             vision_budget = 2
             for entry in reversed(window[-4:]):
                 if vision_budget <= 0:
                     break
                 if not entry["is_image"]:
+                    continue
+                if entry["source_message_id"] and entry["source_message_id"] in _GROUP_VISION_SUMMARY_CACHE:
                     continue
                 entry["text"] = _describe_group_image_if_needed(
                     source_message_id=entry["source_message_id"],
@@ -5120,7 +5202,72 @@ def _owner_recently_spoke_in_group(
 
 GROUP_FRIEND_EVOLUTION = GroupFriendEvolutionTracker()
 # 普通朋友群放开固定长冷却，仅保留 1.5 秒极短防并发雪崩闸，绝不拦截真人 3~4 秒快节奏对聊。
-GROUP_FRIENDS_BURST_GUARD = GroupVibeCooldownTracker(min_seconds=1.5, min_messages_between=1)
+GROUP_FRIENDS_BURST_GUARD = GroupVibeCooldownTracker(
+    min_seconds=15.0,
+    min_messages_between=1,
+    burst_window_seconds=300.0,
+    burst_cooldown_schedule=(15.0, 90.0, 360.0),
+)
+
+
+class GroupVibeDebounceGate:
+    """群聊暖场短防抖合批器：在 HTTP 入站落库时登记最新消息，支持同群串行队列下的真实合批。
+
+    采用 Condition 等待而非死睡：一旦静默窗内 HTTP 入口落库了更新的同群消息，
+    立刻唤醒前一条处理线程提前让位并释放同群串行锁，由最后一条带完整上下文统一评估。
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._latest_id: dict[str, str] = {}
+        self._seq: dict[str, int] = {}
+
+    def mark_arrived(self, room_id: str, message_id: str) -> None:
+        """在 HTTP 入站刚落库时登记同群最新消息 ID，并立即唤醒正在等待的前序消息。"""
+        rid = str(room_id or "").strip()
+        mid = str(message_id or "").strip()
+        if not rid or not mid:
+            return
+        with self._cond:
+            self._latest_id[rid] = mid
+            self._seq[rid] = self._seq.get(rid, 0) + 1
+            self._cond.notify_all()
+
+    def wait_and_claim(
+        self,
+        room_id: str,
+        *,
+        delay_seconds: float,
+        message_id: str = "",
+    ) -> bool:
+        """等待静默窗；若期间同群已有更新消息落库，则立刻提前醒来让位返回 False。"""
+        rid = str(room_id or "").strip()
+        if not rid or delay_seconds <= 0.0:
+            return True
+        mid = str(message_id or "").strip()
+        deadline = time.monotonic() + delay_seconds
+        with self._cond:
+            if mid:
+                current_latest = self._latest_id.get(rid)
+                if current_latest and current_latest != mid:
+                    return False
+                self._latest_id[rid] = mid
+                target_id = mid
+            else:
+                seq = self._seq.get(rid, 0) + 1
+                self._seq[rid] = seq
+                target_id = f"__seq__:{seq}"
+                self._latest_id[rid] = target_id
+            while True:
+                if self._latest_id.get(rid) != target_id:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return self._latest_id.get(rid) == target_id
+                self._cond.wait(timeout=remaining)
+
+
+GROUP_VIBE_DEBOUNCE_GATE = GroupVibeDebounceGate()
 
 
 def _dispatch_group_evolution_reflection(
@@ -5439,9 +5586,13 @@ def _reviewed_group_vibe_banter_reply(
             return "", "", None
     elif not GROUP_VIBE_COOLDOWN.can_banter(room_id):
         return "", "", None
-    # 麻将约牌群在老板亲手发言 5 分钟内避让；普通朋友群放开限制，让 Agent 可顺着老板刚参与的话题自由发挥。
-    owner_yield_seconds = float(os.getenv("MAHJONG_GROUP_VIBE_OWNER_YIELD_SECONDS", "300") or "300")
-    if not is_friends_group and _owner_recently_spoke_in_group(
+    # 老板亲手在群里发言后自动退让：麻将约牌群避让 5 分钟，普通朋友群避让 3 分钟，避免跟本人抢麦。
+    owner_yield_seconds = (
+        float(os.getenv("MAHJONG_GROUP_VIBE_FRIENDS_OWNER_YIELD_SECONDS", "180") or "180")
+        if is_friends_group
+        else float(os.getenv("MAHJONG_GROUP_VIBE_OWNER_YIELD_SECONDS", "300") or "300")
+    )
+    if owner_yield_seconds > 0 and _owner_recently_spoke_in_group(
         runtime=runtime, room_id=room_id, window_seconds=owner_yield_seconds
     ):
         runtime.trace_recorder.record(
@@ -5453,6 +5604,21 @@ def _reviewed_group_vibe_banter_reply(
     # 前置拦截未通过时不触发按需读图，避免无意义视觉调用；普通朋友群不设最小字数限制，单字/双字也能结合上下文评估。
     min_text_length = 1 if is_friends_group else 3
     if not precheck_group_vibe_candidate(message.text, min_length=min_text_length)[0]:
+        return "", "", None
+    # 群聊暖场 3.5 秒短防抖合批（单测默认 0s 免拖慢）：等连发/多人刷屏齐了再由最后一条统一拉上下文评估。
+    default_debounce = "0" if os.getenv("PYTEST_CURRENT_TEST") else "3.5"
+    debounce_seconds = float(os.getenv("MAHJONG_GROUP_VIBE_DEBOUNCE_SECONDS", default_debounce) or "0")
+    current_src_id = str(payload.get("source_message_id") or message.message_id or "").strip()
+    if debounce_seconds > 0 and not GROUP_VIBE_DEBOUNCE_GATE.wait_and_claim(
+        room_id,
+        delay_seconds=debounce_seconds,
+        message_id=current_src_id,
+    ):
+        runtime.trace_recorder.record(
+            trace_id,
+            "group_vibe_banter_skipped",
+            {"room_id": room_id, "reason": "debounced_by_newer_group_message", "debounce_seconds": debounce_seconds},
+        )
         return "", "", None
     room_name = _wechaty_room_identity(payload)[1] or str(role_cfg.get("room_name") or "")
     # 群友备注与发言人本人私聊/画像内部感知严格仅限 friends_casual 朋友测试群，麻将约牌群保持零注入。
@@ -5473,10 +5639,11 @@ def _reviewed_group_vibe_banter_reply(
         room_id=room_id,
         conversation_id=message.conversation_id,
         current_source_message_id=str(payload.get("source_message_id") or message.message_id or ""),
-        limit=10,
+        limit=18,
         recognize_recent_images=True,
         internal_remark_map=remark_map if is_friends_group else None,
         room_nickname_map=room_nickname_map,
+        reference_dt=message.sent_at,
         trace_id=trace_id,
     )
     dm_private_context = (
@@ -5508,6 +5675,7 @@ def _reviewed_group_vibe_banter_reply(
         load_owner_interest_hints(
             _owner_voice_local_dir(runtime) / "owner-replies-v1.json",
             dynamic_topics_path=_owner_interest_topics_path(runtime),
+            friends_style_path=_owner_voice_local_dir(runtime) / "friends-casual-examples.json",
         )
         if is_friends_group
         else []
@@ -5522,6 +5690,11 @@ def _reviewed_group_vibe_banter_reply(
         if role_cfg.get("evolution_enabled")
         else []
     )
+    # 自动注入老板本人在当前群的群名片，避免群里整活改名片后模型认不出别人是在点自己。
+    own_wxid = _lookup_wechat_own_username()
+    self_room_nick = re.sub(r"[\x00-\x1f\x7f]+", "", str(room_nickname_map.get(own_wxid) or "")).strip()
+    if self_room_nick:
+        room_member_hints = [f"我本人在本群的群名片：{self_room_nick}（提到这个名片是指我本人）", *room_member_hints]
     try:
         with llm_conversation_scope(f"group-vibe:{room_id}"):
             outcome = evaluate_group_vibe_banter(
@@ -5530,6 +5703,7 @@ def _reviewed_group_vibe_banter_reply(
                 room_name=room_name,
                 room_role=room_role,
                 current_sender=current_sender,
+                current_time=message.sent_at.astimezone(now().tzinfo).strftime("%H:%M") if getattr(message, "sent_at", None) else "",
                 current_text=message.text,
                 recent_public_messages=recent_public,
                 board_summary=board_summary,
@@ -5801,6 +5975,126 @@ def _resolve_owner_self_chat_contact(runtime: AgentRuntime, query: str) -> list[
     return list(candidates.values())
 
 
+def _owner_quote_feedback_path(runtime: Any) -> Path:
+    """本机私有老板引用纠偏旁路记录路径，严禁提交到 Git。"""
+    return _owner_voice_local_dir(runtime) / "owner-quote-corrections.jsonl"
+
+
+def _resolve_quoted_source_trace_id(
+    *,
+    runtime: AgentRuntime,
+    conversation_id: str,
+    is_room: bool,
+    thread_id: str,
+    quoted_text: str,
+    quoted_server_id: str,
+) -> str:
+    """按 server_id 或近期助手回复反查被引用消息的原始生成 trace_id，供 Coding Agent 一秒定位现场。"""
+    target_text = str(quoted_text or "").strip()
+    target_sid = str(quoted_server_id or "").strip()
+    try:
+        if is_room and hasattr(runtime.store, "list_channel_observations"):
+            rows = runtime.store.list_channel_observations(room_id=thread_id, limit=40)
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                obs_payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+                raw_payload = obs_payload.get("raw_payload") if isinstance(obs_payload.get("raw_payload"), dict) else {}
+                inner = raw_payload.get("payload") if isinstance(raw_payload.get("payload"), dict) else {}
+                row_sid = str(inner.get("serverId") or obs_payload.get("server_id") or "").strip()
+                row_text = str(row.get("text") or row.get("message_text") or "").strip()
+                row_trace = str(row.get("trace_id") or obs_payload.get("trace_id") or "").strip()
+                if target_sid and row_sid == target_sid and row_trace:
+                    return row_trace
+                if target_text and row_text == target_text and row.get("self_message") and row_trace:
+                    return row_trace
+        for turn in reversed(runtime.store.recent_turns(conversation_id, limit=20)):
+            if turn.role != ConversationRole.ASSISTANT:
+                continue
+            turn_trace = str(getattr(turn, "trace_id", "") or "").strip()
+            turn_text = str(getattr(turn, "content", "") or "").strip()
+            if target_text and turn_text == target_text and turn_trace:
+                return turn_trace
+    except Exception:
+        return ""
+    return ""
+
+
+def _dispatch_owner_quote_feedback_sidecar(
+    *,
+    runtime: AgentRuntime,
+    payload: dict[str, Any],
+    conversation_id: str,
+    is_room: bool,
+    thread_id: str,
+    owner_text: str,
+    trace_id: str,
+) -> bool:
+    """测试期间，只要老板在私聊或群聊中引用了 Agent（本账号）的回复，即异步进入旁路分析落盘。"""
+    quoted = extract_owner_quoted_self_reply(payload)
+    if not quoted or not str(owner_text or "").strip():
+        return False
+    quoted_source_trace_id = _resolve_quoted_source_trace_id(
+        runtime=runtime,
+        conversation_id=conversation_id,
+        is_room=is_room,
+        thread_id=thread_id,
+        quoted_text=quoted["quoted_text"],
+        quoted_server_id=quoted["quoted_server_id"],
+    )
+    trace_log_path = str(getattr(runtime.trace_recorder, "path", "") or (ROOT / "logs" / "agent_runtime_trace.log"))
+    recent_context: list[dict[str, str]] = []
+    try:
+        if is_room:
+            recent_context = _recent_public_group_messages_for_banter(
+                runtime=runtime,
+                room_id=thread_id,
+                conversation_id=conversation_id,
+                limit=8,
+                recognize_recent_images=False,
+                trace_id=trace_id,
+            )
+        else:
+            for turn in runtime.store.recent_turns(conversation_id, limit=8):
+                content = str(getattr(turn, "content", "") or "").strip()
+                if content:
+                    sender = "我" if turn.role == ConversationRole.ASSISTANT else "对方"
+                    recent_context.append({"sender": sender, "text": content})
+    except Exception:
+        recent_context = []
+
+    output_path = _owner_quote_feedback_path(runtime)
+    llm_client = getattr(runtime, "llm_client", None)
+
+    def _run() -> None:
+        try:
+            analyze_and_record_owner_quote_feedback(
+                llm_client=llm_client,
+                conversation_id=conversation_id,
+                is_room=is_room,
+                thread_id=thread_id,
+                quoted_text=quoted["quoted_text"],
+                quoted_server_id=quoted["quoted_server_id"],
+                quoted_source_trace_id=quoted_source_trace_id,
+                trace_log_path=trace_log_path,
+                owner_text=str(owner_text).strip(),
+                recent_context=recent_context,
+                output_jsonl_path=output_path,
+                trace_recorder=runtime.trace_recorder,
+                trace_id=f"{trace_id}:quote-feedback",
+            )
+        except Exception as exc:
+            runtime.trace_recorder.record(
+                trace_id,
+                "owner_quote_feedback_failed",
+                {"conversation_id": conversation_id, "error": str(exc)},
+                level="WARN",
+            )
+
+    threading.Thread(target=_run, daemon=True, name=f"owner-quote-feedback-{thread_id[:12]}").start()
+    return True
+
+
 def _dispatch_owner_self_chat_sidecar(
     runtime: AgentRuntime,
     *,
@@ -5859,6 +6153,194 @@ def _dispatch_owner_self_chat_sidecar(
                 except Exception:
                     return False
 
+            def _toggle_takeover(target_kind: str, query: str, enabled: bool) -> tuple[bool, str]:
+                """经适配器 /permission-roster 全量搜索（含未授权/观察会话），唯一匹配后通过官方权限接口接管或取消接管。"""
+                clean_q = str(query or "").strip()
+                if not clean_q:
+                    return False, "请指定要接管的群名或好友名"
+                from urllib.parse import urlencode
+
+                views = ["groups", "contacts"] if target_kind == "auto" else (["groups"] if target_kind == "group" else ["contacts"])
+                query_variants = [clean_q]
+                compact_q = re.sub(r"\s+", "", clean_q)
+                if compact_q and compact_q != clean_q:
+                    query_variants.append(compact_q)
+
+                def _search_candidates(search_text: str) -> list[tuple[str, dict[str, Any]]]:
+                    found: list[tuple[str, dict[str, Any]]] = []
+                    seen_ids: set[str] = set()
+                    for view_name in views:
+                        encoded = urlencode({"view": view_name, "query": search_text, "limit": 20})
+                        resp = request_local_json(f"/permission-roster?{encoded}", timeout_seconds=8.0)
+                        item_kind = "group" if view_name == "groups" else "direct"
+                        for item in resp.get("items") or []:
+                            if not isinstance(item, dict):
+                                continue
+                            tid = str(item.get("id") or item.get("thread_id") or item.get("threadId") or "").strip()
+                            if not tid or tid in seen_ids:
+                                continue
+                            seen_ids.add(tid)
+                            found.append((item_kind, item))
+                    return found
+
+                candidates: list[tuple[str, dict[str, Any]]] = []
+                try:
+                    for variant in query_variants:
+                        candidates = _search_candidates(variant)
+                        if candidates:
+                            break
+                except Exception as exc:
+                    return False, f"查询微信目录失败：{exc}"
+                if not candidates:
+                    return False, f"未找到「{clean_q}」"
+
+                chosen: tuple[str, dict[str, Any]] | None = None
+                if len(candidates) == 1:
+                    chosen = candidates[0]
+                else:
+                    norm_targets = {clean_q.lower(), compact_q.lower()}
+                    exact = []
+                    for item_kind, item in candidates:
+                        fields = [
+                            str(item.get("displayName") or "").strip(),
+                            str(item.get("label") or "").strip(),
+                            str(item.get("remark") or "").strip(),
+                            str(item.get("nickname") or "").strip(),
+                            str(item.get("name") or "").strip(),
+                        ]
+                        norm_fields = {f.lower() for f in fields if f} | {re.sub(r"\s+", "", f).lower() for f in fields if f}
+                        if norm_targets & norm_fields:
+                            exact.append((item_kind, item))
+                    if len(exact) == 1:
+                        chosen = exact[0]
+                if chosen is None:
+                    names = "、".join(
+                        str(c.get("displayName") or c.get("label") or c.get("name") or c.get("id") or "")
+                        for _, c in candidates[:5]
+                    )
+                    return False, f"「{clean_q}」命中多个目标，请发全名：{names}"
+
+                resolved_kind, chosen_item = chosen
+                target_id = str(chosen_item.get("id") or chosen_item.get("thread_id") or chosen_item.get("threadId") or "").strip()
+                label = str(chosen_item.get("displayName") or chosen_item.get("label") or chosen_item.get("name") or clean_q).strip()
+                if not target_id:
+                    return False, f"未能识别「{label}」的会话 ID"
+                try:
+                    if resolved_kind == "group":
+                        resp = request_local_json(
+                            "/group-permission",
+                            payload={
+                                "recipient_id": target_id,
+                                "mode": "allowlist" if enabled else "observe",
+                                "auto_reply": bool(enabled),
+                            },
+                            timeout_seconds=5.0,
+                        )
+                    else:
+                        resp = request_local_json(
+                            "/contact-policy",
+                            payload={
+                                "recipient_id": target_id,
+                                "mode": "allowlist" if enabled else "observe",
+                                "managed": bool(enabled),
+                                "auto_reply": bool(enabled),
+                            },
+                            timeout_seconds=5.0,
+                        )
+                    if not resp.get("ok"):
+                        return False, f"更新权限失败：{resp.get('error') or '未知错误'}"
+                except Exception as exc:
+                    return False, f"更新权限失败：{exc}"
+                action_zh = "已接管" if enabled else "已取消接管"
+                kind_zh = "群" if resolved_kind == "group" else "私聊"
+                hint = ""
+                if enabled:
+                    health = _get_health() or {}
+                    if not health.get("auto_send_reply"):
+                        hint = "（当前全局自动回复为暂停，发「恢复」即可生效）"
+                return True, f"{action_zh}{kind_zh}「{label}」{hint}"
+
+            def _add_pack_stickers(pack_query: str, captions: list[str]) -> tuple[bool, str]:
+                """从已添加的微信表情商店专辑按名称匹配并入库到 wechat_sticker_index。"""
+                import sqlite3
+                import subprocess
+
+                wx_bin = ROOT / "runtime_data" / "agent-wechat-mahjong-listener" / "bin-v4.8.0" / "wx-v4.8.0-darwin-arm64"
+                data_dir = ROOT / "runtime_data" / "agent-wechat-mahjong-listener" / "profile-v3.2.0"
+                if not wx_bin.is_file() or not data_dir.is_dir():
+                    return False, "本机未找到 wx 表情工具路径"
+                try:
+                    packs_raw = subprocess.check_output(
+                        [str(wx_bin), "--data-dir", str(data_dir), "--json", "stickers", "packs", "list"],
+                        text=True,
+                        timeout=10.0,
+                    )
+                    packs_data = json.loads(packs_raw)
+                    packs = [p for p in (packs_data.get("items") or []) if isinstance(p, dict)]
+                except Exception as exc:
+                    return False, f"读取表情商店专辑失败：{exc}"
+                matched_packs = [p for p in packs if pack_query in str(p.get("name") or "")]
+                if not matched_packs:
+                    return False, f"未在已添加专辑中找到「{pack_query}」"
+                if len(matched_packs) > 1:
+                    exact_packs = [p for p in matched_packs if str(p.get("name") or "").strip() == pack_query]
+                    if len(exact_packs) == 1:
+                        matched_packs = exact_packs
+                    else:
+                        names = "、".join(str(p.get("name") or "") for p in matched_packs[:5])
+                        return False, f"命中多个专辑，请发更全名称：{names}"
+                pack = matched_packs[0]
+                pack_id = str(pack.get("id") or "").strip()
+                pack_name = str(pack.get("name") or pack_query).strip()
+                try:
+                    items_raw = subprocess.check_output(
+                        [str(wx_bin), "--data-dir", str(data_dir), "--json", "stickers", "packs", "items", pack_id],
+                        text=True,
+                        timeout=10.0,
+                    )
+                    items_data = json.loads(items_raw)
+                    items = items_data if isinstance(items_data, list) else (items_data.get("items") or items_data.get("stickers") or [])
+                except Exception as exc:
+                    return False, f"读取「{pack_name}」表情列表失败：{exc}"
+                selected: list[dict[str, Any]] = []
+                if captions:
+                    for item in items:
+                        cap = str(item.get("caption") or "").strip()
+                        if cap and any(want in cap for want in captions):
+                            selected.append(item)
+                else:
+                    selected = [item for item in items if isinstance(item, dict) and item.get("id")][:24]
+                if not selected:
+                    return False, f"在「{pack_name}」中未找到匹配表情：{'、'.join(captions)}"
+                db_path = resolve_sticker_index_db_path()
+                account_id = os.getenv("MAHJONG_AGENT_WECHAT_ACCOUNT", "").strip() or "account-9110236870301850423"
+                added_names: list[str] = []
+                try:
+                    with sqlite3.connect(db_path, timeout=5.0) as conn:
+                        cols = {r[1] for r in conn.execute("PRAGMA table_info(wechat_sticker_index)").fetchall()}
+                        if "pack_id" not in cols:
+                            conn.execute("ALTER TABLE wechat_sticker_index ADD COLUMN pack_id TEXT NOT NULL DEFAULT ''")
+                        for item in selected:
+                            sid = str(item.get("id") or "").strip()
+                            cap = str(item.get("caption") or "表情").strip()
+                            if not sid:
+                                continue
+                            meaning = f"{pack_name}「{cap}」表情，用于熟人私聊或群聊中自然表达{cap}情绪与接梗。"
+                            suitable = json.dumps([f"熟人或老铁群聊中表达{cap}情绪或接梗斗图"], ensure_ascii=False)
+                            avoid = json.dumps(["处理严肃投诉或正式纠纷时不用"], ensure_ascii=False)
+                            conn.execute(
+                                """INSERT OR REPLACE INTO wechat_sticker_index
+                                   (account_id, sticker_id, meaning, suitable_contexts, avoid_contexts, enabled, revision, pack_id)
+                                   VALUES (?, ?, ?, ?, ?, 1, 1, ?)""",
+                                (account_id, sid, meaning, suitable, avoid, pack_id),
+                            )
+                            added_names.append(cap)
+                        conn.commit()
+                except Exception as exc:
+                    return False, f"写入表情索引库失败：{exc}"
+                preview = "、".join(added_names[:8]) + ("等" if len(added_names) > 8 else "")
+                return True, f"已从「{pack_name}」入库 {len(added_names)} 张表情：{preview}"
+
             llm = runtime.llm_client if isinstance(runtime.llm_client, OpenAICompatibleAgentClient) else None
             outcome = handle_owner_self_chat_command(
                 text=text,
@@ -5872,6 +6354,8 @@ def _dispatch_owner_self_chat_sidecar(
                 outreach_manager=PROACTIVE_OUTREACH_MANAGER,
                 get_allowed_recipients=_get_allowed_recipients,
                 send_outreach_dm=_send_outreach_dm,
+                toggle_takeover=_toggle_takeover,
+                add_pack_stickers=_add_pack_stickers,
             )
             try:
                 if outcome.ack_text:
@@ -5976,6 +6460,15 @@ def record_agent_wechat_self_message(runtime: AgentRuntime, payload: dict, *, tr
                 source_message_id=str(source_id),
                 trace_id=trace_id,
             )
+            _dispatch_owner_quote_feedback_sidecar(
+                runtime=runtime,
+                payload=payload,
+                conversation_id=room_conv,
+                is_room=True,
+                thread_id=thread_id,
+                owner_text=str(room_text).strip(),
+                trace_id=trace_id,
+            )
         audit["reason"] = "group_owner_reply_observed"
         return result
     conversation_id = payload.get("conversation_id")
@@ -5992,7 +6485,7 @@ def record_agent_wechat_self_message(runtime: AgentRuntime, payload: dict, *, tr
         )
         audit.update(reason="private_banter_mode_updated", banter_mode_enabled=banter_toggle)
         return result
-    own_username = str(payload.get("sender_id") or "").strip()
+    own_username = str(raw.get("senderId") or os.getenv("MAHJONG_AGENT_WECHAT_OWN_USERNAME") or "").strip()
     if is_owner_self_chat_thread(thread_id, own_username=own_username):
         if text.strip():
             _dispatch_owner_self_chat_sidecar(
@@ -6016,7 +6509,20 @@ def record_agent_wechat_self_message(runtime: AgentRuntime, payload: dict, *, tr
         occurred_at=occurred_at, trace_id=trace_id,
         server_id=raw["server_id"] if isinstance(raw.get("server_id"), str) else "",
     )
-    audit.update(reason="owner_reply_recorded", deduplicated=not inserted)
+    quote_feedback_dispatched = _dispatch_owner_quote_feedback_sidecar(
+        runtime=runtime,
+        payload=payload,
+        conversation_id=str(conversation_id),
+        is_room=False,
+        thread_id=thread_id,
+        owner_text=text,
+        trace_id=trace_id,
+    )
+    audit.update(
+        reason="owner_reply_recorded",
+        deduplicated=not inserted,
+        quote_feedback_dispatched=quote_feedback_dispatched,
+    )
     return result
 
 
@@ -6205,7 +6711,7 @@ def route_channel_raw_to_agent(
                 agent_wechat_self_message(payload)
                 and is_owner_self_chat_thread(
                     str(raw_id or ""),
-                    own_username=str(payload.get("sender_id") or raw.get("senderId") or "").strip(),
+                    own_username=str(raw.get("senderId") or os.getenv("MAHJONG_AGENT_WECHAT_OWN_USERNAME") or "").strip(),
                 )
             )
             observe_only = (
@@ -6583,7 +7089,7 @@ def open_local_control_request(path: str, *, payload: dict | None = None, timeou
     if not use_bridge and not outbound_token and path.partition("?")[0] in (
         "/deliver-ingress-reply", "/typing", "/contacts/refresh", "/contact-policy", "/contact-policy/refresh",
         "/permission-roster", "/group-permission", "/console-conversations", "/console-conversation",
-        "/send-image", "/send-sticker", "/stickers", "/stickers/preview", FRIEND_REQUESTS_PATH,
+        "/send-image", "/send-file", "/send-sticker", "/stickers", "/stickers/preview", FRIEND_REQUESTS_PATH,
         "/moments", "/moments/detail", "/moments/like", "/moments/unlike", "/group-members",
     ):
         outbound_token = runtime_api_token()
@@ -6775,7 +7281,7 @@ WECHATY_CONTROL_ACTIONS = {f"{WECHATY_CONTROL_PATH}/{name}": f"/{name}"
 
 def wechat_console_bridge(path: str, *, payload: dict | None = None, timeout_seconds: float = 5.0) -> tuple[dict, int]:
     """复用 Runtime 配置与令牌，只把预定操作和适配器状态交给控制台。"""
-    sending = path in {"/send", "/send-image", "/send-sticker"}
+    sending = path in {"/send", "/send-image", "/send-file", "/send-sticker"}
     try:
         return request_local_json(path, payload=payload, timeout_seconds=timeout_seconds), 200
     except HTTPError as error:
@@ -6796,6 +7302,12 @@ def wechat_console_bridge(path: str, *, payload: dict | None = None, timeout_sec
         ):
             return {"ok": False, "error": "wechat_image_send_unsupported",
                     "message": "当前微信适配器不支持发送图片。"}, 501
+        if path == "/send-file" and (
+            (error.code == 404 and reason in (None, "not found"))
+            or (error.code == 501 and details.get("code") == "wechat_file_send_unsupported")
+        ):
+            return {"ok": False, "error": "wechat_file_send_unsupported",
+                    "message": "当前微信适配器不支持发送文件。"}, 501
         if sending and error.code == 409:
             if reason == "send channel is disabled":
                 return {"ok": False, "error": "wechat_send_channel_disabled",
@@ -7272,8 +7784,9 @@ def send_wechat_console_message(runtime: AgentRuntime, payload: object) -> tuple
     text = payload.get("text")
     request_id = payload.get("request_id")
     has_image = "image" in payload
+    has_file = "file" in payload
     has_sticker = "sticker_id" in payload
-    attachment = has_image or has_sticker
+    attachment = has_image or has_file or has_sticker
     if (not isinstance(recipient, str) or not 0 < len(recipient) <= 256
             or re.search(r"[\s\x00-\x1f\x7f]", recipient) or kind not in ("direct", "group")
             or (not attachment and (not isinstance(text, str) or not text.strip()))
@@ -7312,6 +7825,41 @@ def send_wechat_console_message(runtime: AgentRuntime, payload: object) -> tuple
         bridge_content = {"image": image}
         # 锚点只保存图片摘要。原始内容只随本次鉴权请求送给适配器，不进入上下文或追踪。
         content_intent = {"content_type": content_type, "sha256": hashlib.sha256(content).hexdigest()}
+    elif has_file:
+        send_path = "/send-file"
+        if raw_quote is not None:
+            return {"ok": False, "error": "invalid_wechat_quote", "message": "发送文件时暂不支持引用消息。"}, 400
+        file_obj = payload["file"]
+        if (set(payload) - {"recipient_id", "kind", "request_id", "file", *BRIDGE_BINDING_FIELDS}
+                or not isinstance(file_obj, dict)
+                or not set(file_obj).issubset({"filename", "content_type", "content_base64"})
+                or not isinstance(file_obj.get("filename"), str)
+                or not isinstance(file_obj.get("content_base64"), str)
+                or ("content_type" in file_obj and not isinstance(file_obj["content_type"], str))):
+            return {"ok": False, "error": "invalid_wechat_file", "message": "每次请单独发送一个文件。"}, 400
+        filename = file_obj["filename"].strip()
+        if (not filename or len(filename) > 255 or re.search(r"[\\/\x00-\x1f\x7f]", filename)
+                or filename in {".", ".."}):
+            return {"ok": False, "error": "invalid_wechat_file", "message": "文件名无效，请重新选择文件。"}, 400
+        content_type = (file_obj.get("content_type") or "").strip() or "application/octet-stream"
+        if len(content_type) > 128 or re.search(r"[\r\n\x00-\x1f\x7f]", content_type):
+            return {"ok": False, "error": "invalid_wechat_file", "message": "文件类型无效。"}, 400
+        encoded = file_obj["content_base64"]
+        if len(encoded) > WECHAT_MANUAL_FILE_MAX_BASE64:
+            return {"ok": False, "error": "wechat_file_too_large", "message": "文件最大支持 20 MiB。"}, 413
+        try:
+            content = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            return {"ok": False, "error": "invalid_wechat_file", "message": "无法读取文件，请重新粘贴或选择。"}, 400
+        if not content:
+            return {"ok": False, "error": "invalid_wechat_file", "message": "不支持发送空文件。"}, 400
+        if len(content) > WECHAT_MANUAL_FILE_MAX_BYTES:
+            return {"ok": False, "error": "wechat_file_too_large", "message": "文件最大支持 20 MiB。"}, 413
+        if base64.b64encode(content).decode("ascii") != encoded:
+            return {"ok": False, "error": "invalid_wechat_file", "message": "无法读取文件，请重新粘贴或选择。"}, 400
+        bridge_content = {"file": {"filename": filename, "content_type": content_type, "content_base64": encoded}}
+        # 锚点只保存文件名与摘要。原始内容只随本次鉴权请求送给适配器，不进入上下文或追踪。
+        content_intent = {"filename": filename, "content_type": content_type, "sha256": hashlib.sha256(content).hexdigest()}
     elif has_sticker:
         send_path = "/send-sticker"
         sticker_id = payload["sticker_id"]
@@ -9293,9 +9841,9 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._json({"error": "invalid_content_length"}, status=400)
             return
-        image_capable = (urlparse(self.path).path == "/api/wechat/send"
+        media_capable = (urlparse(self.path).path == "/api/wechat/send"
                          and self.headers.get_content_type() == "application/json")
-        request_limit = max(MAX_REQUEST_BYTES, WECHAT_MANUAL_IMAGE_REQUEST_BYTES) if image_capable else MAX_REQUEST_BYTES
+        request_limit = max(MAX_REQUEST_BYTES, WECHAT_MANUAL_FILE_REQUEST_BYTES) if media_capable else MAX_REQUEST_BYTES
         if length < 0 or length > request_limit:
             self._json(
                 {"error": "request_too_large", "max_request_bytes": request_limit},
@@ -9412,15 +9960,23 @@ class AgentRuntimeHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/wechat/send":
             payload = self._read_json()
-            # 额外的请求体空间只供图片使用；文字仍受原有配置约束。
+            # 额外的请求体空间只供图片/文件使用；文字仍受原有配置约束。
             image_request = isinstance(payload, dict) and "image" in payload
+            file_request = isinstance(payload, dict) and "file" in payload
             if image_request and self.headers.get_content_type() != "application/json":
                 self._json({"error": "wechat_image_json_required", "message": "发送图片需要 JSON 请求。"}, status=415)
+                return
+            if file_request and self.headers.get_content_type() != "application/json":
+                self._json({"error": "wechat_file_json_required", "message": "发送文件需要 JSON 请求。"}, status=415)
                 return
             if isinstance(payload, dict) and "sticker_id" in payload and self.headers.get_content_type() != "application/json":
                 self._json({"error": "wechat_sticker_json_required", "message": "发送表情需要 JSON 请求。"}, status=415)
                 return
-            request_limit = WECHAT_MANUAL_IMAGE_REQUEST_BYTES if image_request else MAX_REQUEST_BYTES
+            request_limit = (
+                WECHAT_MANUAL_FILE_REQUEST_BYTES if file_request
+                else WECHAT_MANUAL_IMAGE_REQUEST_BYTES if image_request
+                else MAX_REQUEST_BYTES
+            )
             if int(self.headers.get("Content-Length") or "0") > request_limit:
                 self._json({"error": "request_too_large", "max_request_bytes": request_limit}, status=413)
                 return

@@ -43,6 +43,10 @@ _RESUME_AUTO_COMMANDS = frozenset({"恢复", "/恢复", "开启自动回复", "�
 _EMERGENCY_STOP_COMMANDS = frozenset({"全停", "急停", "/急停", "关闭发送", "总闸关"})
 _STATUS_COMMANDS = frozenset({"状态", "/状态", "查状态", "在线状态"})
 _OUTREACH_TRIGGER_RE = re.compile(r"^(?:/?摇人|主动问打牌|主动摇人)(?:\s+(.*))?$")
+_TAKEOVER_GROUP_RE = re.compile(r"^(?:(取消|停止)接管群|接管群)\s*(.+?)\s*$")
+_TAKEOVER_DIRECT_EXPLICIT_RE = re.compile(r"^(?:(取消|停止)接管(?:私聊|和)|接管(?:私聊|和))\s*(.+?)(?:的聊天)?\s*$")
+_TAKEOVER_AUTO_RE = re.compile(r"^(?:(取消|停止)接管|接管)\s*(.+?)(?:的聊天)?\s*$")
+_ADD_STICKER_RE = re.compile(r"^(?:添加|加|入库)(?:表情包|表情专辑|表情)\s+(.+?)\s*$")
 _URL_ONLY_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
 
 
@@ -125,6 +129,8 @@ def handle_owner_self_chat_command(
     get_allowed_recipients: Callable[[], list[dict[str, str]]] | None = None,
     send_outreach_dm: Callable[[str, str, str], bool] | None = None,
     outreach_delay_range: tuple[float, float] = (2.0, 4.0),
+    toggle_takeover: Callable[[str, str, bool], tuple[bool, str]] | None = None,
+    add_pack_stickers: Callable[[str, list[str]], tuple[bool, str]] | None = None,
     current_time: datetime | None = None,
 ) -> SelfChatSidecarResult:
     """处理老板在微信自聊或 ``filehelper`` 发出的消息；无关内容静默忽略，执行成功后返回极简确认。"""
@@ -168,6 +174,48 @@ def handle_owner_self_chat_command(
             action="status",
             ack_text=f"{SELF_CHAT_ACK_PREFIX} 在线 | 自动回复:{auto_on} | 总闸:{send_on} | 语料:{sample_count}条",
         )
+
+    # 1.2 确定性接管 / 取消接管群聊或私聊（唯一命中目标后走受控权限接口，绝不盲开）。
+    if callable(toggle_takeover):
+        grp_match = _TAKEOVER_GROUP_RE.match(raw)
+        if grp_match:
+            enabled = not bool(grp_match.group(1))
+            query = str(grp_match.group(2) or "").strip()
+            if query:
+                ok, detail = toggle_takeover("group", query, enabled)
+                return SelfChatSidecarResult(
+                    action="takeover_group_enabled" if (ok and enabled) else "takeover_group_disabled" if ok else "takeover_group_failed",
+                    ack_text=f"{SELF_CHAT_ACK_PREFIX} {detail}",
+                )
+        if raw.startswith(("接管", "取消接管", "停止接管")):
+            dm_match = _TAKEOVER_DIRECT_EXPLICIT_RE.match(raw)
+            auto_match = None if dm_match else _TAKEOVER_AUTO_RE.match(raw)
+            chosen_match = dm_match or auto_match
+            target_kind = "direct" if dm_match else "auto"
+            if chosen_match:
+                enabled = not bool(chosen_match.group(1))
+                query = str(chosen_match.group(2) or "").strip()
+                if query:
+                    ok, detail = toggle_takeover(target_kind, query, enabled)
+                    action_prefix = "takeover_direct" if target_kind == "direct" else "takeover_auto"
+                    return SelfChatSidecarResult(
+                        action=f"{action_prefix}_enabled" if (ok and enabled) else f"{action_prefix}_disabled" if ok else f"{action_prefix}_failed",
+                        ack_text=f"{SELF_CHAT_ACK_PREFIX} {detail}",
+                    )
+
+    # 1.3 确定性添加微信商店表情包入库（如：添加表情 贴吧 开心 微微一笑 / 添加表情专辑 水豚噜噜）。
+    if callable(add_pack_stickers):
+        stk_match = _ADD_STICKER_RE.match(raw)
+        if stk_match:
+            tokens = [tok.strip() for tok in re.split(r"[\s,，、]+", str(stk_match.group(1) or "").strip()) if tok.strip()]
+            if tokens:
+                pack_query = tokens[0]
+                captions = [] if (len(tokens) == 1 or tokens[1:] == ["全部"]) else tokens[1:]
+                ok, detail = add_pack_stickers(pack_query, captions)
+                return SelfChatSidecarResult(
+                    action="add_pack_stickers" if ok else "add_pack_stickers_failed",
+                    ack_text=f"{SELF_CHAT_ACK_PREFIX} {detail}",
+                )
 
     # 1.5 主动摇人触发与一键批复（仅在接入 outreach_manager 时启用）。
     if outreach_manager is not None:

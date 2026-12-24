@@ -14,7 +14,7 @@ from mahjong_agent_runtime.domains.memory_consolidation import (
     consolidate_customer_memory,
     parse_consolidation_operations,
 )
-from mahjong_agent_runtime.models import ConversationRole, ConversationTurn, UserMessage, now
+from mahjong_agent_runtime.models import ConversationRole, ConversationTurn, CustomerProfile, UserMessage, now
 from mahjong_agent_runtime.retrieval import LocalSearchDocument, rank_documents_fts5
 from mahjong_agent_runtime.stores.memory import InMemoryAgentStore
 from mahjong_agent_runtime.stores.sqlite import SQLiteAgentStore
@@ -224,6 +224,50 @@ class MemoryConsolidationTests(unittest.TestCase):
         still_active = store.list_customer_memory_facts("wxid_other", active_only=True)
         self.assertEqual(len(still_active), 1)
         self.assertEqual(still_active[0].content, "他人原始记忆")
+
+    def test_consolidate_injects_only_current_customer_profile_facts(self) -> None:
+        """验证记忆整理器仅注入当前客户的稳定 profile_facts，不串入私有备注或他人档案。"""
+        store = InMemoryAgentStore()
+        store.upsert_customer(
+            CustomerProfile(
+                customer_id="wxid_lin",
+                display_name="林霭",
+                profile_facts=["阿里拍卖测试工程师（P6）", "经常加班到凌晨"],
+                private_remark="老板私有备注不应注入",
+            )
+        )
+        store.upsert_customer(
+            CustomerProfile(
+                customer_id="wxid_other",
+                display_name="其他人",
+                profile_facts=["字节前端工程师"],
+            )
+        )
+        conv_id = "wechaty:contact:wxid_lin"
+        store.record_owner_reply(
+            conv_id,
+            customer_id="wxid_lin",
+            turn=ConversationTurn(
+                role=ConversationRole.ASSISTANT,
+                content="字节的升降桌是真的舒服",
+                trace_id="t-owner-self",
+                sender_name="老板",
+                metadata={"reply_author": "owner", "source_message_id": "m-owner-self", "delivery_status": "delivered"},
+            ),
+        )
+        stub_llm = _StubLLMClient('{"operations": []}')
+        written = consolidate_customer_memory(
+            store=store,
+            llm_client=stub_llm,
+            conversation_id=conv_id,
+            customer_id="wxid_lin",
+        )
+        self.assertEqual(written, [])
+        prompt_payload = json.loads(stub_llm.calls[0][1]["content"])
+        self.assertEqual(prompt_payload["known_profile_facts"], ["阿里拍卖测试工程师（P6）", "经常加班到凌晨"])
+        payload_text = json.dumps(prompt_payload, ensure_ascii=False)
+        self.assertNotIn("老板私有备注不应注入", payload_text)
+        self.assertNotIn("字节前端工程师", payload_text)
 
 
 if __name__ == "__main__":
