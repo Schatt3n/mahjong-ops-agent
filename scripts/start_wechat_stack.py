@@ -570,6 +570,39 @@ class Stack:
                     raise KeyboardInterrupt
 
 
+def _warn_if_wx_registry_points_outside_repo(data_dir: Path, repo_root: Path) -> None:
+    """只读检查 wx registry.sqlite 的 profile_path/keys_file，发现指向仓库外部或缺失时告警。"""
+    import sqlite3
+
+    reg_path = data_dir / "registry.sqlite"
+    if not reg_path.is_file():
+        return
+    try:
+        resolved_root = repo_root.resolve()
+        with sqlite3.connect(f"file:{reg_path}?mode=ro", uri=True, timeout=2.0) as conn:
+            paths: list[tuple[str, str]] = []
+            for row in conn.execute("SELECT id, profile_path FROM accounts WHERE removed_at IS NULL"):
+                if row and row[1]:
+                    paths.append((f"account:{row[0]}:profile_path", str(row[1])))
+            for row in conn.execute("SELECT account_id, keys_file FROM account_settings"):
+                if row and row[1]:
+                    paths.append((f"account:{row[0]}:keys_file", str(row[1])))
+        for label, raw_path in paths:
+            target = Path(raw_path).expanduser()
+            if not target.exists():
+                print(f"[警告] agent-wechat {label} 指向不存在的路径：{raw_path}", file=sys.stderr)
+                continue
+            try:
+                target.resolve().relative_to(resolved_root)
+            except ValueError:
+                print(
+                    f"[警告] agent-wechat {label} 指向当前仓库外部路径：{raw_path}（清理外部目录时存在误删风险）",
+                    file=sys.stderr,
+                )
+    except Exception:
+        return
+
+
 def start(stack: Stack, *, restore_switches: dict[str, bool] | None = None) -> None:
     """校验回环配置，并按账号在线、Runtime 就绪、适配器就绪的顺序启动。"""
     upstream = urlsplit(os.getenv("MAHJONG_AGENT_WECHAT_BASE_URL") or f"http://{HOST}:6174")
@@ -608,6 +641,9 @@ def start(stack: Stack, *, restore_switches: dict[str, bool] | None = None) -> N
     node = resolve_node(stack) if not adapter_existing else None
     if not wx_existing and not wx_bin:
         wx_bin = bootstrap_tool("wx", stack)
+
+    # 启动前自检 wx registry.sqlite，防止历史迁移残留的跨目录 profile_path/keys_file 被误删引发故障。
+    _warn_if_wx_registry_points_outside_repo(data_dir, ROOT)
 
     if not wx_existing:
         # wx 持有旧目录的单写者锁，已被其他服务打开时会拒绝启动。
