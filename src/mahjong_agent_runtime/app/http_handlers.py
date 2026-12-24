@@ -379,20 +379,6 @@ class BaseAgentRuntimeHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._json({"error": "unauthorized"}, status=401)
             return
-        if parsed.path == "/api/metrics/daily":
-            query = parse_qs(parsed.query)
-            raw_days = (query.get("days") or ["7"])[0]
-            try:
-                days = max(1, min(90, int(raw_days)))
-            except ValueError:
-                days = 7
-            report = compute_daily_metrics(
-                self._app_module.TRACE_PATH,
-                owner_voice_dir=self._app_module.ROOT / "runtime_data" / "owner-voice",
-                days=days,
-            )
-            self._json(report, no_store=True)
-            return
         client_key = self.client_address[0] if self.client_address else "unknown"
         if not self._app_module.REQUEST_RATE_LIMITER.allow(client_key):
             self._json({"error": "rate_limit_exceeded"}, status=429)
