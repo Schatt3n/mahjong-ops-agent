@@ -196,7 +196,8 @@ def _source_and_game(store, *, conversation_id, sender_id, trace_id, game_id, at
     if own_game is not None and sender_id in active_game_participant_ids(own_game):
         raise ValueError(
             "你本人已在这张桌的席位中（或该桌已满员），本工具仅支持未入席候选人对缺人局发起改条件入局，"
-            "不支持替已占席或已满桌直接改期或联系同桌；请勿重复调用 search_current_games，直接据实向客户说明并引导协商。"
+            "不支持用本工具直接改期；若需向同桌询问能否等待或协商替补，请按外发权限使用 create_outbound_message_drafts "
+            "或直接据实向客户说明并引导协商，切勿重复调用 search_current_games。"
         )
     _, observed, lookup_scope = _same_turn_evidence(store, conversation_id, sender_id, trace_id, game_id)
     if observed is None:
