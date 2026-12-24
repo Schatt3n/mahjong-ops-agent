@@ -2074,7 +2074,9 @@ def test_main_app_imports_stable_runtime_package() -> None:
 
 
 def test_app_uses_public_runtime_coordination_and_review_boundaries() -> None:
-    text = SCRIPT.read_text(encoding="utf-8")
+    app_pkg_dir = SCRIPT.parent.parent / "src" / "mahjong_agent_runtime" / "app"
+    files = [SCRIPT, *sorted(app_pkg_dir.glob("*.py"))]
+    text = "\n".join(path.read_text(encoding="utf-8") for path in files)
 
     assert "runtime.conversation_lock(" in text
     assert "runtime.action_processor.review_customer_visible_content(" in text
