@@ -37,9 +37,10 @@ _SUSPECT_FEEDBACK_RE = re.compile(
 _REFLECT_SYSTEM_PROMPT = (
     "你是微信群聊拟真度旁路复盘助手。你会看到：Agent 刚才以群主/本人身份在朋友群里发的一句话、"
     "发送前的群聊上下文，以及发送后群友的真实反馈或本人（我）的介入点评。\n"
-    "请客观判断这次发言是否被群友看出来是 AI、或者显得很假/答非所问/抢话串台。\n"
+    "请先核对归因相关性，再客观判断这次发言是否被群友看出来是 AI、或者显得很假/答非所问/抢话串台。\n"
     "注意区分：\n"
-    "- 若出现「我(本人介入/点评)」，本人的评价与纠偏权重最高：本人指出哪里像 AI、哪里答非所问或解释露馅原因 → exposed_as_ai=true；\n"
+    "- **先防归因错位**：若后续群友或本人（我）的发言明显是在回应另一条新消息或新话题，与 `agent_reply` 无关 → reaction_type=unrelated, exposed_as_ai=false, avoid_next_time 留空；\n"
+    "- 若出现「我(本人介入/点评)」且明确针对 `agent_reply`，本人的评价与纠偏权重最高：本人指出哪里像 AI、哪里答非所问或解释露馅原因 → exposed_as_ai=true；\n"
     "- 真实露馅/显得怪（例如没看懂图、接错对象、语气端着、强行端水、莫名其妙扯无关话题）→ exposed_as_ai=true；\n"
     "- 群友只是日常互损拿“假人/人机”开玩笑，但回复本身其实很自然 → reaction_type=teasing_joke, exposed_as_ai=false；\n"
     "- 群友自然接梗或本人称赞回复自然精准 → reaction_type=natural_accepted, exposed_as_ai=false。\n\n"
@@ -47,7 +48,7 @@ _REFLECT_SYSTEM_PROMPT = (
     '{"exposed_as_ai": false, "reaction_type": "natural_accepted", "why_exposed": "", "avoid_next_time": "", "member_alias_facts": []}\n'
     "要求：avoid_next_time 仅在 exposed_as_ai=true 或 reaction_type=awkward_context 时填写，"
     "必须是 1 条 ≤30 字的通用可复用行为原则，严禁出现具体人名或单句原话；"
-    "若对话中明确指出了本群某位成员的外号/缩写指代（例如某外号对应某群友、不是本人），可将其提炼为简短事实放入 member_alias_facts（每条 ≤30 字），否则返回空数组。"
+    "若对话中明确指出了本群某位成员的外号/缩写指代（例如某外号对应某群友真实姓名/昵称、不是本人），可将其提炼为简短事实放入 member_alias_facts（每条 ≤30 字；不要记录“某位成员/某个群友的外号”等空洞废话），否则返回空数组。"
 )
 
 _INTEREST_SUMMARY_SYSTEM_PROMPT = (
@@ -342,10 +343,32 @@ def load_room_member_aliases(state_path: Path | None, room_id: str) -> list[str]
     return [str(item).strip()[:60] for item in entries if str(item or "").strip()][:12]
 
 
+_ALIAS_MAPPING_SEP_RE = re.compile(r"[=＝:：]|即|指")
+_ALIAS_SUBJECT_RE = re.compile(r"^[\"'“”‘’「」《》\s]*([^\s=＝:：即指，,（(]{2,16})")
+
+
+def _alias_subject_key(fact: str) -> str:
+    """提取外号事实的主体称呼键，用于按实体去重（如避免同一外号重复写多条）。"""
+    match = _ALIAS_SUBJECT_RE.match(str(fact or "").strip())
+    if not match:
+        return ""
+    return match.group(1).strip().lower()
+
+
+def _is_structured_alias_fact(fact: str) -> bool:
+    """结构化格式校验：外号事实须具备明确的“称呼 -> 对象”映射分隔符且长度合规。"""
+    text = str(fact or "").strip()
+    return 4 <= len(text) <= 60 and bool(_ALIAS_MAPPING_SEP_RE.search(text))
+
+
 def _merge_room_member_aliases(state_path: Path, room_id: str, new_facts: list[str]) -> list[str]:
-    """将复盘识别出的本群人物外号指代去重合并写入状态文件，仅影响当前群。"""
+    """将复盘识别出的本群人物外号指代去重合并写入状态文件，校验映射结构并按主体称呼去重。"""
     rid = str(room_id or "").strip()
-    cleaned = [str(item).strip()[:60] for item in (new_facts or []) if str(item or "").strip()]
+    cleaned = [
+        str(item).strip()[:60]
+        for item in (new_facts or [])
+        if _is_structured_alias_fact(str(item or ""))
+    ]
     if not rid or not cleaned:
         return []
     existing_state: dict[str, Any] = {}
@@ -359,10 +382,22 @@ def _merge_room_member_aliases(state_path: Path, room_id: str, new_facts: list[s
     mapping = existing_state.get("room_member_aliases")
     if not isinstance(mapping, dict):
         mapping = {}
-    current = [str(item).strip()[:60] for item in (mapping.get(rid) or []) if str(item or "").strip()]
+    current = [
+        str(item).strip()[:60]
+        for item in (mapping.get(rid) or [])
+        if _is_structured_alias_fact(str(item or ""))
+    ]
+    existing_subjects = {_alias_subject_key(item) for item in current if _alias_subject_key(item)}
     for fact in cleaned:
-        if fact not in current:
-            current.append(fact)
+        if fact in current:
+            continue
+        subj = _alias_subject_key(fact)
+        if subj and subj in existing_subjects:
+            # 同一外号实体已有记录，避免无限堆叠重复描述。
+            continue
+        current.append(fact)
+        if subj:
+            existing_subjects.add(subj)
     mapping[rid] = current[-12:]
     existing_state.setdefault("version", 1)
     existing_state["updated_at"] = now().isoformat()
@@ -525,6 +560,9 @@ class GroupFriendEvolutionTracker:
                 return None
             if (ts - float(entry["sent_monotonic"])) > self._ttl:
                 self._pending.pop(rid, None)
+                return None
+            # 老板介入超过 4 分钟通常已是新话题，不再强行归因到旧 Agent 回复。
+            if is_owner_intervention and (ts - float(entry["sent_monotonic"])) > 240.0:
                 return None
             entry["followups"].append(
                 {

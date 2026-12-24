@@ -27,6 +27,29 @@ _MENTION_OTHER_RE = re.compile(r"@(?!所有人\b|all\b)\S+", re.IGNORECASE)
 _PAYMENT_OR_PRIVATE_RE = re.compile(r"收款码|二维码|转账|微信转|支付宝|发红包|🐴发出来|码发出来|我扫|转给你|AA")
 _RECALL_OR_SYSTEM_RE = re.compile(r"^\s*\[(?:message recalled|撤回|系统|type=\d+)\]\s*$", re.IGNORECASE)
 _HAS_MEANINGFUL_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+_SPAM_NORM_RE = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’\[\]（）()~\-—…]+")
+
+
+def _is_repeated_short_spam_bait(
+    current_text: str,
+    recent_public_messages: list[dict[str, str]],
+) -> bool:
+    """确定性同词刷屏/钓鱼退场护栏：群友重复刷同一短词且我方已表态过时，直接静默冷处理。"""
+    norm_cur = _SPAM_NORM_RE.sub("", str(current_text or "")).lower()
+    if not norm_cur or len(norm_cur) > 8:
+        return False
+    recent = [item for item in (recent_public_messages or [])[-12:] if isinstance(item, dict)]
+    last_same_idx = -1
+    same_count = 0
+    for idx, item in enumerate(recent):
+        norm_msg = _SPAM_NORM_RE.sub("", str(item.get("text") or "")).lower()
+        if norm_msg == norm_cur:
+            same_count += 1
+            last_same_idx = idx
+    if same_count < 1 or last_same_idx < 0:
+        return False
+    # 只要我方（本人或 Agent）在该同词之后已经发过言，再有人刷同一个短词一律冷处理不接茬。
+    return any(str(item.get("sender") or "").strip() == "我" for item in recent[last_same_idx + 1 :])
 
 
 class GroupVibeCooldownTracker:
@@ -141,6 +164,8 @@ def evaluate_group_vibe_banter(
     allowed, reason = precheck_group_vibe_candidate(current_text, min_length=min_text_length)
     if not allowed:
         return {"should_reply": False, "reply_to_user": "", "sticker_id": "", "reasoning_summary": "", "reason": reason}
+    if _is_repeated_short_spam_bait(current_text, recent_public_messages):
+        return {"should_reply": False, "reply_to_user": "", "sticker_id": "", "reasoning_summary": "", "reason": "repeated_spam_bait"}
     if cooldown is not None and not cooldown.can_banter(room_id):
         return {"should_reply": False, "reply_to_user": "", "sticker_id": "", "reasoning_summary": "", "reason": "cooldown_active"}
     if llm_client is None:

@@ -192,6 +192,42 @@ def fetch_wechat_image(ref: WeChatImageRef, representation: str, *, token: str, 
 
 
 _DEFAULT_STICKER_VISION_CACHE_DB = Path("data/agent_runtime.stickers.sqlite3")
+_RECENT_THREAD_MEDIA_LOCK = threading.Lock()
+_RECENT_THREAD_MEDIA_MD5: dict[str, dict[str, tuple[float, int]]] = {}
+_RECENT_THREAD_MEDIA_TTL_SECONDS = 1800.0
+
+
+def _record_thread_media_md5(thread_id: str, content_md5: str) -> int:
+    """记录同会话近期见过的图片/表情包字节 MD5，返回本次累计出现次数（>=2 表示与刚才重复）。"""
+    tid = str(thread_id or "").strip()
+    digest = str(content_md5 or "").strip()
+    if not tid or not digest:
+        return 1
+    now_mono = time.monotonic()
+    with _RECENT_THREAD_MEDIA_LOCK:
+        bucket = _RECENT_THREAD_MEDIA_MD5.setdefault(tid, {})
+        expired = [k for k, (ts, _) in bucket.items() if (now_mono - ts) > _RECENT_THREAD_MEDIA_TTL_SECONDS]
+        for k in expired:
+            bucket.pop(k, None)
+        _, prev_count = bucket.get(digest, (now_mono, 0))
+        count = prev_count + 1
+        bucket[digest] = (now_mono, count)
+        # 限制单会话内存桶容量，防止长周期运行无界增长。
+        if len(bucket) > 64:
+            oldest_key = min(bucket.items(), key=lambda item: item[1][0])[0]
+            bucket.pop(oldest_key, None)
+        return count
+
+
+def _annotate_repeated_media_description(kind: str, description: str, repeat_count: int) -> str:
+    """当同会话短期内重复收到同一字节指纹的图片/表情包时，显式标注避免模型误判为新图或多张不同图。"""
+    if repeat_count < 2:
+        return description
+    noun = "同一个表情包" if kind == "sticker" else "同一张图片"
+    prefix = f"[与本对话刚才发的是{noun}，第{repeat_count}次发送] "
+    if description.startswith(prefix):
+        return description
+    return f"{prefix}{description}"[:600]
 _STICKER_VISION_CACHE_DDL = (
     "CREATE TABLE IF NOT EXISTS wechat_sticker_vision_cache ("
     "content_md5 TEXT PRIMARY KEY, "
@@ -269,7 +305,8 @@ def recognize_wechat_image(
         return {"status": "unavailable", "reason": exc.reason}
 
     cache_db = _sticker_vision_cache_db_path() if ref.kind == "sticker" else None
-    content_md5 = hashlib.md5(media.content).hexdigest() if ref.kind == "sticker" else ""
+    content_md5 = hashlib.md5(media.content).hexdigest()
+    repeat_count = _record_thread_media_md5(ref.thread_id, content_md5)
     if ref.kind == "sticker":
         cached = _read_sticker_vision_cache(cache_db, content_md5)
         if cached is not None:
@@ -277,9 +314,11 @@ def recognize_wechat_image(
                 "status": "recognized",
                 "kind": ref.kind,
                 "source_message_id": ref.message_id,
-                "description": cached[0][:240],
+                "description": _annotate_repeated_media_description(ref.kind, cached[0][:240], repeat_count),
                 "visible_text": cached[1][:350],
                 "cache_hit": True,
+                "same_as_recent": repeat_count >= 2,
+                "repeat_count": repeat_count,
             }
 
     image_url = f"data:{media.mime};base64,{base64.b64encode(media.content).decode('ascii')}"
@@ -324,8 +363,10 @@ def recognize_wechat_image(
     visible_text = result["visible_text"].strip()[:1500]
     if ref.kind == "sticker":
         _write_sticker_vision_cache(cache_db, content_md5, description, visible_text)
+    annotated_desc = _annotate_repeated_media_description(ref.kind, description, repeat_count)
     return {"status": "recognized", "kind": ref.kind, "source_message_id": ref.message_id,
-            "description": description, "visible_text": visible_text,
+            "description": annotated_desc, "visible_text": visible_text,
+            "same_as_recent": repeat_count >= 2, "repeat_count": repeat_count,
             "completion": completion_diagnostics(answer)}
 
 

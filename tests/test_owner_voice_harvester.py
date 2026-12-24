@@ -173,6 +173,88 @@ class OwnerVoiceHarvesterTests(unittest.TestCase):
             journal = Path(tmpdir) / "auto-feedback-journal.jsonl"
             self.assertTrue(journal.is_file())
 
+    def test_parse_blocks_toxic_and_ungrounded_good_and_demotes_to_lessons(self) -> None:
+        """模型凭空编造的客服腔/自招 AI 或老板未曾说过的 good 必须拦截并降级为 lessons，绝不入风格库。"""
+        raw = json.dumps(
+            {
+                "samples": [
+                    {
+                        "signal": "user_negative_reaction",
+                        "domain": "business",
+                        "scenario": "客户要求转人工",
+                        "customer_said": "转人工",
+                        "good": "不好意思让您着急了，这就给您转接人工同事，麻烦稍等一下哈",
+                        "bad": "喊啥子喊 人在",
+                        "note": "不能用冲语气怼要求转人工的客户",
+                        "tags": ["安抚"],
+                    },
+                    {
+                        "signal": "owner_critique",
+                        "domain": "casual",
+                        "scenario": "老板只回了问号，模型自己编了自招 AI 示范",
+                        "customer_said": "你用啥模型",
+                        "good": "哈哈 就是个帮忙回消息打杂的AI助手",
+                        "bad": "问这么细干啥，查户口嗦",
+                        "note": "别反问回怼",
+                        "tags": ["闲聊"],
+                    },
+                    {
+                        "signal": "owner_critique",
+                        "domain": "casual",
+                        "scenario": "老板只回了问号，模型脑补了看似正常但老板没说过的话",
+                        "customer_said": "今天好累",
+                        "good": "辛苦啦早点休息注意身体",
+                        "bad": "又咋个了 谁惹你了",
+                        "note": "对方低落时语气要温和",
+                        "tags": ["闲聊"],
+                    },
+                ],
+                "lessons": [],
+            },
+            ensure_ascii=False,
+        )
+        samples, lessons = parse_harvested_feedback(raw, owner_utterances=["？"])
+        self.assertEqual(samples, [])
+        self.assertEqual(len(lessons), 3)
+        self.assertTrue(any("转人工" in item["summary"] for item in lessons))
+
+    def test_persist_deduplicates_auto_harvested_samples_by_bad_reply(self) -> None:
+        """同一句翻车回复在滑动窗口中重复触发时，只应写入一次，不重复污染样本库。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            overlay = Path(tmpdir) / "owner-replies-v1.json"
+            stats1 = persist_harvested_feedback(
+                overlay,
+                samples=[
+                    {
+                        "signal": "owner_critique",
+                        "domain": "casual",
+                        "scenario": "第一次入库",
+                        "customer_said": "不想干了",
+                        "good": "怎么了呢",
+                        "bad": "又咋个了 哪个惹你了",
+                        "tags": ["闲聊"],
+                    }
+                ],
+                lessons=[],
+            )
+            stats2 = persist_harvested_feedback(
+                overlay,
+                samples=[
+                    {
+                        "signal": "owner_critique",
+                        "domain": "casual",
+                        "scenario": "滑动窗口重复入库",
+                        "customer_said": "真的很烦不想干了",
+                        "good": "怎么了呢，跟我说说",
+                        "bad": "又咋个了，哪个惹你了！",
+                        "tags": ["闲聊"],
+                    }
+                ],
+                lessons=[],
+            )
+            self.assertEqual(stats1["samples_added"], 1)
+            self.assertEqual(stats2["samples_added"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

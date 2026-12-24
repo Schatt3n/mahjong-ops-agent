@@ -251,6 +251,62 @@ class GroupFriendEvolutionTests(unittest.TestCase):
             self.assertEqual(load_room_member_aliases(state_path, "room-a@chatroom"), ["jfgg = 刘峻甫（律），不是我本人"])
             self.assertEqual(load_room_member_aliases(state_path, "room-b@chatroom"), [])
 
+    def test_alias_merge_filters_noise_and_deduplicates_subject_and_owner_window_caps_at_4m(self) -> None:
+        """验证外号沉淀过滤空洞噪声并按称呼主体去重，且超过 4 分钟的老板发言不再错误归因到旧回复。"""
+        tracker = GroupFriendEvolutionTracker(observation_ttl_seconds=900.0)
+        tracker.record_agent_group_reply(
+            room_id="room-c@chatroom",
+            room_name="测试群C",
+            reply_text="这视频有点东西",
+            context_messages=[{"sender": "群友A", "text": "[分享链接]"}],
+            now_monotonic=100.0,
+        )
+        # 超过 4 分钟（240s）后老板在其他话题发问号，不应错误归因到 5 分钟前的视频回复。
+        self.assertIsNone(
+            tracker.collect_reflection_snapshot(
+                room_id="room-c@chatroom",
+                sender="我",
+                text="？",
+                is_owner_intervention=True,
+                now_monotonic=400.0,
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lessons_path = Path(tmp) / "lessons.jsonl"
+            state_path = Path(tmp) / "state.json"
+            stub = _StubEvolutionLLM(
+                [
+                    {
+                        "exposed_as_ai": False,
+                        "reaction_type": "natural_accepted",
+                        "why_exposed": "",
+                        "avoid_next_time": "",
+                        "member_alias_facts": [
+                            "尖哥 = tk421，群友不是本人",
+                            "尖哥：群成员，写Python",
+                            "无映射结构的纯描述废话",
+                        ],
+                    }
+                ]
+            )
+            run_sidecar_group_reflection(
+                snapshot={
+                    "room_id": "room-c@chatroom",
+                    "room_name": "测试群C",
+                    "trigger": "owner_critique",
+                    "agent_reply": "收到",
+                    "context_before": [],
+                    "followups": [],
+                },
+                llm_client=stub,
+                lessons_jsonl_path=lessons_path,
+                state_path=state_path,
+                trace_id="test-alias-dedup",
+            )
+            aliases = load_room_member_aliases(state_path, "room-c@chatroom")
+            self.assertEqual(aliases, ["尖哥 = tk421，群友不是本人"])
+
 
 if __name__ == "__main__":
     unittest.main()

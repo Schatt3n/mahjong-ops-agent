@@ -36,6 +36,12 @@ _SENSITIVE_OR_PROFANE_RE = re.compile(
     r"1[3-9]\d{9}|wxid_[a-zA-Z0-9_-]+|\b\d{15,18}[0-9Xx]?\b|"
     r"傻逼|操你|草泥马|他妈的|尼玛|废物|滚蛋|去死"
 )
+# 防自举投毒护栏：严禁反思模型编造的大厂客服腔或自招 AI 身份样本写入正式风格库。
+_TOXIC_GOOD_STYLE_RE = re.compile(
+    r"AI助手|小助手|人工客服|人工同事|转接人工|不好意思让您|为您服务|麻烦稍等一下|感谢您的理解",
+    re.IGNORECASE,
+)
+_NORMALIZE_MATCH_RE = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’\[\]（）()~\-—…]+")
 _TRIVIAL_REPLIES = frozenset({"好", "嗯", "行", "哦", "嗯嗯", "好的", "ok", "OK", "收到", "哈", "哈哈"})
 _VALID_SIGNALS = frozenset({"owner_demo", "owner_critique", "user_negative_reaction"})
 _VALID_DOMAINS = frozenset({"casual", "business"})
@@ -72,13 +78,55 @@ def _is_safe_text(text: str) -> bool:
     return not bool(_SENSITIVE_OR_PROFANE_RE.search(str(text or "")))
 
 
-def parse_harvested_feedback(raw_text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """校验并清洗模型提炼出的风格样本与复盘教训，返回 ``(samples, lessons)``。"""
+def _is_clean_good_style(text: str) -> bool:
+    """防自举投毒校验：拦截客服套话与自招 AI 身份表述进入风格库正样本。"""
+    return not bool(_TOXIC_GOOD_STYLE_RE.search(str(text or "")))
+
+
+def _normalize_for_match(text: str) -> str:
+    """去除标点与空白并转小写，用于校验提炼样本是否真正源自老板原话。"""
+    return _NORMALIZE_MATCH_RE.sub("", str(text or "")).lower()
+
+
+def _is_grounded_in_owner_utterances(good_text: str, owner_utterances: list[str] | tuple[str, ...]) -> bool:
+    """校验 ``good`` 是否真正来自对话流中的老板本人发言，防止反思模型凭空捏造正样本。"""
+    norm_good = _normalize_for_match(good_text)
+    if not norm_good:
+        return False
+    for raw in owner_utterances:
+        norm_owner = _normalize_for_match(raw)
+        if not norm_owner:
+            continue
+        if norm_good == norm_owner:
+            return True
+        # 允许模型仅做脱敏/截取子句，但核心文本须与老板原话高度重叠。
+        if len(norm_good) >= 3 and (norm_good in norm_owner or norm_owner in norm_good):
+            shorter = min(len(norm_good), len(norm_owner))
+            longer = max(len(norm_good), len(norm_owner))
+            if shorter / longer >= 0.45:
+                return True
+        common = sum(1 for ch in set(norm_good) if ch in norm_owner)
+        if common / max(1, len(set(norm_good))) >= 0.72 and min(len(norm_good), len(norm_owner)) >= 4:
+            return True
+    return False
+
+
+def parse_harvested_feedback(
+    raw_text: str,
+    *,
+    owner_utterances: list[str] | tuple[str, ...] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """校验并清洗模型提炼出的风格样本与复盘教训，返回 ``(samples, lessons)``。
+
+    当提供 ``owner_utterances``（本次对话流中真实老板手打原话列表）时，强校验 ``good`` 必须接地于
+    老板真实发言；模型凭空脑补的 ``good`` 会自动降级为仅记录 ``lessons``，彻底阻断自举投毒。
+    """
     payload = _extract_json_object(raw_text)
     if not isinstance(payload, dict):
         return [], []
 
     samples: list[dict[str, Any]] = []
+    demoted_lessons: list[dict[str, Any]] = []
     raw_samples = payload.get("samples")
     if isinstance(raw_samples, list):
         for item in raw_samples:
@@ -101,6 +149,20 @@ def parse_harvested_feedback(raw_text: str) -> tuple[list[dict[str, Any]], list[
                 continue
             if not all(_is_safe_text(part) for part in (scenario, customer_said, good, bad, note)):
                 continue
+            # 拦截客服腔/自招 AI 毒样本，或未经老板真实发言背书的模型脑补正样本。
+            grounded = True if owner_utterances is None else _is_grounded_in_owner_utterances(good, owner_utterances)
+            if not _is_clean_good_style(good) or not grounded:
+                if bad and _is_safe_text(bad):
+                    summary_text = note or scenario
+                    if summary_text:
+                        demoted_lessons.append(
+                            {
+                                "signal": signal,
+                                "summary": summary_text[:200],
+                                "bad_reply": bad[:160],
+                            }
+                        )
+                continue
             raw_tags = item.get("tags")
             tags = [str(t).strip()[:24] for t in (raw_tags if isinstance(raw_tags, list) else []) if str(t).strip()][:6]
             if domain == "casual" and "闲聊" not in tags:
@@ -121,23 +183,33 @@ def parse_harvested_feedback(raw_text: str) -> tuple[list[dict[str, Any]], list[
                 break
 
     lessons: list[dict[str, Any]] = []
+    seen_lesson_keys: set[tuple[str, str]] = set()
     raw_lessons = payload.get("lessons")
-    if isinstance(raw_lessons, list):
-        for item in raw_lessons[:5]:
-            if not isinstance(item, dict):
-                continue
-            signal = str(item.get("signal") or "").strip().lower()
-            summary = str(item.get("summary") or "").strip()
-            bad_reply = str(item.get("bad_reply") or "").strip()
-            if not summary or len(summary) > 200 or not _is_safe_text(summary) or not _is_safe_text(bad_reply):
-                continue
-            lessons.append(
-                {
-                    "signal": signal if signal in _VALID_SIGNALS else "owner_critique",
-                    "summary": summary,
-                    "bad_reply": bad_reply[:160],
-                }
-            )
+    combined_raw_lessons = [
+        *(raw_lessons if isinstance(raw_lessons, list) else []),
+        *demoted_lessons,
+    ]
+    for item in combined_raw_lessons:
+        if len(lessons) >= 5:
+            break
+        if not isinstance(item, dict):
+            continue
+        signal = str(item.get("signal") or "").strip().lower()
+        summary = str(item.get("summary") or "").strip()
+        bad_reply = str(item.get("bad_reply") or "").strip()
+        if not summary or len(summary) > 200 or not _is_safe_text(summary) or not _is_safe_text(bad_reply):
+            continue
+        lkey = (_normalize_for_match(bad_reply), _normalize_for_match(summary))
+        if lkey in seen_lesson_keys:
+            continue
+        seen_lesson_keys.add(lkey)
+        lessons.append(
+            {
+                "signal": signal if signal in _VALID_SIGNALS else "owner_critique",
+                "summary": summary,
+                "bad_reply": bad_reply[:160],
+            }
+        )
     return samples, lessons
 
 
@@ -191,11 +263,19 @@ def persist_harvested_feedback(
                 for item in examples
                 if isinstance(item, dict)
             }
+            seen_bad_keys = {
+                _normalize_for_match(str(item.get("bad") or ""))
+                for item in examples
+                if isinstance(item, dict) and item.get("auto_harvested") and str(item.get("bad") or "").strip()
+            }
             for sample in samples:
                 key = (sample["customer_said"], sample["good"])
-                if key in seen_keys:
+                bad_norm = _normalize_for_match(str(sample.get("bad") or ""))
+                if key in seen_keys or (bad_norm and bad_norm in seen_bad_keys):
                     continue
                 seen_keys.add(key)
+                if bad_norm:
+                    seen_bad_keys.add(bad_norm)
                 entry = {
                     "domain": sample["domain"],
                     "scenario": sample["scenario"],
@@ -400,7 +480,8 @@ def harvest_owner_voice_and_feedback(
         timeout_seconds=25.0,
     )
     raw_content = response if isinstance(response, str) else str(getattr(response, "content", "") or "")
-    samples, lessons = parse_harvested_feedback(raw_content)
+    owner_utterances = [item["text"] for item in dialogue if item.get("role") == "owner_confirmed"]
+    samples, lessons = parse_harvested_feedback(raw_content, owner_utterances=owner_utterances)
     if not samples and not lessons:
         return {"samples_added": 0, "lessons_logged": 0}
     stats = persist_harvested_feedback(

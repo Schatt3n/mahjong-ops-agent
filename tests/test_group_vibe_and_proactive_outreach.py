@@ -767,6 +767,48 @@ class GroupVibeAndOutreachTests(unittest.TestCase):
             self.assertIn("示例标的A", matched[0])
             self.assertIn("宜宾", matched[1])
 
+    def test_repeated_short_spam_bait_skips_llm_after_self_reply(self) -> None:
+        """群友轮流刷同一短词钓鱼且我方已表态过时，确定性静默退场，绝不重复调模型接茬。"""
+        calls: list[int] = []
+
+        class _BoomLLM:
+            def complete(self, messages, *, trace_id: str, timeout_seconds: float) -> str:
+                del messages, trace_id, timeout_seconds
+                calls.append(1)
+                return '{"should_reply": true, "reply_to_user": "这波团建我认了"}'
+
+        res = evaluate_group_vibe_banter(
+            llm_client=_BoomLLM(),
+            room_id="room-spam@chatroom",
+            room_role="friends_casual",
+            current_text="pai",
+            min_text_length=1,
+            recent_public_messages=[
+                {"sender": "群友A", "text": "pai", "time": "21:08"},
+                {"sender": "我", "text": "？", "time": "21:08"},
+                {"sender": "群友B", "text": "pai", "time": "21:14"},
+                {"sender": "我", "text": "你们组队来是吧", "time": "21:14"},
+            ],
+        )
+        self.assertFalse(res["should_reply"])
+        self.assertEqual(res["reason"], "repeated_spam_bait")
+        self.assertEqual(calls, [])
+
+    def test_repeated_thread_media_md5_annotates_same_sticker(self) -> None:
+        """同一会话重复收到相同字节指纹的表情包时，显式标注为同一个表情包避免模型误判为多张图。"""
+        import scripts.agent_wechat_media as media_mod
+
+        media_mod._RECENT_THREAD_MEDIA_MD5.clear()
+        c1 = media_mod._record_thread_media_md5("wxid_demo", "abc123")
+        c2 = media_mod._record_thread_media_md5("wxid_demo", "abc123")
+        self.assertEqual(c1, 1)
+        self.assertEqual(c2, 2)
+        d1 = media_mod._annotate_repeated_media_description("sticker", "一只猫发呆", c1)
+        d2 = media_mod._annotate_repeated_media_description("sticker", "一只猫发呆", c2)
+        self.assertEqual(d1, "一只猫发呆")
+        self.assertIn("同一个表情包", d2)
+        self.assertIn("第2次发送", d2)
+
 
 if __name__ == "__main__":
     unittest.main()

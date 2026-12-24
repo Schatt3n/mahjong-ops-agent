@@ -334,14 +334,11 @@ def snapshot_adapter_switches(adapter_port: int) -> dict[str, bool]:
 
 
 def restore_adapter_switches(adapter_port: int, switches: dict[str, bool], token: str = "") -> dict[str, bool]:
-    """仅在热重启且原状态已显式开启时恢复适配器外发开关，冷启动绝不自动打开。"""
+    """热重启仅恢复手动发送通道（send_channel_enabled），自动外发（auto_send_reply）始终保持默认关闭。"""
     restored = {"send_channel_enabled": False, "auto_send_reply": False}
     if switches.get("send_channel_enabled") is True:
         status, data = post_json(adapter_port, "/send-channel", {"enabled": True}, token=token)
         restored["send_channel_enabled"] = status == 200 and data.get("send_channel_enabled") is True
-    if switches.get("auto_send_reply") is True:
-        status, data = post_json(adapter_port, "/auto-send", {"enabled": True}, token=token)
-        restored["auto_send_reply"] = status == 200 and data.get("auto_send_reply") is True
     return restored
 
 

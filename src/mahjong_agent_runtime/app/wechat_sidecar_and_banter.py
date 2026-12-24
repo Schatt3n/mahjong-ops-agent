@@ -214,7 +214,7 @@ def recent_public_group_messages_for_banter(
     internal_remark_map: dict[str, str] | None = None,
     room_nickname_map: dict[str, str] | None = None,
     reference_dt: datetime | None = None,
-    max_gap_minutes: float = 45.0,
+    max_gap_minutes: float = 30.0,
     max_age_minutes: float = 90.0,
     trace_id: str = "group-vibe-banter",
 ) -> list[dict[str, str]]:
