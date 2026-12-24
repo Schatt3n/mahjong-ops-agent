@@ -359,16 +359,19 @@ export class AgentWechatClient {
   }
 
   /** 复核最新名单及发送总闸后，按收藏标识提交原生表情；连接中断保留待核对状态。 */
-  async submitSavedSticker({ threadId, stickerId, idempotencyKey, checkSwitches, signal }) {
+  async submitSavedSticker({ threadId, stickerId, packId = null, idempotencyKey, checkSwitches, signal }) {
     await this.#checkSendPermission(threadId, true, () => {
       checkSwitches()
-      return true  // 收藏表情始终要求收件人具有明确的手动发送授权。
+      return true  // 收藏或已添加商店专辑表情始终要求收件人具有明确的手动发送授权。
     })
     signal.throwIfAborted()
+    const source = typeof packId === 'string' && packId.trim()
+      ? { kind: 'pack', packId: packId.trim(), stickerId }
+      : { kind: 'saved', stickerId }
     try {
       return await this.accountRequest('/sends', { method: 'POST', signal,
         headers: { 'Idempotency-Key': idempotencyKey },
-        body: { kind: 'sticker', threadId, source: { kind: 'saved', stickerId } },
+        body: { kind: 'sticker', threadId, source },
       })
     } catch (error) {
       if (error instanceof UpstreamError && error.status >= 400 && error.status < 500) throw error
@@ -425,6 +428,67 @@ export class AgentWechatClient {
     const deduplicated = typeof job?.sourceId === 'string' && job.sourceId !== upload.id
     if (deduplicated) {
       // 同一幂等键由 Hub 按媒体摘要核验。原任务使用其他暂存 ID 时，按键复核再采用结果。
+      try {
+        const prior = await this.getSendByKey(idempotencyKey, options)
+        if (prior?.id !== job.id || prior.sourceId !== job.sourceId ||
+            !this.#matchesImageJob(prior, threadId)) return { state: 'needs_review' }
+        job = prior
+      } catch {
+        return { state: 'needs_review' }
+      }
+      await this.request(`${account}/uploads/${encodeURIComponent(upload.id)}`, {
+        ...options, method: 'DELETE', timeoutMs: 1000,
+      }).catch(() => {})
+    }
+    return { ...await this.#imageReceipt(job, threadId, signal), deduplicated }
+  }
+
+  /** 暂存普通文件并提交原生文件发送任务；同一幂等键重试只读取既有任务和回执。 */
+  async sendFile({ threadId, bytes, filename, contentType, sha256, idempotencyKey, timeoutMs, checkSwitches }) {
+    const signal = AbortSignal.timeout(Math.max(1, timeoutMs))
+    const account = `/v1/accounts/${encodeURIComponent(this.accountId)}`
+    const options = { signal, redirect: 'error' }
+
+    // 按包含文件摘要的幂等键恢复，已提交任务无需再次上传或提交。
+    let existing
+    try {
+      existing = await this.getSendByKey(idempotencyKey, options)
+    } catch (error) {
+      if (error?.status !== 404) throw error
+    }
+    if (existing) return { ...await this.#imageReceipt(existing, threadId, signal), deduplicated: true }
+
+    await this.#checkSendPermission(threadId, true, checkSwitches)
+    const file = new Blob([bytes], { type: contentType || 'application/octet-stream' })
+    const form = new FormData()
+    form.set('file', file, filename || 'attachment.bin')
+    const upload = await this.request(`${account}/uploads`, { ...options, method: 'POST', body: form })
+    if (typeof upload?.id !== 'string' || !upload.id || upload.byteLength !== bytes.length || upload.sha256 !== sha256) {
+      throw new UpstreamError('file upload could not be verified', { status: 502, code: 'file_upload_unverified' })
+    }
+
+    let job
+    let submitted = false
+    try {
+      await this.#checkSendPermission(threadId, true, checkSwitches)
+      signal.throwIfAborted()
+      submitted = true
+      job = await this.request(`${account}/sends`, {
+        ...options, method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
+        body: { threadId, kind: 'file', sourceId: upload.id },
+      })
+    } catch (error) {
+      if (!submitted || error?.status >= 400 && error.status < 500) {
+        await this.request(`${account}/uploads/${encodeURIComponent(upload.id)}`, {
+          method: 'DELETE', redirect: 'error', timeoutMs: 1000,
+        }).catch(() => {})
+        throw error
+      }
+      return { state: 'needs_review' }
+    }
+
+    const deduplicated = typeof job?.sourceId === 'string' && job.sourceId !== upload.id
+    if (deduplicated) {
       try {
         const prior = await this.getSendByKey(idempotencyKey, options)
         if (prior?.id !== job.id || prior.sourceId !== job.sourceId ||

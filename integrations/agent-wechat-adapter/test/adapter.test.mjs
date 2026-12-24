@@ -26,6 +26,9 @@ function makeConfig(dir, overrides = {}) {
     startCursor: '',
     dryRun: false,
     sendWaitTimeoutMs: 1_000,
+    humanReplyMinDelayMs: 0,
+    humanReplyCharDelayMs: 0,
+    humanReplyMaxDelayMs: 0,
     logLevel: 'error',
     ...overrides,
   }
@@ -989,4 +992,106 @@ test('群聊自动回复紧邻上一条时不引用，中间插入新消息隔�
   await adapter.maybeSendReply(payload3, reply3)
   assert.equal(sent.length, 2)
   assert.deepEqual(sent[1].quote, { messageId: 'msg-3', serverId: '90071992547409933' })
+})
+
+test('群聊外发遵循拟人打字延迟，尊重显式 should_quote=true，延迟期间插队后默认也自动隔行引用', async () => {
+  const dir = tempDir()
+  const groupReplyPolicyPath = path.join(dir, 'group-replies.json')
+  const roomId = '456@chatroom'
+  fs.writeFileSync(groupReplyPolicyPath, JSON.stringify({
+    account_id: 'acc',
+    room_ids: [roomId],
+    enabled_at: '2026-04-01T00:00:00Z',
+  }))
+  const sent = []
+  const { adapter } = makeAdapter({
+    dir,
+    messages: new Map(),
+    configOverrides: {
+      outboundAllowlistPath: 'configured.json',
+      groupReplyPolicyPath,
+      humanReplyMinDelayMs: 30,
+      humanReplyCharDelayMs: 5,
+      humanReplyMaxDelayMs: 80,
+    },
+    switches: { sendChannelEnabled: true, autoSendReply: true },
+    clientOverrides: {
+      sendText: async (request) => {
+        sent.push(request)
+        return { id: `send-${sent.length}` }
+      },
+    },
+  })
+
+  // 场景 1：模型刻意指定 should_quote=true 时保留引用，并等待拟人打字延迟。
+  const msg1 = incoming('msg-adj', { threadId: roomId, serverId: '90071992547409941', createdAt: '2026-04-02T00:00:01Z' })
+  const payload1 = await adapter.buildPayload(msg1)
+  const reply1 = {
+    channel: 'agent-wechat',
+    route_result: {
+      scoped_group_reply: { room_id: roomId, source_message_id: 'msg-adj', text: '刻意调侃引用', should_quote: true },
+    },
+  }
+  adapter.latestRoomMessageId.set(roomId, 'msg-adj')
+  const t0 = Date.now()
+  await adapter.maybeSendReply(payload1, reply1)
+  assert.ok(Date.now() - t0 >= 20, '应等待拟人打字延迟后再外发')
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].quote, { messageId: 'msg-adj', serverId: '90071992547409941' })
+
+  // 场景 2：未显式要求引用但等待打字期间群里插入了新消息，睡醒后自动按隔行带上引用。
+  const msg2 = incoming('msg-gap', { threadId: roomId, serverId: '90071992547409942', createdAt: '2026-04-02T00:00:05Z' })
+  const payload2 = await adapter.buildPayload(msg2)
+  const reply2 = {
+    channel: 'agent-wechat',
+    route_result: {
+      scoped_group_reply: { room_id: roomId, source_message_id: 'msg-gap', text: '延迟后隔行引用' },
+    },
+  }
+  adapter.latestRoomMessageId.set(roomId, 'msg-gap')
+  setTimeout(() => adapter.latestRoomMessageId.set(roomId, 'msg-interleaved'), 10)
+  await adapter.maybeSendReply(payload2, reply2)
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1].quote, { messageId: 'msg-gap', serverId: '90071992547409942' })
+})
+
+test('拟人打字延迟期间若老板亲自发话或私聊对方又补发新消息，则自动作废旧回复防撞车', async () => {
+  const dir = tempDir()
+  const sent = []
+  const { adapter } = makeAdapter({
+    dir,
+    messages: new Map(),
+    configOverrides: {
+      humanReplyMinDelayMs: 40,
+      humanReplyCharDelayMs: 5,
+      humanReplyMaxDelayMs: 90,
+    },
+    switches: { sendChannelEnabled: true, autoSendReply: true },
+    clientOverrides: {
+      sendText: async (request) => {
+        sent.push(request)
+        return { id: `send-${sent.length}` }
+      },
+    },
+  })
+
+  // 场景 1：打字等待期间老板本人在同一会话亲自发话，直接中止旧回复（根治同秒撞车）。
+  const msg1 = incoming('msg-dm-1', { threadId: 'wxid_friend', createdAt: '2026-04-02T00:00:01Z' })
+  const payload1 = await adapter.buildPayload(msg1)
+  const reply1 = { route_result: { agent_result: { final_reply: '哈哈嘴这么甜' } } }
+  adapter.latestDirectIncomingId.set('wxid_friend', 'msg-dm-1')
+  setTimeout(() => adapter.latestOwnerMessageAt.set('wxid_friend', Date.now()), 12)
+  const outcome1 = await adapter.maybeSendReply(payload1, reply1)
+  assert.equal(outcome1?.state, 'cancelled_owner_intervened')
+  assert.equal(sent.length, 0)
+
+  // 场景 2：打字等待期间私聊对方又补发了新消息，中止过期回复，等待新消息统一处理。
+  const msg2 = incoming('msg-dm-2', { threadId: 'wxid_friend2', createdAt: '2026-04-02T00:00:05Z' })
+  const payload2 = await adapter.buildPayload(msg2)
+  const reply2 = { route_result: { agent_result: { final_reply: '旧回复' } } }
+  adapter.latestDirectIncomingId.set('wxid_friend2', 'msg-dm-2')
+  setTimeout(() => adapter.latestDirectIncomingId.set('wxid_friend2', 'msg-dm-3-newer'), 12)
+  const outcome2 = await adapter.maybeSendReply(payload2, reply2)
+  assert.equal(outcome2?.state, 'cancelled_newer_inbound')
+  assert.equal(sent.length, 0)
 })

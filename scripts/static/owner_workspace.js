@@ -12,8 +12,9 @@ const pendingWechatSends = new Map();
 const wechatDrafts = new Map(), wechatSendReceipts = new Map();
 const wechatAttachmentDrafts = new Map();
 let wechatStickerRequest = null;
-// 与手动发送接口保持一致，限制的是编码前的图片字节数。
+// 与手动发送接口保持一致，限制的是编码前的图片/文件字节数。
 const wechatImageMaxBytes = 5 * 1024 * 1024;
+const wechatFileMaxBytes = 20 * 1024 * 1024;
 const wechatImageTypes = new Set(['image/png','image/jpeg']);
 let unboundWechatDraft = '';
 let recentWechatRequest = null, recentWechatSignature = null;
@@ -1039,7 +1040,12 @@ function updateWechatSendControl(){
   if(globalThis.wechatStickerToggle){
     globalThis.wechatStickerToggle.disabled = wechatSendBusy || !selectionMatches || !!attachment;
   }
-  wechatSendButton.textContent = attachment ? (attachment.stickerId ? '确认发送表情包' : '确认发送图片') : '确认发送';
+  if(globalThis.wechatFileToggle){
+    globalThis.wechatFileToggle.disabled = wechatSendBusy || !selectionMatches || !!attachment;
+  }
+  wechatSendButton.textContent = attachment
+    ? (attachment.stickerId ? '确认发送表情包' : attachment.isFile ? '确认发送文件' : '确认发送图片')
+    : '确认发送';
   wechatSendButton.disabled = wechatSendBusy || !selectionMatches || (!attachment && !wechatText.value.trim());
 }
 
@@ -1051,23 +1057,44 @@ function handleWechatComposerKeydown(event){
   if(!event.repeat) void sendWechatMessage();
 }
 
-// 图片和收藏表情共用会话内的附件位置，与同时编辑的正文分别确认。
+function formatWechatFileSize(bytes){
+  if(!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
+  if(bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+// 图片、文件和收藏表情共用会话内的附件位置，与同时编辑的正文分别确认。
 function renderWechatImageDraft(){
   const draft = wechatAttachmentDrafts.get(wechatRecipientKey(selectedWechatRecipient));
   wechatImageDraft.hidden = !draft;
-  if(!draft) wechatImageDraftPreview.removeAttribute('src');
-  else{
+  const openBtn = globalThis.wechatImageDraftOpen;
+  const fileInfo = globalThis.wechatFileDraftInfo;
+  if(!draft){
+    wechatImageDraftPreview.removeAttribute('src');
+    if(openBtn) openBtn.hidden = false;
+    if(fileInfo){ fileInfo.hidden = true; fileInfo.textContent = ''; }
+  }else if(draft.isFile){
+    wechatImageDraftPreview.removeAttribute('src');
+    if(openBtn) openBtn.hidden = true;
+    if(fileInfo){
+      fileInfo.hidden = false;
+      fileInfo.textContent = `文件：${draft.filename}（${formatWechatFileSize(draft.size)}）`;
+    }
+    wechatImageDraftRemove.textContent = '移除文件';
+  }else{
+    if(openBtn) openBtn.hidden = false;
+    if(fileInfo){ fileInfo.hidden = true; fileInfo.textContent = ''; }
     wechatImageDraftPreview.alt = draft.caption || (draft.stickerId ? '待发送表情包' : '待发送图片');
     if(wechatImageDraftPreview.getAttribute?.('src') !== draft.url) wechatImageDraftPreview.src = draft.url;
     wechatImageDraftRemove.textContent = draft.stickerId ? '取消表情包' : '移除图片';
-    globalThis.wechatImageDraftOpen?.setAttribute('aria-label',`预览${wechatImageDraftPreview.alt}`);
+    openBtn?.setAttribute('aria-label',`预览${wechatImageDraftPreview.alt}`);
   }
 }
 
 // 预览复用所选附件的本机地址，沿用绑定到当前收件人的草稿。
 function openWechatImageDraft(){
   const draft = wechatAttachmentDrafts.get(wechatRecipientKey(selectedWechatRecipient));
-  if(draft) showWechatImagePreview(draft.url,draft.stickerId ? '待发送表情包预览' : '待发送图片预览');
+  if(draft && !draft.isFile && draft.url) showWechatImagePreview(draft.url,draft.stickerId ? '待发送表情包预览' : '待发送图片预览');
 }
 
 // 收起时取消在途列表和旧缩略图的选择资格，切换会话也走这个入口。
@@ -1137,43 +1164,101 @@ async function toggleWechatStickers(){
   }
 }
 
-// 只接管剪贴板里的图片文件，纯文本仍由浏览器按光标位置粘贴。
-function pasteWechatImage(event){
-  const clipboard = event.clipboardData;
-  if(!clipboard) return;
-  const files = [...clipboard.files].filter(file => file.type.startsWith('image/'));
-  const images = files.length ? files : [...clipboard.items]
-    .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
-    .map(item => item.getAsFile()).filter(Boolean);
-  if(!images.length) return;
-  event.preventDefault();
+// 将粘贴、拖入或选择的文件暂存为当前会话草稿；5 MiB 以内 PNG/JPEG 默认按图片发，其余按文件发。
+function stageWechatAttachmentFiles(files, {forceFile = false} = {}){
   const recipient = selectedWechatRecipient;
   const key = wechatRecipientKey(recipient);
-  const [file] = images;
+  const [file] = files;
+  if(!file) return;
   if(!recipient || wechatTarget.value !== recipient.name){
-    wechatImageDraftStatus.textContent = '请先选择收件人，再粘贴图片。';
-  }else if(wechatSendBusy){
-    wechatImageDraftStatus.textContent = '请等待当前发送回执后再粘贴图片。';
-  }else if(wechatAttachmentDrafts.get(key)?.stickerId){
+    wechatImageDraftStatus.textContent = '请先选择收件人，再添加图片或文件。';
+    return;
+  }
+  if(wechatSendBusy){
+    wechatImageDraftStatus.textContent = '请等待当前发送回执后再添加附件。';
+    return;
+  }
+  if(wechatAttachmentDrafts.get(key)?.stickerId){
     wechatImageDraftStatus.textContent = '请先发送或取消已选表情包。';
-  }else if(images.length > 1 || wechatAttachmentDrafts.has(key)){
-    wechatImageDraftStatus.textContent = '每次发送一张图片。已有图片时，请先发送或移除。';
-  }else if(!wechatImageTypes.has(file.type) || !file.size || file.size > wechatImageMaxBytes){
-    wechatImageDraftStatus.textContent = '请选择 5 MiB 以内的 PNG 或 JPEG 图片。';
-  }else{
+    return;
+  }
+  if(files.length > 1 || wechatAttachmentDrafts.has(key)){
+    wechatImageDraftStatus.textContent = '每次发送一个附件。已有附件时，请先发送或移除。';
+    return;
+  }
+  if(!file.size){
+    wechatImageDraftStatus.textContent = '不支持发送空文件。';
+    return;
+  }
+  const asImage = !forceFile && wechatImageTypes.has(file.type) && file.size <= wechatImageMaxBytes;
+  if(asImage){
     closeWechatStickers();
     wechatAttachmentDrafts.set(key,{file,url:URL.createObjectURL(file),requestId:createMessageId()});
     wechatImageDraftStatus.textContent = '';
     renderWechatImageDraft();
     updateWechatSendControl();
+    return;
   }
+  if(file.size > wechatFileMaxBytes){
+    wechatImageDraftStatus.textContent = '文件最大支持 20 MiB。';
+    return;
+  }
+  const filename = String(file.name || '').trim() || 'attachment.bin';
+  closeWechatStickers();
+  wechatAttachmentDrafts.set(key,{
+    file,
+    isFile:true,
+    filename,
+    size:file.size,
+    requestId:createMessageId(),
+  });
+  wechatImageDraftStatus.textContent = '';
+  renderWechatImageDraft();
+  updateWechatSendControl();
+}
+
+// 接管剪贴板里的图片或文件，纯文本仍由浏览器按光标位置粘贴。
+function pasteWechatImage(event){
+  const clipboard = event.clipboardData;
+  if(!clipboard) return;
+  const directFiles = [...(clipboard.files || [])].filter(Boolean);
+  const itemFiles = directFiles.length ? directFiles : [...(clipboard.items || [])]
+    .filter(item => item.kind === 'file')
+    .map(item => item.getAsFile()).filter(Boolean);
+  if(!itemFiles.length) return;
+  event.preventDefault();
+  stageWechatAttachmentFiles(itemFiles);
+}
+
+// 支持将本地文件直接拖拽到输入框区域作为待发附件。
+function dropWechatFile(event){
+  const files = [...(event.dataTransfer?.files || [])].filter(Boolean);
+  if(!files.length) return;
+  event.preventDefault();
+  stageWechatAttachmentFiles(files);
+}
+
+// 点击“发文件”按钮触发隐藏文件选择器。
+function openWechatFilePicker(){
+  const input = globalThis.wechatFileInput;
+  if(!input || globalThis.wechatFileToggle?.disabled) return;
+  input.value = '';
+  input.click();
+}
+
+// 处理文件选择器选中的文件，按普通文件方式发送。
+function selectWechatFileInput(event){
+  const files = [...(event?.target?.files || [])].filter(Boolean);
+  if(event?.target) event.target.value = '';
+  if(!files.length) return;
+  stageWechatAttachmentFiles(files, {forceFile:true});
 }
 
 // 移除或发送成功后释放粘贴图片的对象地址；失败时保留附件和重试编号。
 function clearWechatImageDraft(key){
   const draft = wechatAttachmentDrafts.get(key);
   if(!draft) return;
-  if(draft.file) URL.revokeObjectURL(draft.url);
+  if(draft.file && draft.url) URL.revokeObjectURL(draft.url);
   wechatAttachmentDrafts.delete(key);
   renderWechatImageDraft();
 }
@@ -1193,6 +1278,20 @@ function readWechatImage(file){
     const reader = new FileReader();
     reader.onload = () => resolve({
       content_type:file.type,
+      content_base64:reader.result.slice(reader.result.indexOf(',') + 1)
+    });
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+// 仅在人工确认发送后读取并 Base64 编码普通文件。
+function readWechatFile(file, filename){
+  return new Promise((resolve,reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({
+      filename:filename || file.name || 'attachment.bin',
+      content_type:file.type || 'application/octet-stream',
       content_base64:reader.result.slice(reader.result.indexOf(',') + 1)
     });
     reader.onerror = () => reject(reader.error);
@@ -1299,8 +1398,13 @@ async function sendWechatMessage(){
   const text = wechatText.value;
   if(wechatSendBusy || !recipient || wechatTarget.value !== recipient.name || (!attachment && !text.trim())) return;
   const kind = recipient.kind === 'group' ? '群聊' : '联系人';
-  const confirmBody = attachment?.stickerId ? `发送表情包「${attachment.caption}」` : attachment ? '发送这张图片'
-    : (quoteDraft ? `引用 ${quoteDraft.preview}\n\n${text}` : text);
+  const confirmBody = attachment?.stickerId
+    ? `发送表情包「${attachment.caption}」`
+    : attachment?.isFile
+      ? `发送文件「${attachment.filename}」（${formatWechatFileSize(attachment.size)}）`
+      : attachment
+        ? '发送这张图片'
+        : (quoteDraft ? `引用 ${quoteDraft.preview}\n\n${text}` : text);
   if(!confirm(`确认发给${kind}「${recipient.name}」（${recipient.id}）？
 
 ${confirmBody}`)) return;
@@ -1325,9 +1429,13 @@ ${confirmBody}`)) return;
   try{
     if(attachment?.file){
       try{
-        payload.image = await readWechatImage(attachment.file);
+        if(attachment.isFile){
+          payload.file = await readWechatFile(attachment.file, attachment.filename);
+        }else{
+          payload.image = await readWechatImage(attachment.file);
+        }
       }catch{
-        setWechatSendReceipt(key,'读取图片失败。请移除这张图片后重新粘贴。');
+        setWechatSendReceipt(key, attachment.isFile ? '读取文件失败。请移除这个文件后重新添加。' : '读取图片失败。请移除这张图片后重新粘贴。');
         return;
       }
     }
@@ -2068,6 +2176,10 @@ function initOwnerWorkspace(){
   wechatTarget.addEventListener('compositionend', () => queueWechatRecipientSearch());
   wechatText.addEventListener('keydown', handleWechatComposerKeydown);
   wechatText.addEventListener('paste', pasteWechatImage);
+  wechatText.addEventListener('dragover', (event) => {
+    if([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault();
+  });
+  wechatText.addEventListener('drop', dropWechatFile);
   restoreTrialDraft();
   void loadWechatChannelStatus();
   void loadState();

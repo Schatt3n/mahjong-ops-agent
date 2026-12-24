@@ -106,6 +106,7 @@
   .wechat-image-draft-open{max-width:min(132px,100%);min-width:0;padding:0;border:0;border-radius:6px;background:transparent;cursor:zoom-in}
   .wechat-image-draft-open:hover{filter:none}
   .wechat-image-draft-open img{display:block;max-width:100%;max-height:96px;object-fit:contain;border-radius:inherit}
+  .wechat-file-draft-info{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid #d0d7de;border-radius:6px;background:#f6f8fa;font-size:13px;max-width:100%;word-break:break-all}
   .wechat-image-draft-status{margin:0 0 10px}
   .wechat-sticker-picker{margin:0 0 8px;padding:8px;border:1px solid var(--console-border);border-radius:8px}
   .wechat-sticker-picker .status{margin:0}
@@ -257,9 +258,10 @@
                     aria-label="预览待发送图片" aria-controls="wechatMediaViewer" title="点击预览" onclick="openWechatImageDraft()">
                   <img id="wechatImageDraftPreview" alt="">
                 </button>
+                <span id="wechatFileDraftInfo" class="wechat-file-draft-info" hidden></span>
                 <button id="wechatImageDraftRemove" class="secondary" type="button" onclick="removeCurrentWechatImageDraft()">移除图片</button>
               </div>
-              <textarea id="wechatText" placeholder="输入消息或粘贴图片" aria-describedby="wechatComposerShortcuts" oninput="updateWechatSendControl()"></textarea>
+              <textarea id="wechatText" placeholder="输入消息，或粘贴/拖入图片、文件" aria-describedby="wechatComposerShortcuts" oninput="updateWechatSendControl()"></textarea>
             </div>
             <small id="wechatComposerShortcuts" class="status wechat-composer-shortcuts">Enter 确认发送 · Shift+Enter 换行</small>
           </div>
@@ -269,6 +271,8 @@
             <div id="wechatStickerGrid" class="wechat-sticker-grid"></div>
           </section>
           <div class="wechat-actions">
+            <input id="wechatFileInput" type="file" hidden onchange="selectWechatFileInput(event)">
+            <button id="wechatFileToggle" type="button" class="secondary" onclick="openWechatFilePicker()" disabled>发文件</button>
             <button id="wechatStickerToggle" type="button" class="secondary" onclick="toggleWechatStickers()"
                 aria-expanded="false" aria-controls="wechatStickerPicker" disabled>表情包</button>
             <button id="wechatSendButton" type="button" onclick="sendWechatMessage()" disabled>确认发送</button>

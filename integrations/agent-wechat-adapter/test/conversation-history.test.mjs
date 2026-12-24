@@ -49,3 +49,46 @@ test('合并转发按会话展示标题、受限条目或原生摘要，仅投�
   assert.equal(sharing.chat_history, undefined)
   assert.doesNotMatch(JSON.stringify(payload), /secret-|wxid_foreign/)
 })
+
+test('拍一拍消息在工作台展示可读文案与拍一拍标签，XML 封装回退为 [拍一拍]', async () => {
+  const accountId = 'fixture-account'
+  const threadId = '53058355206@chatroom'
+  const base = { accountId, threadId, type: 49, direction: 'incoming', senderId: null, createdAt: '2026-12-24T09:22:47Z' }
+  const rows = [
+    {
+      ...base, id: 'pat-readable', appMessageType: 62,
+      body: '"甲" 拍了拍 "乙"',
+      summary: { kind: 'pat', fromId: 'wxid_a', pattedId: 'wxid_b', targetsSelf: true },
+    },
+    {
+      ...base, id: 'pat-xml', appMessageType: 62,
+      body: '<msg><appmsg><title>secret-xml</title></appmsg></msg>',
+      summary: { kind: 'pat' },
+    },
+    {
+      ...base, id: 'pat-empty', appMessageType: 62,
+      body: '',
+      summary: { kind: 'pat' },
+    },
+  ]
+  const client = {
+    accountId,
+    contactPolicy: async () => ({
+      direct: false, group: true,
+      recipients: [{ thread_id: threadId, label: '测试群' }],
+      groupPermissions: [{ thread_id: threadId, mode: 'allowlist', label: '测试群' }],
+    }),
+    listThreadMessages: async () => ({ items: rows }),
+  }
+
+  const { status, payload } = await consoleConversation({ client, directory: {}, threadId, kind: 'group', limit: 20 })
+  assert.equal(status, 200)
+  const [readable, xmlRow, emptyRow] = payload.items
+  assert.equal(readable.text, '"甲" 拍了拍 "乙"')
+  assert.equal(readable.speaker, '拍一拍')
+  assert.equal(xmlRow.text, '[拍一拍]')
+  assert.equal(xmlRow.speaker, '拍一拍')
+  assert.equal(emptyRow.text, '[拍一拍]')
+  assert.equal(emptyRow.speaker, '拍一拍')
+  assert.doesNotMatch(JSON.stringify(payload), /secret-xml/)
+})

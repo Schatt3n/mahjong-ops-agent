@@ -103,16 +103,26 @@ def _load_sticker_index(db_path: Path | None) -> _StickerLibraryIndex | None:
     rows: list[tuple[Any, ...]] = []
     try:
         with sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, timeout=2.0) as conn:
-            rows = conn.execute(
-                "SELECT sticker_id, meaning, suitable_contexts, avoid_contexts "
-                "FROM wechat_sticker_index WHERE enabled = 1"
-            ).fetchall()
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(wechat_sticker_index)").fetchall()}
+            if "pack_id" in cols:
+                rows = conn.execute(
+                    "SELECT sticker_id, meaning, suitable_contexts, avoid_contexts, pack_id "
+                    "FROM wechat_sticker_index WHERE enabled = 1"
+                ).fetchall()
+            else:
+                rows = [
+                    (*row, "")
+                    for row in conn.execute(
+                        "SELECT sticker_id, meaning, suitable_contexts, avoid_contexts "
+                        "FROM wechat_sticker_index WHERE enabled = 1"
+                    ).fetchall()
+                ]
     except sqlite3.Error:
         return None
 
     indexed: list[_IndexedSticker] = []
     doc_freq: dict[str, int] = {}
-    for sticker_id, meaning, suitable_raw, avoid_raw in rows:
+    for sticker_id, meaning, suitable_raw, avoid_raw, _pack_id in rows:
         sid = str(sticker_id or "").strip()
         meaning_text = " ".join(str(meaning or "").strip().split())[:200]
         if not sid or not _STICKER_ID_RE.fullmatch(sid) or not meaning_text:
@@ -225,6 +235,28 @@ class StickerCooldownTracker:
         with self._lock:
             self._turns_since_sent[conversation_id] = 0
             self._last_sent_at[conversation_id] = now_value
+
+
+def resolve_sticker_pack_id(db_path: Path | None, sticker_id: str) -> str:
+    """查询启用中表情对应的官方商店专辑 pack_id；自定义收藏表情或缺失时返回空串。"""
+    sid = str(sticker_id or "").strip()
+    if db_path is None or not sid or not _STICKER_ID_RE.fullmatch(sid):
+        return ""
+    try:
+        resolved = db_path.expanduser()
+        if not resolved.is_file():
+            return ""
+        with sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, timeout=2.0) as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(wechat_sticker_index)").fetchall()}
+            if "pack_id" not in cols:
+                return ""
+            row = conn.execute(
+                "SELECT pack_id FROM wechat_sticker_index WHERE sticker_id = ? AND enabled = 1 LIMIT 1",
+                (sid,),
+            ).fetchone()
+            return str(row[0] or "").strip() if row else ""
+    except sqlite3.Error:
+        return ""
 
 
 def validate_selected_sticker(

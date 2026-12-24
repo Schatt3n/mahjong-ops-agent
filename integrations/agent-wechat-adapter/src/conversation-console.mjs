@@ -109,20 +109,26 @@ export async function consoleConversations(client) {
     partial: Boolean(currentPolicy.invalid || visible.some(item => !checked.has(item.id))) }
 }
 
-/** 仅输出可展示的正文或附件类型；保留撤回提示，省去媒体和其它原生内部字段。 */
+/** 识别微信原生“拍一拍”应用消息（type=49 且 appMessageType=62 或 summary.kind=pat）。 */
+function isPatMessage(row) {
+  return Number(row?.type) === 49 && (Number(row?.appMessageType) === 62 || row?.summary?.kind === 'pat')
+}
+
+/** 仅输出可展示的正文或附件类型；保留撤回与拍一拍提示，省去媒体和其它原生内部字段。 */
 function savedText(row) {
   if (row.recall) return '消息已撤回'
   const type = Number(row.type)
   const quote = type === 49 && Number(row.appMessageType) === 57
+  const pat = isPatMessage(row)
   const text = typeof row.body === 'string' ? row.body : ''
-  // 引用回复在原生已投影为可读文字时保留；微信消息封装的 XML、媒体与卡片载荷不传给页面。
+  // 引用回复与拍一拍在原生已投影为可读文字时保留；微信消息封装的 XML、媒体与卡片载荷不传给页面。
   const rawEnvelope = /^\s*<(?:\?xml\b|!DOCTYPE\b|msg(?:\s|[>/])|appmsg(?:\s|[>/])|refermsg(?:\s|[>/]))/iu.test(text)
-  if ((type === 1 || quote) && text.trim() && !rawEnvelope) {
+  if ((type === 1 || quote || pat) && text.trim() && !rawEnvelope) {
     // 截断不能把表情的代理对拆成无效的 UTF-8。
     const visible = text.length <= 10_000 ? text : text.slice(0, 10_000).replace(/[\ud800-\udbff]$/u, '') + '…'
     return visible.toWellFormed()
   }
-  return `[${quote ? '引用回复' : HISTORY_MEDIA_LABELS.get(type) || '消息'}]`
+  return `[${quote ? '引用回复' : pat ? '拍一拍' : HISTORY_MEDIA_LABELS.get(type) || '消息'}]`
 }
 
 /** 限制单个展示字段的长度，保留完整的 Unicode 字符和可见的截断标记。 */
@@ -318,7 +324,7 @@ export async function consoleConversation({ client, directory, ledgerPath, threa
       ...(quote ? { quote } : {}),
       ...(quoteRef ? { quote_ref: quoteRef } : {}),
       author: direction === 'inbound' ? 'contact' : authors.get(row.id) || 'outbound',
-      speaker: profile?.speaker || null,
+      speaker: profile?.speaker || (isPatMessage(row) ? '拍一拍' : null),
       ...(directRecipient ? { direct_recipient: directRecipient } : {}),
       ...(profile?.canDraftFriend && friendGroupSender(row, ownUsername) ? { friend_draft_available: true } : {}),
     }

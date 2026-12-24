@@ -14,6 +14,26 @@ import { appendDeadLetter, appendDelivery, loadCursor, loadDeliveryLedger, persi
 import { groupPermissionRule } from './contact-policy.mjs'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * 计算首条自动回复前的拟人阅读与打字延迟（毫秒），避免 1~3 秒秒回暴露机器节奏。
+ *
+ * 当 minDelayMs 与 charDelayMs 均不大于 0 时返回 0（用于单测或显式关闭延迟）。
+ */
+export function computeHumanTypingDelayMs(text, config = {}, randomFn = Math.random) {
+  const minMs = Number(config?.humanReplyMinDelayMs ?? 0)
+  const charMs = Number(config?.humanReplyCharDelayMs ?? 0)
+  const maxMs = Number(config?.humanReplyMaxDelayMs ?? 12_000)
+  if ((!Number.isFinite(minMs) || minMs <= 0) && (!Number.isFinite(charMs) || charMs <= 0)) return 0
+  const safeMin = Number.isFinite(minMs) && minMs > 0 ? minMs : 0
+  const safeChar = Number.isFinite(charMs) && charMs > 0 ? charMs : 0
+  const safeMax = Number.isFinite(maxMs) && maxMs >= safeMin ? maxMs : Math.max(safeMin, 12_000)
+  const chars = Array.from(String(text || '').trim()).length
+  const base = safeMin + chars * safeChar
+  // 叠加 ±20% 随机抖动，避免固定线性耗时被识别为机械规律。
+  const jitter = 0.8 + Math.min(1, Math.max(0, Number(randomFn()))) * 0.4
+  return Math.round(Math.min(safeMax, Math.max(safeMin, base * jitter)))
+}
 const MAX_EVENT_CURSOR = 9_223_372_036_854_775_807n
 const EVENT_CURSOR_EXPIRED = 'event_cursor_expired'
 const DEFAULT_MAX_POISON_CURSOR_RETRIES = 5
@@ -259,6 +279,10 @@ export class AgentWechatAdapter {
     }
     // 记录每个群最新观测到的消息 ID，用于群回复“紧邻上一条不引用、隔行被顶上去才引用”。
     this.latestRoomMessageId = new Map()
+    // 记录每个会话最近一次老板亲自发消息的时间戳（毫秒），用于拟人打字延迟期间防跟老板抢麦撞车。
+    this.latestOwnerMessageAt = new Map()
+    // 记录每个私聊最近一条对方入站消息 ID，用于打字期间对方又补发新话时中止过期回复。
+    this.latestDirectIncomingId = new Map()
     this.fetchImpl = fetchImpl
     this.deferAutomaticReplies = deferAutomaticReplies
     this.delivered = loadDeliveryLedger(config.deliveryLedgerPath)
@@ -473,6 +497,12 @@ export class AgentWechatAdapter {
     }
     const ownerMessage = message.direction === 'outgoing' &&
       isOwnerMessageEvent(event, message.threadId) && !message.recall && Number(message.type) !== SYSTEM_MESSAGE_TYPE
+    if (ownerMessage && message.threadId) {
+      this.latestOwnerMessageAt.set(message.threadId, Date.now())
+    }
+    if (!isChatroomId(message.threadId) && message.direction === 'incoming' && !message.recall && Number(message.type) !== SYSTEM_MESSAGE_TYPE) {
+      this.latestDirectIncomingId.set(message.threadId, String(message.id || messageId))
+    }
     if (isChatroomId(message.threadId) && !roomRecall && !message.recall && Number(message.type) !== SYSTEM_MESSAGE_TYPE) {
       this.latestRoomMessageId.set(message.threadId, String(message.id || messageId))
     }
@@ -605,15 +635,7 @@ export class AgentWechatAdapter {
         this.account?.id, payload, result, this.config.groupReplyPolicyPath, explicitGroupReply ? rule : null,
       )
       if (request) {
-        // 尊重模型显式 should_quote 选择：模型选 true 时保留引用；未选 true 且紧邻上一条时裸发不引用。
-        const currentSourceId = String(payload?.source_message_id || payload?.message_id || '')
-        const modelWantsQuote = request.shouldQuote === true
-        const adjacentToLatest = Boolean(currentSourceId && this.latestRoomMessageId.get(threadId) === currentSourceId)
-        const { shouldQuote: _ignored, ...cleanRequest } = request
-        request = cleanRequest
-        if (request.quote && !modelWantsQuote && adjacentToLatest) {
-          request = { ...request, quote: null }
-        }
+        // 先保留原始 quote 与 shouldQuote，等拟人打字延迟结束后再按最新群消息位置决定是否引用。
         scopedGroupReply = { receivedAt: payload.payload.createdAt, legacy: !explicitGroupReply }
       }
     } else {
@@ -633,6 +655,39 @@ export class AgentWechatAdapter {
       const bubbles = isPrivateText
         ? resolvePrivateReplyBubbles(request.text, privatePlan?.replyBubbles)
         : [request.text]
+      const humanDelayMs = computeHumanTypingDelayMs(bubbles[0], this.config)
+      if (humanDelayMs > 0) {
+        const delayStartMs = Date.now()
+        await sleep(humanDelayMs)
+        if (!this.switches.sendChannelEnabled || !this.switches.autoSendReply) return null
+        if (sourceMessageId && this.delivered.has(sourceMessageId)) {
+          this.logger.info(`reply skipped after typing delay; already delivered source=${sourceMessageId}`)
+          return { state: 'already_delivered' }
+        }
+        const ownerAt = this.latestOwnerMessageAt.get(threadId) || 0
+        if (ownerAt >= delayStartMs) {
+          this.logger.info(`reply cancelled after typing delay; owner intervened thread=${threadId} source=${sourceMessageId}`)
+          return { state: 'cancelled_owner_intervened' }
+        }
+        if (isPrivateText && sourceMessageId) {
+          const latestDirectId = this.latestDirectIncomingId.get(threadId)
+          if (latestDirectId && latestDirectId !== sourceMessageId) {
+            this.logger.info(`private reply cancelled after typing delay; newer inbound=${latestDirectId} source=${sourceMessageId}`)
+            return { state: 'cancelled_newer_inbound' }
+          }
+        }
+      }
+      if (scopedGroupReply) {
+        // 拟人延迟后再判定是否紧邻最新消息：默认紧邻时裸发，但尊重模型显式 should_quote=true（刻意强调/调侃原句）或隔行自动引用。
+        const adjacentToLatest = Boolean(sourceMessageId && this.latestRoomMessageId.get(threadId) === sourceMessageId)
+        const modelWantsQuote = request.shouldQuote === true
+        const modelForbidsQuote = request.shouldQuote === false
+        const { shouldQuote: _ignored, ...cleanRequest } = request
+        request = cleanRequest
+        if (request.quote && (modelForbidsQuote || (!modelWantsQuote && adjacentToLatest))) {
+          request = { ...request, quote: null }
+        }
+      }
       const quote = isPrivateText && privatePlan?.replyQuote
         ? await resolveAutoReplyQuote({
             client: this.client,

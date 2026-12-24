@@ -89,6 +89,9 @@ export function loadConfig(env = process.env) {
     contactCacheTtlMs: envInt('MAHJONG_AGENT_WECHAT_CONTACT_CACHE_TTL_SECONDS', 600) * 1000,
     threadCacheTtlMs: envInt('MAHJONG_AGENT_WECHAT_THREAD_CACHE_TTL_SECONDS', 300) * 1000,
     sendWaitTimeoutMs: envInt('MAHJONG_AGENT_WECHAT_SEND_WAIT_SECONDS', 60) * 1000,
+    humanReplyMinDelayMs: envInt('MAHJONG_AGENT_WECHAT_HUMAN_DELAY_MIN_MS', 2_500),
+    humanReplyCharDelayMs: envInt('MAHJONG_AGENT_WECHAT_HUMAN_DELAY_PER_CHAR_MS', 550),
+    humanReplyMaxDelayMs: envInt('MAHJONG_AGENT_WECHAT_HUMAN_DELAY_MAX_MS', 15_000),
     logLevel: (env.MAHJONG_AGENT_WECHAT_LOG_LEVEL || 'info').toLowerCase(),
   }
 }

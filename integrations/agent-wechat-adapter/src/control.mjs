@@ -10,7 +10,7 @@ import http from 'node:http'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { UpstreamError } from './client.mjs'
 import { readObservedMedia } from './media.mjs'
-import { listSavedStickers, readSavedStickerPreview, sendSavedSticker, validStickerId } from './stickers.mjs'
+import { listSavedStickers, readSavedStickerPreview, sendSavedSticker, validStickerId, validStickerPackId } from './stickers.mjs'
 import { getMoment, likeMoment, listMoments, unlikeMoment, validMomentId } from './moments.mjs'
 import { displayNameOf, isChatroomId, isPersonalContact, sendIdempotencyKey } from './normalize.mjs'
 import { filterListedGroups } from './group-directory.mjs'
@@ -29,6 +29,9 @@ const MAX_TEXT_LENGTH = 10_000
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024
 const MAX_IMAGE_BASE64_LENGTH = 4 * Math.ceil(MAX_IMAGE_BYTES / 3)
 const IMAGE_BODY_LIMIT = MAX_IMAGE_BASE64_LENGTH + 8192
+const MAX_FILE_BYTES = 20 * 1024 * 1024
+const MAX_FILE_BASE64_LENGTH = 4 * Math.ceil(MAX_FILE_BYTES / 3)
+const FILE_BODY_LIMIT = MAX_FILE_BASE64_LENGTH + 16384
 const IMAGE_SIGNATURES = new Map([
   ['image/png', Buffer.from('89504e470d0a1a0a', 'hex')],
   ['image/jpeg', Buffer.from('ffd8ff', 'hex')],
@@ -131,6 +134,29 @@ function readImageSendBody(body) {
     throw new HttpError(400, 'invalid image data')
   }
   return { contentType, bytes, sha256: createHash('sha256').update(bytes).digest('hex') }
+}
+
+/** 普通文件校验文件名、非空标准 Base64 和 20 MiB 上限，错误与回执不回显文件内容。 */
+function readFileSendBody(body) {
+  const { filename: rawName, content_type: rawType, content_base64: base64 } = body.file || {}
+  const filename = typeof rawName === 'string' ? rawName.trim() : ''
+  if (!filename || filename.length > 255 || /[\\/\0\p{Cc}]/u.test(filename) || filename === '.' || filename === '..') {
+    throw new HttpError(400, 'a valid filename is required')
+  }
+  const contentType = typeof rawType === 'string' && rawType.trim() && rawType.length <= 128 && !/[\r\n\0\p{Cc}]/u.test(rawType)
+    ? rawType.trim()
+    : 'application/octet-stream'
+  if (typeof base64 !== 'string' || !base64) {
+    throw new HttpError(400, 'file content is required')
+  }
+  if (base64.length > MAX_FILE_BASE64_LENGTH) throw new HttpError(413, 'file exceeds 20 MiB')
+  const bytes = Buffer.from(base64, 'base64')
+  if (!bytes.length) throw new HttpError(400, 'file content cannot be empty')
+  if (bytes.length > MAX_FILE_BYTES) throw new HttpError(413, 'file exceeds 20 MiB')
+  if (bytes.toString('base64') !== base64) {
+    throw new HttpError(400, 'invalid file data')
+  }
+  return { filename, contentType, bytes, sha256: createHash('sha256').update(bytes).digest('hex') }
 }
 
 /** 运行时开关；只在内存中保存，进程重启回到配置里的安全默认。 */
@@ -846,17 +872,19 @@ export async function startControlServer({ config, client, directory, switches, 
         return
       }
 
-      if (['/send', '/send-image', '/send-sticker'].includes(pathname) && request.method === 'POST') {
+      if (['/send', '/send-image', '/send-file', '/send-sticker'].includes(pathname) && request.method === 'POST') {
         const imageSend = pathname === '/send-image'
+        const fileSend = pathname === '/send-file'
         const stickerSend = pathname === '/send-sticker'
         const token = config.controlToken || config.agentToken
-        if ((imageSend || stickerSend) && (!token || !tokenMatches(requestToken(request), token))) {
+        if ((imageSend || fileSend || stickerSend) && (!token || !tokenMatches(requestToken(request), token))) {
           sendJson(response, 401, { ok: false, error: 'unauthorized' })
           return
         }
-        const body = await readJsonBody(request, imageSend ? IMAGE_BODY_LIMIT : config.requestBodyLimitBytes,
-          { privateBody: imageSend || stickerSend })
-        const result = await handleSend({ body, config, client, directory, switches, adapter, logger, imageSend, stickerSend })
+        const bodyLimit = fileSend ? FILE_BODY_LIMIT : imageSend ? IMAGE_BODY_LIMIT : config.requestBodyLimitBytes
+        const body = await readJsonBody(request, bodyLimit,
+          { privateBody: imageSend || fileSend || stickerSend })
+        const result = await handleSend({ body, config, client, directory, switches, adapter, logger, imageSend, fileSend, stickerSend })
         sendJson(response, 200, result)
         return
       }
@@ -1024,7 +1052,7 @@ async function handleTyping({ body, config, client, switches, logger }) {
 }
 
 /** 执行一次外发；仅在控制面调用，业务权限和内容审查已在 Runtime 完成。 */
-async function handleSend({ body, config, client, directory, switches, adapter, logger, imageSend, stickerSend }) {
+async function handleSend({ body, config, client, directory, switches, adapter, logger, imageSend, fileSend, stickerSend }) {
   // 备用桥接的账号及接入版本只在该桥接有效，延迟回复也不能跨传输外发。
   if ('agent_wechat_account' in body || 'agent_wechat_revision' in body) {
     throw new HttpError(409, 'WeChat transport changed; select the recipient again')
@@ -1035,7 +1063,7 @@ async function handleSend({ body, config, client, directory, switches, adapter, 
     const selfAckTarget = String(body.to || '').trim()
     const ownUsername = String(adapter?.selfUsername || '').trim()
     const allowedSelfTarget = selfAckTarget === 'filehelper' || (Boolean(ownUsername) && selfAckTarget === ownUsername)
-    if (imageSend || stickerSend || !allowedSelfTarget) {
+    if (imageSend || fileSend || stickerSend || !allowedSelfTarget) {
       throw new HttpError(403, 'owner_self_chat_ack is restricted to filehelper or self account')
     }
     const ackText = String(body.text || '').trim()
@@ -1070,11 +1098,18 @@ async function handleSend({ body, config, client, directory, switches, adapter, 
     // 定向模式只单独放开手动发送及人工审批；自动路径仍须经过自动回复开关。
     throw new HttpError(409, 'auto send switch is disabled')
   }
-  const mediaSend = imageSend || stickerSend
+  const mediaSend = imageSend || fileSend || stickerSend
   if (mediaSend) requireManualMediaEnvelope(body)
   const image = imageSend ? readImageSendBody(body) : null
-  if (stickerSend && (!validStickerId(body.sticker_id) || 'image' in body)) {
+  const file = fileSend ? readFileSendBody(body) : null
+  if (stickerSend && (!validStickerId(body.sticker_id) || 'image' in body || 'file' in body)) {
     throw new HttpError(400, 'a saved sticker id is required')
+  }
+  const stickerPackId = stickerSend && body.pack_id != null && String(body.pack_id).trim() !== ''
+    ? String(body.pack_id).trim()
+    : null
+  if (stickerSend && stickerPackId !== null && !validStickerPackId(stickerPackId)) {
+    throw new HttpError(400, 'invalid sticker pack id')
   }
   const text = mediaSend ? '' : String(body.text || '')
   if (!mediaSend && !text.trim()) throw new HttpError(400, 'text is required')
@@ -1118,6 +1153,7 @@ async function handleSend({ body, config, client, directory, switches, adapter, 
   // 媒体重试只认同一会话和同一份内容，不能与文字任务共用回执。
   let sourceTraceId = anchor
   if (image) sourceTraceId = `image:${anchor}:${image.sha256}`
+  if (file) sourceTraceId = `file:${anchor}:${file.sha256}`
   if (stickerSend) sourceTraceId = `sticker:${anchor}:${body.sticker_id}`
   const idempotencyKey = sendIdempotencyKey({
     sourceTraceId, target: resolved.threadId,
@@ -1205,9 +1241,11 @@ async function handleSend({ body, config, client, directory, switches, adapter, 
   try {
     const mediaOptions = { threadId: resolved.threadId, idempotencyKey, timeoutMs: config.sendWaitTimeoutMs, checkSwitches }
     if (stickerSend) {
-      intent = await sendSavedSticker(client, { ...mediaOptions, stickerId: body.sticker_id })
+      intent = await sendSavedSticker(client, { ...mediaOptions, stickerId: body.sticker_id, packId: stickerPackId })
     } else if (image) {
       intent = await client.sendImage({ ...mediaOptions, ...image })
+    } else if (file) {
+      intent = await client.sendFile({ ...mediaOptions, ...file })
     } else {
       intent = await client.sendText({
         threadId: resolved.threadId, text: firstText, idempotencyKey, manual, requireManualScope,
@@ -1230,6 +1268,10 @@ async function handleSend({ body, config, client, directory, switches, adapter, 
       throw new HttpError(501, '当前 AgentWeChat 不支持手动发送图片。', { code: 'wechat_image_send_unsupported' })
     }
     if (image && error instanceof UpstreamError) throw new HttpError(502, '微信通道暂时无法处理这张图片。')
+    if (file && error instanceof UpstreamError && error.status === 404) {
+      throw new HttpError(501, '当前 AgentWeChat 不支持手动发送文件。', { code: 'wechat_file_send_unsupported' })
+    }
+    if (file && error instanceof UpstreamError) throw new HttpError(502, '微信通道暂时无法处理这个文件。')
     throw error
   }
   if (!mediaSend && !intent?.id) throw new HttpError(502, 'upstream returned no send id', { send: intent })

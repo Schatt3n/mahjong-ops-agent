@@ -7,9 +7,14 @@ const PREVIEW_LIMIT = 8 * 1024 * 1024
 const MAX_EDGE = 4096
 const PNG = Buffer.from('89504e470d0a1a0a', 'hex')
 
-/** 微信以规范化的小写 MD5 表示收藏内容，路径和媒体 URL 均不能作为选择项。 */
+/** 微信以规范化的小写 MD5 表示表情内容，路径和媒体 URL 均不能作为选择项。 */
 export function validStickerId(id) {
   return typeof id === 'string' && id.length === 32 && !/[^0-9a-f]/.test(id)
+}
+
+/** 校验可选的微信官方表情商店专辑 ID，拒绝空白、路径字符或异常超长字符串。 */
+export function validStickerPackId(packId) {
+  return typeof packId === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(packId)
 }
 
 /** 列表仅保留点选所需的标识和短标题；单条详情才包含带鉴权的媒体引用。 */
@@ -98,8 +103,8 @@ export async function readSavedStickerPreview(client, stickerId, signal) {
   return { bytes, contentType: preview.contentType, variant: 'thumbnail', representation: 'preview' }
 }
 
-/** 同一人工请求只追踪原生幂等任务；必须取得当前账号和会话的微信接受及本地消息回执。 */
-export async function sendSavedSticker(client, { threadId, stickerId, idempotencyKey, checkSwitches, timeoutMs }) {
+/** 同一人工请求只追踪原生幂等任务；支持自定义收藏与已添加商店专辑（packId）表情发送。 */
+export async function sendSavedSticker(client, { threadId, stickerId, packId = null, idempotencyKey, checkSwitches, timeoutMs }) {
   const signal = AbortSignal.timeout(Math.max(1, timeoutMs))
   let job
   try {
@@ -108,7 +113,7 @@ export async function sendSavedSticker(client, { threadId, stickerId, idempotenc
     if (error.status !== 404) throw error
   }
   const deduplicated = Boolean(job)
-  if (!job) job = await client.submitSavedSticker({ threadId, stickerId, idempotencyKey, checkSwitches, signal })
+  if (!job) job = await client.submitSavedSticker({ threadId, stickerId, packId, idempotencyKey, checkSwitches, signal })
   try {
     job = await finishJob(client, job, item => item.kind === 'sticker_send' && item.threadId === threadId, signal)
   } catch {
