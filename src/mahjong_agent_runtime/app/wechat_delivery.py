@@ -87,7 +87,14 @@ def deliver_casual_sticker_if_selected(
                 break
     if not sticker_id or not app_mod.CASUAL_STICKER_COOLDOWN.can_send(conversation_id):
         return
-    binding = {key: raw_payload.get(key) for key in BRIDGE_BINDING_FIELDS if raw_payload.get(key)}
+    # 独立原生适配器（channel == "agent-wechat"）严禁附带备用桥接的 account/revision 字段，
+    # 否则 control.mjs 会直接按跨传输变更拦截为 HTTP 409。
+    if hasattr(app_mod, "wechat_reply_binding"):
+        binding = {k: v for k, v in (app_mod.wechat_reply_binding(raw_payload) or {}).items() if v}
+    elif raw_payload.get("channel") == "agent-wechat" or raw_payload.get("platform_name") != "agent-wechat":
+        binding = {}
+    else:
+        binding = {key: raw_payload.get(key) for key in BRIDGE_BINDING_FIELDS if raw_payload.get(key)}
     primary = os.getenv("MAHJONG_AGENT_WECHAT_ACCOUNT", "").strip()
     pack_id = resolve_sticker_pack_id(resolve_sticker_index_db_path(), sticker_id)
     # 适配 control.mjs requireManualMediaEnvelope 对 source_trace_id 的正则校验（^[A-Za-z0-9_-]{8,128}$），

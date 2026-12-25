@@ -347,7 +347,11 @@ def test_maybe_deliver_casual_sticker_sanitizes_source_trace_id() -> None:
         conversation_id="wechaty:room:53058355206@chatroom",
         recipient_id="53058355206@chatroom",
         trace_id="trace_agent-wechat:a30a46c67886",
-        raw_payload={},
+        raw_payload={
+            "channel": "agent-wechat",
+            "agent_wechat_account": "account-9110236870301850423",
+            "agent_wechat_revision": "rev-1",
+        },
         explicit_sticker_id="1b06ded0f7aaf45dfadef72f519260f6",
         target_type="group",
     )
@@ -356,3 +360,5 @@ def test_maybe_deliver_casual_sticker_sanitizes_source_trace_id() -> None:
     assert re.fullmatch(r"[A-Za-z0-9_-]{8,128}", stid), f"invalid source_trace_id: {stid}"
     assert ":" not in stid
     assert stid.endswith("_sticker")
+    assert "agent_wechat_account" not in sent[0]
+    assert "agent_wechat_revision" not in sent[0]

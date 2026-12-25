@@ -34,11 +34,11 @@ def _is_repeated_short_spam_bait(
     current_text: str,
     recent_public_messages: list[dict[str, str]],
 ) -> bool:
-    """确定性同词刷屏/钓鱼退场护栏：群友重复刷同一短词且我方已表态过时，直接静默冷处理。"""
+    """确定性密集同词刷屏退场护栏：仅在短窗口内连续刷屏（已出现 >=2 次）且我方已回应过时才硬拦截，避免把普通调侃词变成机械停止器。"""
     norm_cur = _SPAM_NORM_RE.sub("", str(current_text or "")).lower()
     if not norm_cur or len(norm_cur) > 8:
         return False
-    recent = [item for item in (recent_public_messages or [])[-12:] if isinstance(item, dict)]
+    recent = [item for item in (recent_public_messages or [])[-8:] if isinstance(item, dict)]
     last_same_idx = -1
     same_count = 0
     for idx, item in enumerate(recent):
@@ -46,9 +46,9 @@ def _is_repeated_short_spam_bait(
         if norm_msg == norm_cur:
             same_count += 1
             last_same_idx = idx
-    if same_count < 1 or last_same_idx < 0:
+    if same_count < 2 or last_same_idx < 0:
         return False
-    # 只要我方（本人或 Agent）在该同词之后已经发过言，再有人刷同一个短词一律冷处理不接茬。
+    # 仅在短窗口内已被连续刷过 >=2 次且我方发过言时，第 3 次起才确定性冷处理，前两次交给模型按心情自主判断。
     return any(str(item.get("sender") or "").strip() == "我" for item in recent[last_same_idx + 1 :])
 
 
