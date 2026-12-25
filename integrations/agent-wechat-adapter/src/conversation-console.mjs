@@ -7,6 +7,41 @@ import { displayNameOf, isPersonalContact, SYSTEM_MESSAGE_TYPE } from './normali
 const DIRECTORY_BUDGET_MS = 4000
 const HISTORY_BUDGET_MS = 5000
 const MEMBER_BUDGET_MS = 2400
+const MAX_TRACKED_REMARK_REFRESH_KEYS = 5000
+const _attemptedRemarkRefreshKeys = new Set()
+
+/**
+ * 后台低频补刷缺失微信备注的好友资料，解决新设备或重建 profile 后本地 contact.db 仅存基础摘要的问题。
+ * 同一进程内每个 accountId:contactId 最多触发一次，异步串行执行且绝不阻塞当前接口返回。
+ */
+export function scheduleMissingFriendRemarkRefresh({ client, accountId, contactIds, maxPerBatch = 12 }) {
+  if (!client || typeof client.startContactRefresh !== 'function' || !accountId) return 0
+  const pending = []
+  for (const rawId of contactIds || []) {
+    const id = String(rawId || '').trim()
+    if (!id || !isDirectContactId(id)) continue
+    const key = `${accountId}:${id}`
+    if (_attemptedRemarkRefreshKeys.has(key)) continue
+    if (_attemptedRemarkRefreshKeys.size >= MAX_TRACKED_REMARK_REFRESH_KEYS) {
+      const oldest = _attemptedRemarkRefreshKeys.values().next().value
+      if (oldest !== undefined) _attemptedRemarkRefreshKeys.delete(oldest)
+    }
+    _attemptedRemarkRefreshKeys.add(key)
+    pending.push(id)
+    if (pending.length >= maxPerBatch) break
+  }
+  if (!pending.length) return 0
+  void (async () => {
+    for (const id of pending) {
+      try {
+        await client.startContactRefresh(id, { signal: AbortSignal.timeout(MEMBER_BUDGET_MS) })
+      } catch {
+        // 补刷仅作尽力而为，失败或超时静默忽略，不影响主链路。
+      }
+    }
+  })()
+  return pending.length
+}
 const ACTIVE_WINDOW_MS = 2 * 60 * 60_000
 const HISTORY_MEDIA_LABELS = new Map([[3, '图片'], [34, '语音'], [43, '视频'], [47, '表情'], [48, '位置'], [49, '分享消息']])
 const FORWARDED_KIND_LABELS = new Map([
@@ -240,6 +275,7 @@ async function groupSpeakerProfiles({ client, directory, accountId, groupId, row
   }
   if (!ids.length) return profiles
   const signal = AbortSignal.timeout(MEMBER_BUDGET_MS)
+  const missingRemarkIds = []
   let nextIndex = 0
   await Promise.all(Array.from({ length: Math.min(ids.length, 4) }, async () => {
     while (nextIndex < ids.length && !signal.aborted) {
@@ -254,6 +290,9 @@ async function groupSpeakerProfiles({ client, directory, accountId, groupId, row
       const memberReceipt = lookup.status === 'fulfilled' ? lookup.value : null
       const member = exactGroupMember(memberReceipt, accountId, groupId, id)
       const savedContact = contact || cached
+      if (contact?.relation === 'friend' && !speakerName(contact?.remark)) {
+        missingRemarkIds.push(id)
+      }
       // 404 意味本地通讯录缺少这个人；其余读取失败或错人结果不能作为可用关系证据。
       const relationRead = current.status === 'rejected' ? current.reason?.status === 404 : Boolean(contact)
       profiles.set(id, {
@@ -265,6 +304,7 @@ async function groupSpeakerProfiles({ client, directory, accountId, groupId, row
       })
     }
   }))
+  scheduleMissingFriendRemarkRefresh({ client, accountId, contactIds: missingRemarkIds })
   return profiles
 }
 

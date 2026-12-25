@@ -92,3 +92,46 @@ test('拍一拍消息在工作台展示可读文案与拍一拍标签，XML 封�
   assert.equal(emptyRow.speaker, '拍一拍')
   assert.doesNotMatch(JSON.stringify(payload), /secret-xml/)
 })
+
+test('群聊中好友缺少本地备注时自动异步补刷一次，不重复触发且忽略非好友', async () => {
+  const accountId = 'fixture-remark-refresh-account'
+  const threadId = '53058355206@chatroom'
+  const base = { accountId, threadId, type: 1, direction: 'incoming', createdAt: '2026-12-25T08:00:00Z' }
+  const rows = [
+    { ...base, id: 'm1', senderId: 'wxid_friend_no_remark', body: 'hi' },
+    { ...base, id: 'm2', senderId: 'wxid_friend_has_remark', body: 'hello' },
+    { ...base, id: 'm3', senderId: 'wxid_non_friend', body: 'yo' },
+  ]
+  const refreshed = []
+  const contacts = {
+    wxid_friend_no_remark: { accountId, username: 'wxid_friend_no_remark', relation: 'friend', remark: '', nickname: 'Eric' },
+    wxid_friend_has_remark: { accountId, username: 'wxid_friend_has_remark', relation: 'friend', remark: '张笑睿', nickname: '张小闲' },
+    wxid_non_friend: { accountId, username: 'wxid_non_friend', relation: 'non_contact', remark: '', nickname: '路人' },
+  }
+  const client = {
+    accountId,
+    contactPolicy: async () => ({
+      direct: false, group: true,
+      recipients: [{ thread_id: threadId, label: '测试群' }],
+      groupPermissions: [{ thread_id: threadId, mode: 'allowlist', label: '测试群' }],
+    }),
+    listThreadMessages: async () => ({ items: rows }),
+    getContact: async id => contacts[id],
+    getGroupMember: async (gid, id) => ({ accountId, groupId: gid, username: id, nickname: contacts[id]?.nickname || '' }),
+    startContactRefresh: async id => {
+      refreshed.push(id)
+      return { status: 'ok' }
+    },
+  }
+
+  const first = await consoleConversation({ client, directory: {}, threadId, kind: 'group', limit: 20 })
+  assert.equal(first.status, 200)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(refreshed, ['wxid_friend_no_remark'])
+
+  // 同一进程再次打开同一个群，不再重复触发刷新。
+  const second = await consoleConversation({ client, directory: {}, threadId, kind: 'group', limit: 20 })
+  assert.equal(second.status, 200)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(refreshed, ['wxid_friend_no_remark'])
+})

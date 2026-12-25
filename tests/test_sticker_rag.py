@@ -312,3 +312,47 @@ def test_main_runtime_validates_and_exposes_selected_sticker_id(monkeypatch, tmp
     assert res.final_reply == "哈哈稳的，来了直接开"
     assert res.sticker_id == "1aaa730cbc412f6eee2bcb63591ca92f"
     assert res.to_dict().get("sticker_id") == "1aaa730cbc412f6eee2bcb63591ca92f"
+
+
+def test_maybe_deliver_casual_sticker_sanitizes_source_trace_id() -> None:
+    """外发表情包的 source_trace_id 必须严格满足 ^[A-Za-z0-9_-]{8,128}$，避免冒号触发控制面 HTTP 400。"""
+    import re
+    from types import SimpleNamespace
+    from mahjong_agent_runtime.app.wechat_delivery import deliver_casual_sticker_if_selected
+
+    sent: list[dict] = []
+    traces: list[tuple] = []
+
+    class _DummyCooldown:
+        def can_send(self, cid: str) -> bool:
+            return True
+
+        def mark_sent(self, cid: str) -> None:
+            pass
+
+    app_mod = SimpleNamespace(
+        env_bool=lambda key, default=False: True,
+        CASUAL_STICKER_COOLDOWN=_DummyCooldown(),
+        wechat_console_bridge=lambda path, payload, timeout_seconds=15.0: (
+            sent.append(payload) or ({"ok": True}, 200)
+        ),
+    )
+    runtime = SimpleNamespace(
+        store=SimpleNamespace(recent_turns=lambda cid, limit=20: []),
+        trace_recorder=SimpleNamespace(record=lambda tid, step, data, level="INFO": traces.append((tid, step, data, level))),
+    )
+    deliver_casual_sticker_if_selected(
+        app_mod,
+        runtime,
+        conversation_id="wechaty:room:53058355206@chatroom",
+        recipient_id="53058355206@chatroom",
+        trace_id="trace_agent-wechat:a30a46c67886",
+        raw_payload={},
+        explicit_sticker_id="1b06ded0f7aaf45dfadef72f519260f6",
+        target_type="group",
+    )
+    assert len(sent) == 1
+    stid = sent[0]["source_trace_id"]
+    assert re.fullmatch(r"[A-Za-z0-9_-]{8,128}", stid), f"invalid source_trace_id: {stid}"
+    assert ":" not in stid
+    assert stid.endswith("_sticker")

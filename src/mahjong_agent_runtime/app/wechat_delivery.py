@@ -90,6 +90,12 @@ def deliver_casual_sticker_if_selected(
     binding = {key: raw_payload.get(key) for key in BRIDGE_BINDING_FIELDS if raw_payload.get(key)}
     primary = os.getenv("MAHJONG_AGENT_WECHAT_ACCOUNT", "").strip()
     pack_id = resolve_sticker_pack_id(resolve_sticker_index_db_path(), sticker_id)
+    # 适配 control.mjs requireManualMediaEnvelope 对 source_trace_id 的正则校验（^[A-Za-z0-9_-]{8,128}$），
+    # 严禁拼入冒号等非法字符，否则会被 8793 控制面直接拒成 HTTP 400。
+    safe_trace = re.sub(r"[^A-Za-z0-9_-]+", "_", str(trace_id or "")).strip("_")
+    if len(safe_trace) < 4:
+        safe_trace = f"sticker_{safe_trace or 'auto'}"
+    sticker_trace_id = f"{safe_trace[:118]}_sticker"
     try:
         resp, status = app_mod.wechat_console_bridge(
             "/send-sticker",
@@ -97,7 +103,7 @@ def deliver_casual_sticker_if_selected(
                 "to": recipient_id,
                 "target_type": target_type,
                 "exact_target": True,
-                "source_trace_id": f"{trace_id}:sticker",
+                "source_trace_id": sticker_trace_id,
                 "sticker_id": sticker_id,
                 **({"pack_id": pack_id} if pack_id else {}),
                 **binding,
@@ -108,10 +114,18 @@ def deliver_casual_sticker_if_selected(
         ok = status == 200 and resp.get("ok") is True and not resp.get("suppressed")
         if ok:
             app_mod.CASUAL_STICKER_COOLDOWN.mark_sent(conversation_id)
+        trace_payload: dict[str, Any] = {
+            "sticker_id": sticker_id,
+            "target_type": target_type,
+            "ok": ok,
+            "status": status,
+        }
+        if not ok and isinstance(resp, dict) and resp.get("error"):
+            trace_payload["error"] = str(resp.get("error"))[:160]
         runtime.trace_recorder.record(
             trace_id,
             "agent_wechat_casual_sticker_delivered",
-            {"sticker_id": sticker_id, "target_type": target_type, "ok": ok, "status": status},
+            trace_payload,
             level="INFO" if ok else "WARN",
         )
     except Exception as exc:

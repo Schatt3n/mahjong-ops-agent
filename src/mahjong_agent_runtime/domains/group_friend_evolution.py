@@ -67,25 +67,28 @@ _DISTILL_SYSTEM_PROMPT = (
 )
 
 def _time_of_day_energy_hint(current_time: Any = None) -> str:
-    """按本地时区时间段生成自然的真人作息底色，仅作用于老铁闲聊群。"""
+    """按本地时区的星期与时间段生成中性客观的时段参考，不替模型硬塞情绪剧本。"""
     local_now = now()
     dt = current_time if current_time is not None else local_now
     if hasattr(dt, "tzinfo") and dt.tzinfo is not None and local_now.tzinfo is not None:
         dt = dt.astimezone(local_now.tzinfo)
     hour = int(getattr(dt, "hour", 12))
+    weekday = int(dt.weekday()) if hasattr(dt, "weekday") else 0
+    is_weekend = weekday >= 5
+
     if 0 <= hour < 6:
-        return "凌晨很晚了，偏困懒得长打字"
+        return "周末深夜/凌晨" if is_weekend else "工作日深夜/凌晨"
     if 6 <= hour < 9:
-        return "早上刚醒或通勤中，话不多"
+        return "周末早上" if is_weekend else "工作日早上"
     if 9 <= hour < 12:
-        return "上午上班间隙偶尔摸鱼看一眼群"
+        return "周末上午" if is_weekend else "工作日上午（上班时段）"
     if 12 <= hour < 14:
-        return "午饭或午休时段，比较放松"
+        return "周末中午" if is_weekend else "工作日午休/饭点"
     if 14 <= hour < 18:
-        return "下午工位上班摸鱼，略困但偶尔想吐槽"
+        return "周末下午" if is_weekend else "工作日下午（上班时段）"
     if 18 <= hour < 22:
-        return "傍晚/晚上下班放松时段，心情偏松弛"
-    return "夜里准备休息前，随手刷两眼群"
+        return "周末傍晚/晚上" if is_weekend else "工作日下班后/晚上"
+    return "周末夜里" if is_weekend else "工作日睡前夜里"
 
 
 class GroupMoodStateTracker:
@@ -136,8 +139,8 @@ class GroupMoodStateTracker:
                         self._states.pop(rid, None)
         base = _time_of_day_energy_hint(current_time)
         if carry_over:
-            return f"当下作息：{base}；近期情绪余温：{carry_over}"
-        return f"当下作息：{base}"
+            return f"当下时段：{base}（仅作背景参考，不必硬提）；近期情绪余温：{carry_over}"
+        return f"当下时段：{base}（仅作背景参考，不必硬提）"
 
 
 def get_group_room_role(roles_path: Path | None, room_id: str) -> dict[str, Any]:
@@ -191,12 +194,13 @@ def load_owner_interest_hints(
     *,
     dynamic_topics_path: Path | None = None,
     friends_style_path: Path | None = None,
-    max_items: int = 12,
+    max_items: int = 24,
 ) -> list[str]:
-    """合并本机静态风格/调侃范例与群聊动态兴趣话题，供朋友群判断节奏与自由发挥。
+    """合并本机静态风格/多维性格/调侃范例与群聊动态兴趣话题，供朋友群判断节奏与自由发挥。
 
-    当存在独立的朋友群风格文件 ``friends_style_path`` 时，优先使用其中的老铁群真人范例，
-    避免把麻将馆对客的“礼貌分寸/反感抖机灵”人设串进熟人吹水群。
+    当存在独立的朋友群风格文件 ``friends_style_path`` 时，优先使用其中的老铁群真人配置：
+    按「基础背景与习惯 (`style_notes`) -> CAPS 情境性格维度 (`persona_traits`) -> 精选范例 (`dialogue_examples`)」
+    顺序装配，避免把麻将馆对客的“礼貌分寸”串进熟人吹水群，也避免单一互损风格被过度放大。
     """
     hints: list[str] = []
     loaded_friends_style = False
@@ -211,8 +215,36 @@ def load_owner_interest_hints(
                 for note in notes:
                     text = str(note or "").strip()
                     if text:
-                        hints.append(text[:120])
+                        hints.append(text[:140])
                         loaded_friends_style = True
+            traits = friends_raw.get("persona_traits")
+            if isinstance(traits, list):
+                formatted_traits: list[str] = []
+                for item in traits:
+                    if not isinstance(item, dict):
+                        continue
+                    trait = str(item.get("trait") or "").strip()
+                    when = str(item.get("when") or "").strip()
+                    suppress = str(item.get("suppress") or "").strip()
+                    if not trait or (not when and not suppress):
+                        continue
+                    try:
+                        weight_val = float(item.get("weight", 0.5))
+                        weight_label = f"|基线{weight_val:.2f}"
+                    except (TypeError, ValueError):
+                        weight_label = ""
+                    parts: list[str] = []
+                    if when:
+                        parts.append(f"激活={when}")
+                    if suppress:
+                        parts.append(f"抑制={suppress}")
+                    formatted_traits.append(f"性格维度[{trait}{weight_label}]：{'；'.join(parts)}"[:160])
+                if formatted_traits:
+                    hints.append(
+                        "性格激活原则：先判各维度抑制条件(suppress)，命中即关闭；再按当下语境与基线权重自然激活1~2个最合拍的维度，绝不把低基线维度当常态。"
+                    )
+                    hints.extend(formatted_traits)
+                    loaded_friends_style = True
             examples = friends_raw.get("dialogue_examples")
             if isinstance(examples, list):
                 for ex in examples:

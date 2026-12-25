@@ -16,7 +16,12 @@ import { displayNameOf, isChatroomId, isPersonalContact, sendIdempotencyKey } fr
 import { filterListedGroups } from './group-directory.mjs'
 import { directAutomation, groupAutomation, groupPermissionMode, hasManualRecipientScope, isDirectContactId,
   isGroupPermissionId, permitsRecipientSend, validAutomation } from './contact-policy.mjs'
-import { consoleConversation, consoleConversations, consoleConversationScope } from './conversation-console.mjs'
+import {
+  consoleConversation,
+  consoleConversations,
+  consoleConversationScope,
+  scheduleMissingFriendRemarkRefresh,
+} from './conversation-console.mjs'
 import { recordConversationSend } from './conversation-sends.mjs'
 import { FriendRequestError, handleFriendRequests } from './friend-requests.mjs'
 import {
@@ -853,6 +858,19 @@ export async function startControlServer({ config, client, directory, switches, 
           if (!next || next === cursor || members.length >= 150) break
           cursor = next
         }
+        // 新设备或重建 profile 后台首次拉取托管群成员时，顺手异步补刷本地 remark 为空的好友备注。
+        const missingRemarkIds = []
+        for (const member of members) {
+          const cached = directory.contact?.(member.id)
+          if (cached && cached.relation === 'friend' && !String(cached.remark || '').trim()) {
+            missingRemarkIds.push(member.id)
+          }
+        }
+        scheduleMissingFriendRemarkRefresh({
+          client,
+          accountId: client.accountId,
+          contactIds: missingRemarkIds,
+        })
         sendJson(response, 200, { ok: true, room_id: roomId, members })
         return
       }

@@ -89,6 +89,43 @@ class GroupFriendEvolutionTests(unittest.TestCase):
             self.assertEqual(len(hints), 2)
             self.assertIn("探索欲与好奇心", hints[0])
 
+    def test_owner_interest_hints_loads_caps_persona_traits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            friends_cfg = Path(tmp) / "friends-casual-examples.json"
+            friends_cfg.write_text(
+                json.dumps(
+                    {
+                        "style_notes": ["本人基础身份：王杰。"],
+                        "persona_traits": [
+                            {
+                                "trait": "追问判断依据",
+                                "weight": 0.95,
+                                "when": "结论变了时追问依据",
+                                "suppress": "证据已解释清楚",
+                            },
+                            {
+                                "trait": "用互损确认默契",
+                                "weight": 0.35,
+                                "when": "双方正在接梗时短回一句",
+                                "suppress": "对方求助或真烦",
+                            },
+                        ],
+                        "dialogue_examples": [
+                            {"tag": "凑热闹", "context": "朋友聊新房", "reply": "这周我就来"},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            hints = load_owner_interest_hints(None, friends_style_path=friends_cfg)
+            joined = "\n".join(hints)
+            self.assertIn("性格激活原则", joined)
+            self.assertIn("性格维度[追问判断依据|基线0.95]", joined)
+            self.assertIn("激活=结论变了时追问依据；抑制=证据已解释清楚", joined)
+            self.assertIn("性格维度[用互损确认默契|基线0.35]", joined)
+            self.assertIn("真人范例(凑热闹)：朋友聊新房 -> 这周我就来", joined)
+
     def test_sidecar_reflection_triggers_on_suspect_ai_and_distills_lessons(self) -> None:
         tracker = GroupFriendEvolutionTracker(observation_ttl_seconds=600.0)
         tracker.record_agent_group_reply(
@@ -317,10 +354,14 @@ class GroupFriendEvolutionTests(unittest.TestCase):
 
         tz_cn = timezone(timedelta(hours=8))
         tracker = GroupMoodStateTracker(default_ttl_seconds=600.0)
-        # UTC 06:30 折算东八区 14:30，应命中下午工位上班摸鱼而非清晨。
+        # 2026-12-25 为周五，UTC 06:30 折算东八区 14:30，应命中工作日下午而非清晨或周末。
         base_utc = tracker.get_mood_context("room-mood@chatroom", current_time=datetime(2026, 12, 25, 6, 30, tzinfo=timezone.utc), now_monotonic=100.0)
-        self.assertIn("下午工位上班摸鱼", base_utc)
+        self.assertIn("工作日下午（上班时段）", base_utc)
         self.assertNotIn("情绪余温", base_utc)
+        # 2026-12-26 为周六，同为 14:30 应命中周末下午。
+        weekend_ctx = tracker.get_mood_context("room-mood@chatroom", current_time=datetime(2026, 12, 26, 14, 30, tzinfo=tz_cn), now_monotonic=100.0)
+        self.assertIn("周末下午", weekend_ctx)
+        self.assertNotIn("上班", weekend_ctx)
 
         self.assertFalse(tracker.record_feeling("room-mood@chatroom", "   ", now_monotonic=100.0))
         self.assertTrue(tracker.record_feeling("room-mood@chatroom", "刚亏钱有点自嘲", now_monotonic=100.0))
