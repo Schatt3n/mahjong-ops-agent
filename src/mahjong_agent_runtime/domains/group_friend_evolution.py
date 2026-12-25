@@ -605,14 +605,20 @@ def run_sidecar_group_reflection(
     llm_client: Any,
     lessons_jsonl_path: Path,
     state_path: Path,
+    room_background: str = "",
     trace_recorder: Any = None,
     trace_id: str = "group-evolution",
 ) -> dict[str, Any] | None:
-    """执行一次旁路复盘：分析是否被看出像 AI、落盘证据并按需蒸馏避坑要点。"""
+    """执行一次旁路复盘：结合群背景与群黑话分析是否被看出像 AI、落盘证据并按需蒸馏避坑要点。"""
     if llm_client is None or not isinstance(snapshot, dict):
         return None
+    room_id = str(snapshot.get("room_id") or "").strip()
+    aliases = load_room_member_aliases(state_path, room_id) if room_id else []
+    clean_bg = str(room_background or "").strip()[:240]
     payload = {
         "room_name": snapshot.get("room_name", ""),
+        **({"room_background": clean_bg} if clean_bg else {}),
+        **({"room_member_and_slang_hints": aliases} if aliases else {}),
         "context_before": snapshot.get("context_before", []),
         "agent_reply": snapshot.get("agent_reply", ""),
         "followups_after_reply": snapshot.get("followups", []),

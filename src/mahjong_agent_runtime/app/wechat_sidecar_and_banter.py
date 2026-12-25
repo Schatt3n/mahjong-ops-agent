@@ -350,6 +350,7 @@ def dispatch_group_evolution_reflection(
                 llm_client=runtime.llm_client,
                 lessons_jsonl_path=lessons_path,
                 state_path=state_path,
+                room_background=str(room_role_cfg.get("room_background") or ""),
                 trace_recorder=runtime.trace_recorder,
                 trace_id=trace_id,
             )
