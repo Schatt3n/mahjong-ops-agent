@@ -86,7 +86,7 @@ function setTimeout(callback, ms){
   return nextTimer;
 }
 function clearTimeout(timer){timers.delete(timer);}
-function setInterval(callback,ms){assert.equal(ms,6000);}
+function setInterval(callback,ms){assert.equal(ms,2500);}
 function typeWechatSearch(value, isComposing = false){
   wechatTarget.value = value;
   wechatTarget.dispatchEvent(Object.assign(new Event('input'),{isComposing}));
@@ -573,11 +573,10 @@ assert.match(wechatImageDraftStatus.textContent,/先选择收件人/);
 assert.equal(wechatImageDraft.hidden,true);
 selectWechatRecipient(first);
 assert.equal(paste([blob,blob]),false);
-assert.match(wechatImageDraftStatus.textContent,/每次发送一张/);
+assert.match(wechatImageDraftStatus.textContent,/每次发送一[张个]/);
 assert.equal(wechatImageDraft.hidden,true);
-assert.equal(paste([new Blob(['fixture'],{type:'image/gif'})]),false);
-assert.equal(paste([new Blob([new Uint8Array(5 * 1024 * 1024 + 1)],{type:'image/png'})]),false);
-assert.match(wechatImageDraftStatus.textContent,/5 MiB/);
+assert.equal(paste([new Blob([new Uint8Array(20 * 1024 * 1024 + 1)],{type:'application/pdf'})]),false);
+assert.match(wechatImageDraftStatus.textContent,/20 MiB/);
 assert.equal(wechatSendButton.disabled,true);
 assert.equal(paste([],[{kind:'file',type:blob.type,getAsFile:()=>blob}]),false);
 assert.equal(wechatImageDraft.hidden,false);

@@ -195,7 +195,7 @@ def dispatch_pending_input_batch(
             else "MAHJONG_API_BACKGROUND_DELAY_SECONDS"
         )
         default_delay = 1.0 if use_immediate_ack else 0.1
-        dispatch_at = datetime.now().astimezone() + timedelta(
+        dispatch_at = app_mod.datetime.now().astimezone() + timedelta(
             seconds=max(0.1, app_mod.env_float(delay_env, default_delay))
         )
         queued_decision = {
@@ -689,7 +689,9 @@ def _reviewed_group_vibe_banter_reply(
     )
     # 自动注入老板本人在当前群的群名片，避免群里整活改名片后模型认不出别人是在点自己。
     own_wxid = app_mod._lookup_wechat_own_username()
-    self_room_nick = re.sub(r"[\x00-\x1f\x7f]+", "", str(room_nickname_map.get(own_wxid) or "")).strip()
+    self_room_nick = "".join(
+        ch for ch in str(room_nickname_map.get(own_wxid) or "") if ord(ch) >= 32 and ord(ch) != 127
+    ).strip()
     if self_room_nick:
         room_member_hints = [f"我本人在本群的群名片：{self_room_nick}（提到这个名片是指我本人）", *room_member_hints]
     try:
@@ -999,7 +1001,7 @@ def record_agent_wechat_self_message(app_mod: Any, runtime: app_mod.AgentRuntime
             )
         audit.update(reason="owner_self_chat_sidecar_dispatched")
         return result
-    recorded_at = datetime.now(app_mod.DEFAULT_TZ)
+    recorded_at = app_mod.datetime.now(app_mod.DEFAULT_TZ)
     try:
         occurred_at = datetime.fromisoformat(str(raw.get("createdAt") or ""))
     except ValueError:
@@ -1499,7 +1501,7 @@ def handle_due_scheduled_agent_task(app_mod: Any, task: app_mod.ScheduledAgentTa
             if (current is None or expected_lease_until is None
                     or not current.matches_claim(expected_attempts=expected_attempts,
                                                  expected_lease_until=expected_lease_until)
-                    or expected_lease_until <= datetime.now().astimezone()):
+                    or expected_lease_until <= app_mod.datetime.now().astimezone()):
                 raise app_mod.BoardPublicationError("group board publication claim is no longer current")
 
         snapshot = app_mod.get_group_message_handler(runtime, publication_guard=verify_publication_claim).board_engine.publish(

@@ -809,7 +809,7 @@ def dispatch_owner_self_chat_sidecar(
 
                 views = ["groups", "contacts"] if target_kind == "auto" else (["groups"] if target_kind == "group" else ["contacts"])
                 query_variants = [clean_q]
-                compact_q = re.sub(r"\s+", "", clean_q)
+                compact_q = "".join(clean_q.split())
                 if compact_q and compact_q != clean_q:
                     query_variants.append(compact_q)
 
@@ -855,7 +855,7 @@ def dispatch_owner_self_chat_sidecar(
                             str(item.get("nickname") or "").strip(),
                             str(item.get("name") or "").strip(),
                         ]
-                        norm_fields = {f.lower() for f in fields if f} | {re.sub(r"\s+", "", f).lower() for f in fields if f}
+                        norm_fields = {f.lower() for f in fields if f} | {"".join(f.split()).lower() for f in fields if f}
                         if norm_targets & norm_fields:
                             exact.append((item_kind, item))
                     if len(exact) == 1:
