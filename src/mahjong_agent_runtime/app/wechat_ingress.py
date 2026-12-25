@@ -694,6 +694,11 @@ def _reviewed_group_vibe_banter_reply(
     ).strip()
     if self_room_nick:
         room_member_hints = [f"我本人在本群的群名片：{self_room_nick}（提到这个名片是指我本人）", *room_member_hints]
+    owner_mood_context = (
+        app_mod.GROUP_MOOD_TRACKER.get_mood_context(room_id, current_time=getattr(message, "sent_at", None))
+        if is_friends_group
+        else ""
+    )
     try:
         with app_mod.llm_conversation_scope(f"group-vibe:{room_id}"):
             outcome = app_mod.evaluate_group_vibe_banter(
@@ -702,6 +707,7 @@ def _reviewed_group_vibe_banter_reply(
                 room_name=room_name,
                 room_role=room_role,
                 room_background=str(role_cfg.get("room_background") or ""),
+                owner_mood_context=owner_mood_context,
                 current_sender=current_sender,
                 current_time=message.sent_at.astimezone(app_mod.now().tzinfo).strftime("%H:%M") if getattr(message, "sent_at", None) else "",
                 current_text=message.text,
@@ -713,6 +719,7 @@ def _reviewed_group_vibe_banter_reply(
                 owner_persona_hints=owner_persona_hints,
                 evolution_lessons=evolution_lessons,
                 room_member_hints=room_member_hints,
+                self_mention_names=[self_room_nick] if self_room_nick else (),
                 dm_private_context=dm_private_context,
                 min_text_length=min_text_length,
                 trace_id=trace_id,
@@ -732,12 +739,15 @@ def _reviewed_group_vibe_banter_reply(
             "should_reply": bool(outcome.get("should_reply")),
             "should_quote": outcome.get("should_quote"),
             "reason": str(outcome.get("reason") or ""),
+            "inner_feeling": str(outcome.get("inner_feeling") or ""),
             "reasoning_summary": str(outcome.get("reasoning_summary") or ""),
             "reply_to_user": str(outcome.get("reply_to_user") or ""),
         },
     )
     if not outcome.get("should_reply") or not outcome.get("reply_to_user"):
         return "", "", None
+    if is_friends_group and str(outcome.get("inner_feeling") or "").strip():
+        app_mod.GROUP_MOOD_TRACKER.record_feeling(room_id, str(outcome.get("inner_feeling") or ""))
     text = str(outcome["reply_to_user"]).strip()
     selected_sticker_id = str(outcome.get("sticker_id") or "").strip()
     should_quote = outcome.get("should_quote") if isinstance(outcome.get("should_quote"), bool) else None

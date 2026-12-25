@@ -66,6 +66,79 @@ _DISTILL_SYSTEM_PROMPT = (
     '只输出 JSON object：{"lessons": ["要点1", "要点2"]}'
 )
 
+def _time_of_day_energy_hint(current_time: Any = None) -> str:
+    """按本地时区时间段生成自然的真人作息底色，仅作用于老铁闲聊群。"""
+    local_now = now()
+    dt = current_time if current_time is not None else local_now
+    if hasattr(dt, "tzinfo") and dt.tzinfo is not None and local_now.tzinfo is not None:
+        dt = dt.astimezone(local_now.tzinfo)
+    hour = int(getattr(dt, "hour", 12))
+    if 0 <= hour < 6:
+        return "凌晨很晚了，偏困懒得长打字"
+    if 6 <= hour < 9:
+        return "早上刚醒或通勤中，话不多"
+    if 9 <= hour < 12:
+        return "上午上班间隙偶尔摸鱼看一眼群"
+    if 12 <= hour < 14:
+        return "午饭或午休时段，比较放松"
+    if 14 <= hour < 18:
+        return "下午工位上班摸鱼，略困但偶尔想吐槽"
+    if 18 <= hour < 22:
+        return "傍晚/晚上下班放松时段，心情偏松弛"
+    return "夜里准备休息前，随手刷两眼群"
+
+
+class GroupMoodStateTracker:
+    """按群维护老铁闲聊的动态情绪余温（带 TTL 自动衰减），绝不作用于麻将馆营业群。"""
+
+    def __init__(self, *, default_ttl_seconds: float = 1800.0) -> None:
+        self._default_ttl = max(60.0, float(default_ttl_seconds))
+        self._lock = threading.Lock()
+        self._states: dict[str, dict[str, Any]] = {}
+
+    def record_feeling(
+        self,
+        room_id: str,
+        feeling: str,
+        *,
+        ttl_seconds: float | None = None,
+        now_monotonic: float | None = None,
+    ) -> bool:
+        """记录本轮实际回复时产生的内心反应作为短期情绪余温。"""
+        rid = str(room_id or "").strip()
+        clean = str(feeling or "").strip()[:80]
+        if not rid or not clean:
+            return False
+        ts = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        ttl = self._default_ttl if ttl_seconds is None else max(60.0, float(ttl_seconds))
+        with self._lock:
+            self._states[rid] = {"feeling": clean, "expires_at": ts + ttl}
+        return True
+
+    def get_mood_context(
+        self,
+        room_id: str,
+        *,
+        current_time: Any = None,
+        now_monotonic: float | None = None,
+    ) -> str:
+        """返回融合当前作息底色与未过期情绪余温的简短状态描述。"""
+        rid = str(room_id or "").strip()
+        ts = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        carry_over = ""
+        if rid:
+            with self._lock:
+                entry = self._states.get(rid)
+                if entry is not None:
+                    if ts <= float(entry["expires_at"]):
+                        carry_over = str(entry.get("feeling") or "").strip()
+                    else:
+                        self._states.pop(rid, None)
+        base = _time_of_day_energy_hint(current_time)
+        if carry_over:
+            return f"当下作息：{base}；近期情绪余温：{carry_over}"
+        return f"当下作息：{base}"
+
 
 def get_group_room_role(roles_path: Path | None, room_id: str) -> dict[str, Any]:
     """读取指定群的本机私有角色与群背景配置；未配置时默认返回 ``mahjong_venue``。"""

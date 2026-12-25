@@ -255,6 +255,7 @@ from mahjong_agent_runtime.domains.cross_channel_context import (  # noqa: E402
 )
 from mahjong_agent_runtime.domains.group_friend_evolution import (  # noqa: E402
     GroupFriendEvolutionTracker,
+    GroupMoodStateTracker,
     get_group_room_role,
     load_distilled_evolution_lessons,
     load_owner_interest_hints,
@@ -3486,6 +3487,7 @@ def _recent_public_group_messages_for_banter(
 
 
 GROUP_FRIEND_EVOLUTION = GroupFriendEvolutionTracker()
+GROUP_MOOD_TRACKER = GroupMoodStateTracker()
 # 普通朋友群放开固定长冷却，采用 5 分钟内连发阶梯冷却（15s -> 90s -> 360s）。
 GROUP_FRIENDS_BURST_GUARD = GroupVibeCooldownTracker(
     min_seconds=15.0,

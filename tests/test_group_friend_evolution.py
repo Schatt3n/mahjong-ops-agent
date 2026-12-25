@@ -9,6 +9,7 @@ from pathlib import Path
 
 from mahjong_agent_runtime.domains.group_friend_evolution import (
     GroupFriendEvolutionTracker,
+    GroupMoodStateTracker,
     get_group_room_role,
     load_distilled_evolution_lessons,
     load_owner_dynamic_interests,
@@ -309,6 +310,36 @@ class GroupFriendEvolutionTests(unittest.TestCase):
             )
             aliases = load_room_member_aliases(state_path, "room-c@chatroom")
             self.assertEqual(aliases, ["尖哥 = tk421，群友不是本人"])
+
+    def test_group_mood_state_tracker_carries_feeling_and_expires_after_ttl(self) -> None:
+        """验证老铁群情绪余温：跨时区正确折算本地作息，有效情绪在 TTL 内保留、过期后自动回落作息底色。"""
+        from datetime import datetime, timedelta, timezone
+
+        tz_cn = timezone(timedelta(hours=8))
+        tracker = GroupMoodStateTracker(default_ttl_seconds=600.0)
+        # UTC 06:30 折算东八区 14:30，应命中下午工位上班摸鱼而非清晨。
+        base_utc = tracker.get_mood_context("room-mood@chatroom", current_time=datetime(2026, 12, 25, 6, 30, tzinfo=timezone.utc), now_monotonic=100.0)
+        self.assertIn("下午工位上班摸鱼", base_utc)
+        self.assertNotIn("情绪余温", base_utc)
+
+        self.assertFalse(tracker.record_feeling("room-mood@chatroom", "   ", now_monotonic=100.0))
+        self.assertTrue(tracker.record_feeling("room-mood@chatroom", "刚亏钱有点自嘲", now_monotonic=100.0))
+
+        active = tracker.get_mood_context("room-mood@chatroom", current_time=datetime(2026, 12, 25, 14, 35, tzinfo=tz_cn), now_monotonic=400.0)
+        self.assertIn("刚亏钱有点自嘲", active)
+
+        expired = tracker.get_mood_context("room-mood@chatroom", current_time=datetime(2026, 12, 25, 14, 50, tzinfo=tz_cn), now_monotonic=800.0)
+        self.assertNotIn("刚亏钱有点自嘲", expired)
+
+        # 验证 @老板群名片 放行，@具体他人 仍然拦截。
+        self.assertEqual(
+            precheck_group_vibe_candidate("@ 李洋-187 说话！心情咋样?", self_mention_names=["李洋-187"]),
+            (True, "ok"),
+        )
+        self.assertEqual(
+            precheck_group_vibe_candidate("@张三 说话！", self_mention_names=["李洋-187"]),
+            (False, "mentions_specific_person"),
+        )
 
 
 if __name__ == "__main__":

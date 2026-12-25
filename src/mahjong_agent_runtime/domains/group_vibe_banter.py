@@ -123,8 +123,13 @@ class GroupVibeCooldownTracker:
             self._cooldown_until[rid] = now_val + required_seconds
 
 
-def precheck_group_vibe_candidate(text: str, *, min_length: int = 3) -> tuple[bool, str]:
-    """确定性前置过滤：点名他人、要收款码、撤回或极短无意义文本直接静默跳过。"""
+def precheck_group_vibe_candidate(
+    text: str,
+    *,
+    min_length: int = 3,
+    self_mention_names: list[str] | tuple[str, ...] = (),
+) -> tuple[bool, str]:
+    """确定性前置过滤：点名具体他人、要收款码、撤回或极短无意义文本直接静默跳过；点名老板本人放行。"""
     raw = str(text or "").strip()
     if len(raw) < max(1, int(min_length)):
         return False, "too_short"
@@ -133,7 +138,13 @@ def precheck_group_vibe_candidate(text: str, *, min_length: int = 3) -> tuple[bo
     if not _HAS_MEANINGFUL_CHAR_RE.search(raw):
         return False, "pure_punctuation"
     if _MENTION_OTHER_RE.search(raw):
-        return False, "mentions_specific_person"
+        self_names = [str(n or "").strip() for n in (self_mention_names or ()) if str(n or "").strip()]
+        mentions_self = any(
+            (f"@{name}" in raw) or (f"@ {name}" in raw) or (f"@\u2005{name}" in raw)
+            for name in self_names
+        )
+        if not mentions_self:
+            return False, "mentions_specific_person"
     if _PAYMENT_OR_PRIVATE_RE.search(raw):
         return False, "payment_or_qr_code"
     return True, "ok"
@@ -148,6 +159,7 @@ def evaluate_group_vibe_banter(
     room_name: str = "",
     room_role: str = "mahjong_venue",
     room_background: str = "",
+    owner_mood_context: str = "",
     current_sender: str = "",
     current_time: str = "",
     board_summary: str = "",
@@ -157,12 +169,17 @@ def evaluate_group_vibe_banter(
     owner_persona_hints: list[str] | None = None,
     evolution_lessons: list[str] | None = None,
     room_member_hints: list[str] | None = None,
+    self_mention_names: list[str] | tuple[str, ...] = (),
     dm_private_context: dict[str, Any] | None = None,
     min_text_length: int = 3,
     trace_id: str = "group-vibe-banter",
 ) -> dict[str, Any]:
     """评估是否值得在托管群轻松接 1 句活跃气氛；返回 ``{should_reply, reply_to_user, sticker_id, reasoning_summary, reason}``。"""
-    allowed, reason = precheck_group_vibe_candidate(current_text, min_length=min_text_length)
+    allowed, reason = precheck_group_vibe_candidate(
+        current_text,
+        min_length=min_text_length,
+        self_mention_names=self_mention_names,
+    )
     if not allowed:
         return {"should_reply": False, "reply_to_user": "", "sticker_id": "", "reasoning_summary": "", "reason": reason}
     if _is_repeated_short_spam_bait(current_text, recent_public_messages):
@@ -181,6 +198,7 @@ def evaluate_group_vibe_banter(
         **({"room_name": str(room_name).strip()[:60]} if str(room_name or "").strip() else {}),
         **({"room_role": str(room_role).strip()} if str(room_role or "").strip() else {}),
         **({"room_background": str(room_background).strip()[:240]} if str(room_background or "").strip() else {}),
+        **({"owner_mood_context": str(owner_mood_context).strip()[:160]} if str(owner_mood_context or "").strip() else {}),
         "board_summary": str(board_summary or "").strip()[:400],
         "recent_public_messages": [
             {
@@ -211,11 +229,13 @@ def evaluate_group_vibe_banter(
     )
     raw_content = response if isinstance(response, str) else str(getattr(response, "content", "") or "")
     parsed = _extract_json_object(raw_content)
+    inner_feeling = str((parsed or {}).get("inner_feeling") or "").strip()[:80]
     if not isinstance(parsed, dict) or parsed.get("should_reply") is not True:
         return {
             "should_reply": False,
             "reply_to_user": "",
             "sticker_id": "",
+            "inner_feeling": inner_feeling,
             "reasoning_summary": str((parsed or {}).get("reasoning_summary") or ""),
             "reason": "model_declined",
         }
@@ -226,6 +246,7 @@ def evaluate_group_vibe_banter(
             "should_reply": False,
             "reply_to_user": "",
             "sticker_id": "",
+            "inner_feeling": inner_feeling,
             "reasoning_summary": str(parsed.get("reasoning_summary") or ""),
             "reason": "reply_exceeds_single_short_line",
         }
@@ -237,6 +258,7 @@ def evaluate_group_vibe_banter(
         "reply_to_user": reply,
         "sticker_id": selected_sticker_id,
         "should_quote": should_quote,
+        "inner_feeling": inner_feeling,
         "reasoning_summary": str(parsed.get("reasoning_summary") or ""),
         "reason": "approved_candidate",
     }
