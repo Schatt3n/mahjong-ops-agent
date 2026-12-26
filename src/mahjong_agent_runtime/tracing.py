@@ -79,14 +79,24 @@ class InMemoryTraceRecorder:
             return [item for item in self.events if item.trace_id == trace_id]
 
 
+_COMPACTABLE_AUX_PROMPT_STEPS = frozenset({
+    "customer_visible_content_review_prompt",
+    "group_semantic_routing_prompt",
+    "wechaty_input_gate_prompt",
+    "wechaty_casual_chat_prompt",
+})
+
+
 def _compact_prompt_trace_content(step: str, content: dict[str, Any]) -> dict[str, Any]:
-    """落盘 *_prompt 日志时默认折叠重复的超长静态 system 提示词，保留完整动态 user 上下文以便排障。"""
+    """落盘高频辅助审查/路由/门控/闲聊 prompt 日志时默认折叠重复的超长静态 system 提示词；
+    主 Agent 业务 ``llm_prompt`` 保持完整以兼容调试工作台 ``include_model_io=True`` 查看。
+    """
     import hashlib
     import os
 
     if os.getenv("MAHJONG_TRACE_FULL_SYSTEM_PROMPT", "").strip() == "1":
         return content
-    if not step.endswith("_prompt") or not isinstance(content, dict):
+    if step not in _COMPACTABLE_AUX_PROMPT_STEPS or not isinstance(content, dict):
         return content
     messages = content.get("messages")
     if not isinstance(messages, list):
