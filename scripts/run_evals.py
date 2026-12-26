@@ -130,6 +130,14 @@ def parse_args() -> argparse.Namespace:
         "--live-case-workers", type=int, choices=range(1, 5),
         help="independent case workers for owner chat and conversation topic live evals (default: 2)",
     )
+    parser.add_argument(
+        "--live-suite-workers", type=int, choices=range(1, 5), default=None,
+        help="concurrent independent live eval suites during --full (default: 1; 3 with --fast)",
+    )
+    parser.add_argument(
+        "--fast", action="store_true",
+        help="enable multi-core pytest-xdist (-n auto --dist loadfile) and concurrent independent live suites",
+    )
     parser.add_argument("--scope", help="run one named offline or live scope for diagnosis")
     parser.add_argument("--case", help="with a group topic scope, diagnose one case")
     parser.add_argument(
@@ -153,7 +161,9 @@ def parse_args() -> argparse.Namespace:
     if args.resume:
         args.full = True
     elif args.live_case_workers is None:
-        args.live_case_workers = 2
+        args.live_case_workers = 3 if args.fast else 2
+    if args.live_suite_workers is None:
+        args.live_suite_workers = 3 if args.fast else 1
     if args.collect_all and not args.full:
         parser.error("--collect-all requires --full")
     return args
@@ -219,7 +229,13 @@ def build_eval_plan(args: argparse.Namespace, run_dir: Path) -> list[dict[str, A
             "--report-path",
             str(deterministic_report),
         ], report_path=str(deterministic_report))
-    add("all_pytest", [sys.executable, "-m", "pytest", "-q"])
+    pytest_cmd = [sys.executable, "-m", "pytest", "-q"]
+    if getattr(args, "fast", False):
+        import importlib.util
+
+        if importlib.util.find_spec("xdist") is not None:
+            pytest_cmd.extend(["-n", "auto", "--dist", "loadfile"])
+    add("all_pytest", pytest_cmd)
     if complete_plan:
         add("chinese_docstrings", [sys.executable, "scripts/check_chinese_docstrings.py"])
         add("git_diff_check", ["git", "diff", "--check"])
@@ -1915,14 +1931,140 @@ def run_gate(args: argparse.Namespace, run_dir: Path) -> int:
     return execute_plan(args, run_dir, report)
 
 
+def _is_parallelizable_live_phase(phase: dict[str, Any]) -> bool:
+    """判断单个评测阶段是否属于可安全并行执行的独立真模型套件（并发压测套件独占跑）。"""
+    family = phase.get("scope_family", phase["scope"])
+    return family in LIVE_SCOPES and phase["scope"] != LIVE_SCOPES[2]
+
+
+def _execute_parallel_live_batch(
+    args: argparse.Namespace,
+    run_dir: Path,
+    report: dict,
+    report_path: Path,
+    batch: list[tuple[int, dict[str, Any]]],
+    max_workers: int,
+) -> None:
+    """在各自隔离的工作目录与日志文件中受控并发运行独立真模型套件，并加锁落盘门禁报告。"""
+    import concurrent.futures
+    import threading
+
+    lock = threading.Lock()
+    window = report["retry_window"]
+    log_suffix = f".window_{window:03d}" if window else ""
+
+    def _run_one(item: tuple[int, dict[str, Any]]) -> None:
+        index, phase = item
+        retry_scope = None
+        if args.full and phase.get("scope_family", phase["scope"]) in LIVE_SCOPES:
+            retry_scope = (
+                Path(phase["work_dir"]) / "_eval_retry"
+                if phase.get("work_dir")
+                else run_dir / "retry" / f"scope_{index:02d}"
+            )
+            with lock:
+                phase["retry_scope"] = str(retry_scope)
+            (retry_scope / "blocked.json").unlink(missing_ok=True)
+        start = monotonic()
+        with lock:
+            for key in ("failure", "error", "archive_error", "blocked_case", "finished_at_utc", "elapsed_seconds"):
+                phase.pop(key, None)
+            phase.update(
+                status="running",
+                log_path=str(run_dir / f"{index:02d}_{phase['scope']}{log_suffix}.log"),
+                started_at_utc=dt.datetime.now(dt.timezone.utc).isoformat(),
+            )
+            save_gate_report(report_path, report)
+            print(f"[parallel-live] 启动套件：{phase['scope']}", flush=True)
+        stage = "command"
+        error_type = ""
+        try:
+            run_command(phase["command"], log_path=Path(phase["log_path"]), retry_scope=retry_scope, retry_window=window)
+            stage = "evidence_archive"
+            archive_external_scope_report(phase, required=True)
+            stage = "evidence_validation"
+            validate_scope_report(phase)
+            succeeded = True
+            exc_obj: BaseException | None = None
+        except (Exception, KeyboardInterrupt) as exc:
+            succeeded = False
+            exc_obj = exc
+            error_type = type(exc).__name__
+            try:
+                archive_external_scope_report(phase, required=False)
+            except OSError as archive_error:
+                with lock:
+                    phase["archive_error"] = f"{type(archive_error).__name__}: {archive_error}"
+        elapsed = monotonic() - start
+        with lock:
+            record_observed_usage(phase)
+            phase.update(
+                finished_at_utc=dt.datetime.now(dt.timezone.utc).isoformat(),
+                elapsed_seconds=elapsed,
+            )
+            if succeeded:
+                phase["status"] = "passed"
+                report["passed_scopes"].append(phase["scope"])
+                print(f"[parallel-live] 通过：{phase['scope']} ({elapsed:.1f}s)", flush=True)
+            else:
+                phase.update(
+                    status="failed",
+                    error=f"{error_type}: {exc_obj}",
+                    failure=scope_failure_metadata(stage, exc_obj),
+                )
+                report["failed_scopes"].append(phase["scope"])
+                case_failure = first_failed_case(phase)
+                if case_failure:
+                    phase["case_failure"] = case_failure
+                report.setdefault(
+                    "first_failure",
+                    {"scope": phase["scope"], "error_type": error_type, **case_failure},
+                )
+                report["status"] = "running_with_failures"
+                print(
+                    f"[parallel-live] 失败：{phase['scope']} ({elapsed:.1f}s)；日志：{phase['log_path']}",
+                    flush=True,
+                )
+            save_gate_report(report_path, report)
+
+    print(
+        f"[parallel-live] 并发执行 {len(batch)} 个独立真模型套件（workers={max_workers}）...",
+        flush=True,
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_run_one, item) for item in batch]
+        for fut in concurrent.futures.as_completed(futures):
+            fut.result()
+
+
 def execute_plan(args: argparse.Namespace, run_dir: Path, report: dict) -> int:
     """按原硬断言验收；只有带本轮证据的暂态中止才允许续跑。"""
     plan = report["scopes"]
     report_path = run_dir / "gate_report.json"
     save_gate_report(report_path, report)
-    for index, phase in enumerate(plan, start=1):
+    live_suite_workers = max(1, int(getattr(args, "live_suite_workers", 1) or 1))
+    pos = 0
+    while pos < len(plan):
+        index = pos + 1
+        phase = plan[pos]
+        pos += 1
         # 同一无变更候选续跑时，已通过和 collect_all 中已归档的失败范围均保持原样，避免重复或抹除失败。
         if phase.get("status") in {"passed", "failed"}:
+            continue
+        # 开启多套件并发且当前处于独立真模型阶段时，将连续的可并行 live 套件打包并发执行。
+        if live_suite_workers > 1 and args.collect_all and _is_parallelizable_live_phase(phase):
+            batch: list[tuple[int, dict[str, Any]]] = [(index, phase)]
+            while pos < len(plan):
+                nxt = plan[pos]
+                if nxt.get("status") in {"passed", "failed"}:
+                    pos += 1
+                    continue
+                if _is_parallelizable_live_phase(nxt):
+                    batch.append((pos + 1, nxt))
+                    pos += 1
+                else:
+                    break
+            _execute_parallel_live_batch(args, run_dir, report, report_path, batch, live_suite_workers)
             continue
         retry_scope = None
         if args.full and phase.get("scope_family", phase["scope"]) in LIVE_SCOPES:
