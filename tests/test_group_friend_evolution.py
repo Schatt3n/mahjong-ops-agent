@@ -385,6 +385,25 @@ class GroupFriendEvolutionTests(unittest.TestCase):
             precheck_group_vibe_candidate("@张三 说话！", self_mention_names=["李洋-187"]),
             (False, "mentions_specific_person"),
         )
+        # 纯不可见空白昵称且无群名片时，依赖微信底层结构化 mentions_self / mentioned_user_ids 精确判定。
+        self.assertEqual(
+            precheck_group_vibe_candidate(
+                "@\x7f\u2005今晚打牌不",
+                self_mention_names=[],
+                mentions_self=True,
+                mentioned_user_ids=["wxid_owner_blank"],
+            ),
+            (True, "ok"),
+        )
+        self.assertEqual(
+            precheck_group_vibe_candidate(
+                "@\x7f\u2005今晚打牌不",
+                self_mention_names=[],
+                mentions_self=False,
+                mentioned_user_ids=["wxid_other_blank"],
+            ),
+            (False, "mentions_specific_person"),
+        )
 
 
 if __name__ == "__main__":

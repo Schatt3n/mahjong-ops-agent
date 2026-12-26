@@ -128,8 +128,14 @@ def precheck_group_vibe_candidate(
     *,
     min_length: int = 3,
     self_mention_names: list[str] | tuple[str, ...] = (),
+    mentions_self: bool | None = None,
+    mentioned_user_ids: list[str] | tuple[str, ...] = (),
 ) -> tuple[bool, str]:
-    """确定性前置过滤：点名具体他人、要收款码、撤回或极短无意义文本直接静默跳过；点名老板本人放行。"""
+    """确定性前置过滤：点名具体他人、要收款码、撤回或极短无意义文本直接静默跳过；点名老板本人放行。
+
+    优先依据微信协议底层的结构化 ``mentions_self`` / ``mentioned_user_ids``（精确到 wxid），
+    避免纯不可见空白昵称在文本正则下误判；无结构化数据时回退到清洗控制字符后的文本 @ 匹配。
+    """
     raw = str(text or "").strip()
     if len(raw) < max(1, int(min_length)):
         return False, "too_short"
@@ -137,7 +143,11 @@ def precheck_group_vibe_candidate(
         return False, "recalled_or_system"
     if not _HAS_MEANINGFUL_CHAR_RE.search(raw):
         return False, "pure_punctuation"
-    if _MENTION_OTHER_RE.search(raw):
+    has_structured_mentions = bool(mentioned_user_ids) or (mentions_self is True)
+    if has_structured_mentions:
+        if mentions_self is not True:
+            return False, "mentions_specific_person"
+    elif _MENTION_OTHER_RE.search(raw):
         # 清洗消息原文中的不可见控制字符（如微信群名片开头携带的 \x7f DEL），避免 @老板本人 被误判为 @他人。
         cleaned_raw = "".join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127)
         self_names = [
@@ -145,11 +155,11 @@ def precheck_group_vibe_candidate(
             for n in (self_mention_names or ())
         ]
         self_names = [n for n in self_names if n]
-        mentions_self = any(
+        mentions_self_by_text = any(
             (f"@{name}" in cleaned_raw) or (f"@ {name}" in cleaned_raw) or (f"@\u2005{name}" in cleaned_raw)
             for name in self_names
         )
-        if not mentions_self:
+        if not mentions_self_by_text:
             return False, "mentions_specific_person"
     if _PAYMENT_OR_PRIVATE_RE.search(raw):
         return False, "payment_or_qr_code"
@@ -176,6 +186,9 @@ def evaluate_group_vibe_banter(
     evolution_lessons: list[str] | None = None,
     room_member_hints: list[str] | None = None,
     self_mention_names: list[str] | tuple[str, ...] = (),
+    mentions_self: bool | None = None,
+    mentioned_user_ids: list[str] | tuple[str, ...] = (),
+    mentioned_targets: list[str] | None = None,
     dm_private_context: dict[str, Any] | None = None,
     min_text_length: int = 3,
     trace_id: str = "group-vibe-banter",
@@ -185,6 +198,8 @@ def evaluate_group_vibe_banter(
         current_text,
         min_length=min_text_length,
         self_mention_names=self_mention_names,
+        mentions_self=mentions_self,
+        mentioned_user_ids=mentioned_user_ids,
     )
     if not allowed:
         return {"should_reply": False, "reply_to_user": "", "sticker_id": "", "reasoning_summary": "", "reason": reason}
@@ -197,9 +212,10 @@ def evaluate_group_vibe_banter(
 
     prompt_text = GROUP_VIBE_PROMPT_PATH.read_text(encoding="utf-8")
     candidates = [item for item in (sticker_candidates or []) if isinstance(item, dict)]
-    persona_hints = [str(item).strip() for item in (owner_persona_hints or []) if str(item or "").strip()][:12]
+    persona_hints = [str(item).strip() for item in (owner_persona_hints or []) if str(item or "").strip()][:24]
     lessons = [str(item).strip() for item in (evolution_lessons or []) if str(item or "").strip()][:12]
     member_hints = [str(item).strip() for item in (room_member_hints or []) if str(item or "").strip()][:12]
+    resolved_mentions = [str(item).strip()[:80] for item in (mentioned_targets or []) if str(item or "").strip()][:8]
     payload = {
         **({"room_name": str(room_name).strip()[:60]} if str(room_name or "").strip() else {}),
         **({"room_role": str(room_role).strip()} if str(room_role or "").strip() else {}),
@@ -218,6 +234,7 @@ def evaluate_group_vibe_banter(
         **({"current_sender": str(current_sender).strip()[:48]} if str(current_sender or "").strip() else {}),
         **({"current_time": str(current_time).strip()[:16]} if str(current_time or "").strip() else {}),
         "current_message": str(current_text).strip()[:200],
+        **({"mentioned_targets": resolved_mentions} if resolved_mentions else {}),
         **({"owner_persona_hints": persona_hints} if persona_hints else {}),
         **({"room_member_hints": member_hints} if member_hints else {}),
         **({"dm_private_context_for_comprehension": dm_private_context} if isinstance(dm_private_context, dict) and dm_private_context else {}),

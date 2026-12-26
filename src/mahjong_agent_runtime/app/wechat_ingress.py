@@ -699,6 +699,38 @@ def _reviewed_group_vibe_banter_reply(
         if is_friends_group
         else ""
     )
+    # 提取微信底层协议的结构化 @ 列表（精确到 wxid），彻底兼容纯不可见空白昵称；
+    # 同时把被 @ 成员解析成含备注/昵称/群昵称的清晰展示标签给模型看（营业群仍严禁透传私人备注）。
+    raw_obs = payload.get("raw_observation") if isinstance(payload.get("raw_observation"), dict) else {}
+    raw_native = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    raw_mentions = raw_native.get("mentions") if isinstance(raw_native.get("mentions"), dict) else {}
+    mentioned_user_ids: list[str] = []
+    if isinstance(raw_obs.get("mentioned_user_ids"), list):
+        mentioned_user_ids = [str(uid or "").strip() for uid in raw_obs["mentioned_user_ids"] if str(uid or "").strip()]
+    elif isinstance(raw_mentions.get("userIds"), list):
+        mentioned_user_ids = [str(uid or "").strip() for uid in raw_mentions["userIds"] if str(uid or "").strip()]
+    mentions_self: bool | None = None
+    if "mentions_self" in raw_obs:
+        mentions_self = bool(raw_obs.get("mentions_self"))
+    elif "self" in raw_mentions:
+        mentions_self = bool(raw_mentions.get("self"))
+    if own_wxid and own_wxid in mentioned_user_ids:
+        mentions_self = True
+    mentioned_targets: list[str] = []
+    for uid in mentioned_user_ids:
+        if own_wxid and uid == own_wxid:
+            mentioned_targets.append("我本人")
+            continue
+        label = app_mod._group_public_sender_label(
+            sender_name="",
+            sender_id=uid,
+            self_message=False,
+            raw_payload=None,
+            internal_remark_map=remark_map if is_friends_group else None,
+            room_nickname_map=room_nickname_map,
+        )
+        mentioned_targets.append(label or uid)
+
     try:
         with app_mod.llm_conversation_scope(f"group-vibe:{room_id}"):
             outcome = app_mod.evaluate_group_vibe_banter(
@@ -720,6 +752,9 @@ def _reviewed_group_vibe_banter_reply(
                 evolution_lessons=evolution_lessons,
                 room_member_hints=room_member_hints,
                 self_mention_names=[self_room_nick] if self_room_nick else (),
+                mentions_self=mentions_self,
+                mentioned_user_ids=mentioned_user_ids,
+                mentioned_targets=mentioned_targets,
                 dm_private_context=dm_private_context,
                 min_text_length=min_text_length,
                 trace_id=trace_id,

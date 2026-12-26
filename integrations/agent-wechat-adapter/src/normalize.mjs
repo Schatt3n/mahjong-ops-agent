@@ -216,6 +216,18 @@ export function buildChannelPayload({ message, sender = null, thread = null, acc
     },
   }
 
+  const rawMentions = message?.mentions && typeof message.mentions === 'object' ? message.mentions : null
+  const rawMentionList = Array.isArray(rawMentions?.userIds)
+    ? rawMentions.userIds
+    : (Array.isArray(rawMentions?.members) ? rawMentions.members : [])
+  const mentionedUserIds = rawMentionList
+    .map(item => (typeof item === 'string' ? item : (item?.username || item?.id || '')))
+    .map(id => String(id || '').trim())
+    .filter(Boolean)
+    .slice(0, 20)
+  const mentionsSelf = Boolean(rawMentions?.self) || (Boolean(ownUsername) && mentionedUserIds.includes(ownUsername))
+  const mentionsAll = Boolean(rawMentions?.all)
+
   return {
     captured_at: new Date().toISOString(),
     channel: 'agent-wechat',
@@ -253,7 +265,10 @@ export function buildChannelPayload({ message, sender = null, thread = null, acc
       has_body: Boolean(body.trim()),
       server_id: message.serverId ?? null,
       quote_message_id: message.quote?.messageId ?? message.quote?.id ?? null,
-      mention_count: Array.isArray(message.mentions?.members) ? message.mentions.members.length : 0,
+      mention_count: mentionedUserIds.length,
+      mentions_self: mentionsSelf,
+      mentions_all: mentionsAll,
+      mentioned_user_ids: mentionedUserIds,
       media_present: Boolean(message.media?.length || message.image || message.file),
       text_empty: !body.trim(),
     },

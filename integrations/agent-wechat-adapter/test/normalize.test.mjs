@@ -75,6 +75,36 @@ test('群名片缺少可信个人昵称时用群成员，私聊仍保留自己�
   assert.equal(direct.talker.payload.remark, '内部备注')
 })
 
+test('群消息结构化 mentions.userIds 与 self 精准透传，纯不可见空白昵称也能识别 @本人 与 @他人', () => {
+  const selfAt = buildChannelPayload({
+    message: {
+      id: 'm_at_self',
+      threadId: '53058355206@chatroom',
+      senderId: 'wxid_friend',
+      body: '@\x7f\u2005今晚打牌不',
+      mentions: { all: false, self: true, userIds: ['wxid_owner_blank'] },
+    },
+    ownUsername: 'wxid_owner_blank',
+  })
+  assert.equal(selfAt.raw_observation.mention_count, 1)
+  assert.equal(selfAt.raw_observation.mentions_self, true)
+  assert.deepEqual(selfAt.raw_observation.mentioned_user_ids, ['wxid_owner_blank'])
+
+  const otherAt = buildChannelPayload({
+    message: {
+      id: 'm_at_other',
+      threadId: '53058355206@chatroom',
+      senderId: 'wxid_friend',
+      body: '@\x7f\u2005你来不',
+      mentions: { all: false, self: false, userIds: ['wxid_other_blank'] },
+    },
+    ownUsername: 'wxid_owner_blank',
+  })
+  assert.equal(otherAt.raw_observation.mention_count, 1)
+  assert.equal(otherAt.raw_observation.mentions_self, false)
+  assert.deepEqual(otherAt.raw_observation.mentioned_user_ids, ['wxid_other_blank'])
+})
+
 test('外发幂等键有锚点时稳定、无锚点时唯一', () => {
   const first = sendIdempotencyKey({ sourceTraceId: 'trace-1', target: 'wxid_a' })
   const second = sendIdempotencyKey({ sourceTraceId: 'trace-1', target: 'wxid_a' })
