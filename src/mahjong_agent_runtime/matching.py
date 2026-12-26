@@ -390,16 +390,18 @@ def handle_waiting_expiration_task(
         due_at=next_waiting_expiry_due(stamp),
         trace_id=trace_id,
     )
-    trace_recorder.record(
-        trace_id,
-        "waiting_demand_expiration_sweep",
-        {
-            "task_id": task.task_id,
-            "expired_demand_ids": [item.demand_id for item in expired],
-            "next_task": next_task.to_dict(),
-            "next_task_transition": transition.to_dict() if transition else None,
-        },
-    )
+    # 仅在确实清理了过期候补需求时记录 INFO，避免定时空转每天刷出数千行无意义日志。
+    if expired:
+        trace_recorder.record(
+            trace_id,
+            "waiting_demand_expiration_sweep",
+            {
+                "task_id": task.task_id,
+                "expired_demand_ids": [item.demand_id for item in expired],
+                "next_task": next_task.to_dict(),
+                "next_task_transition": transition.to_dict() if transition else None,
+            },
+        )
     return [item.demand_id for item in expired]
 
 

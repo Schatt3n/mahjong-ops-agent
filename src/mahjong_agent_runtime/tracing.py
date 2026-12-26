@@ -79,6 +79,44 @@ class InMemoryTraceRecorder:
             return [item for item in self.events if item.trace_id == trace_id]
 
 
+def _compact_prompt_trace_content(step: str, content: dict[str, Any]) -> dict[str, Any]:
+    """落盘 *_prompt 日志时默认折叠重复的超长静态 system 提示词，保留完整动态 user 上下文以便排障。"""
+    import hashlib
+    import os
+
+    if os.getenv("MAHJONG_TRACE_FULL_SYSTEM_PROMPT", "").strip() == "1":
+        return content
+    if not step.endswith("_prompt") or not isinstance(content, dict):
+        return content
+    messages = content.get("messages")
+    if not isinstance(messages, list):
+        return content
+    compacted: list[Any] = []
+    changed = False
+    for msg in messages:
+        if (
+            isinstance(msg, dict)
+            and msg.get("role") == "system"
+            and isinstance(msg.get("content"), str)
+            and len(msg["content"]) > 400
+        ):
+            raw_sys = msg["content"]
+            digest = hashlib.sha256(raw_sys.encode("utf-8", errors="ignore")).hexdigest()[:12]
+            preview = " ".join(raw_sys[:80].split())
+            compacted.append(
+                {
+                    **msg,
+                    "content": f"[system_prompt sha256={digest} chars={len(raw_sys)}] {preview}...",
+                }
+            )
+            changed = True
+        else:
+            compacted.append(msg)
+    if not changed:
+        return content
+    return {**content, "messages": compacted}
+
+
 @dataclass(slots=True)
 class JsonlTraceRecorder:
     """以 JSONL 追加写入追踪事件，用进程内锁保证并发写完整，并按体积自动轮转防单文件膨胀。"""
@@ -119,7 +157,8 @@ class JsonlTraceRecorder:
                     pass
 
     def record(self, trace_id: str, step: str, content: dict[str, Any], *, level: str = "INFO") -> None:
-        event = TraceEvent(trace_id=trace_id, step=step, content=content, level=level)
+        compact_content = _compact_prompt_trace_content(step, content)
+        event = TraceEvent(trace_id=trace_id, step=step, content=compact_content, level=level)
         with self._lock:
             self._rotate_if_needed()
             with self.path.open("a", encoding="utf-8") as file:

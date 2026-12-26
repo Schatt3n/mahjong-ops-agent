@@ -127,8 +127,11 @@ def deliver_casual_sticker_if_selected(
             "ok": ok,
             "status": status,
         }
-        if not ok and isinstance(resp, dict) and resp.get("error"):
-            trace_payload["error"] = str(resp.get("error"))[:160]
+        if not ok and isinstance(resp, dict):
+            if resp.get("error"):
+                trace_payload["error"] = str(resp.get("error"))[:160]
+            if resp.get("message"):
+                trace_payload["message"] = str(resp.get("message"))[:160]
         runtime.trace_recorder.record(
             trace_id,
             "agent_wechat_casual_sticker_delivered",

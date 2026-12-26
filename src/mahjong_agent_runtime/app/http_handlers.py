@@ -834,7 +834,22 @@ class BaseAgentRuntimeHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def log_message(self, fmt: str, *args) -> None:
-        print(fmt % args)
+        """静默过滤工作台高频 200 轮询 access log，避免刷爆 wechat_stack.log；非 200 报错照常记录。"""
+        rendered = fmt % args
+        if (
+            '" 200 ' in rendered
+            and any(
+                path in rendered
+                for path in (
+                    "GET /api/state",
+                    "GET /api/wechat/conversations",
+                    "GET /api/wechat/conversation?",
+                    "GET /api/agent-handoffs",
+                )
+            )
+        ):
+            return
+        print(rendered)
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length") or "0")

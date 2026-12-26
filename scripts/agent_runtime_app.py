@@ -944,10 +944,19 @@ def build_channel_raw_record(channel: str, payload: dict, *, received_at: str) -
 
 
 def append_channel_raw_evidence(record: dict, *, channel: str, log_path: Path, endpoint_path: str) -> None:
-    """为现有诊断与导出保留原始 JSONL；异步入口的权威证据在 SQLite。"""
+    """为现有诊断与导出保留原始 JSONL；主 trace 仅记精简索引字段，避免每条入站重复 dump 完整大原包。"""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8") as file:
         file.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+    raw_payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+    summary_payload = {
+        "conversation_id": raw_payload.get("conversation_id"),
+        "is_room": raw_payload.get("is_room"),
+        "sender_id": raw_payload.get("sender_id"),
+        "sender_name": raw_payload.get("sender_name"),
+        "text_preview": str(raw_payload.get("text") or "")[:120],
+        "captured_at": raw_payload.get("captured_at"),
+    }
     JsonlTraceRecorder(TRACE_PATH).record(
         record["trace_id"],
         f"{channel}_raw_message_received",
@@ -956,7 +965,7 @@ def append_channel_raw_evidence(record: dict, *, channel: str, log_path: Path, e
             "path": endpoint_path,
             "source_message_id": record["source_message_id"],
             "raw_log_path": str(log_path),
-            "payload": record["payload"],
+            "payload": summary_payload,
         },
     )
 

@@ -372,9 +372,13 @@ class GroupFriendEvolutionTests(unittest.TestCase):
         expired = tracker.get_mood_context("room-mood@chatroom", current_time=datetime(2026, 12, 25, 14, 50, tzinfo=tz_cn), now_monotonic=800.0)
         self.assertNotIn("刚亏钱有点自嘲", expired)
 
-        # 验证 @老板群名片 放行，@具体他人 仍然拦截。
+        # 验证 @老板群名片（含微信携带的 \x7f 控制字符）放行，@具体他人 仍然拦截。
         self.assertEqual(
             precheck_group_vibe_candidate("@ 李洋-187 说话！心情咋样?", self_mention_names=["李洋-187"]),
+            (True, "ok"),
+        )
+        self.assertEqual(
+            precheck_group_vibe_candidate("@\x7f 李洋-187-制导-kling-25级-300万\u2005跳槽有背调没得", self_mention_names=["李洋-187-制导-kling-25级-300万"]),
             (True, "ok"),
         )
         self.assertEqual(

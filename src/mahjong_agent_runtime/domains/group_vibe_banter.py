@@ -138,9 +138,15 @@ def precheck_group_vibe_candidate(
     if not _HAS_MEANINGFUL_CHAR_RE.search(raw):
         return False, "pure_punctuation"
     if _MENTION_OTHER_RE.search(raw):
-        self_names = [str(n or "").strip() for n in (self_mention_names or ()) if str(n or "").strip()]
+        # 清洗消息原文中的不可见控制字符（如微信群名片开头携带的 \x7f DEL），避免 @老板本人 被误判为 @他人。
+        cleaned_raw = "".join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127)
+        self_names = [
+            "".join(ch for ch in str(n or "") if ord(ch) >= 32 and ord(ch) != 127).strip()
+            for n in (self_mention_names or ())
+        ]
+        self_names = [n for n in self_names if n]
         mentions_self = any(
-            (f"@{name}" in raw) or (f"@ {name}" in raw) or (f"@\u2005{name}" in raw)
+            (f"@{name}" in cleaned_raw) or (f"@ {name}" in cleaned_raw) or (f"@\u2005{name}" in cleaned_raw)
             for name in self_names
         )
         if not mentions_self:
