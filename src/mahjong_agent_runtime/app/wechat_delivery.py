@@ -98,8 +98,9 @@ def deliver_casual_sticker_if_selected(
     primary = os.getenv("MAHJONG_AGENT_WECHAT_ACCOUNT", "").strip()
     pack_id = resolve_sticker_pack_id(resolve_sticker_index_db_path(), sticker_id)
     # 适配 control.mjs requireManualMediaEnvelope 对 source_trace_id 的正则校验（^[A-Za-z0-9_-]{8,128}$），
-    # 严禁拼入冒号等非法字符，否则会被 8793 控制面直接拒成 HTTP 400。
-    safe_trace = re.sub(r"[^A-Za-z0-9_-]+", "_", str(trace_id or "")).strip("_")
+    # 严禁拼入冒号等非法字符，否则会被 8793 控制面直接拒成 HTTP 400（逐字符过滤避免破坏语义边界）。
+    raw_chars = [ch if (ch.isascii() and (ch.isalnum() or ch in "_-")) else "_" for ch in str(trace_id or "")]
+    safe_trace = "_".join(part for part in "".join(raw_chars).split("_") if part)
     if len(safe_trace) < 4:
         safe_trace = f"sticker_{safe_trace or 'auto'}"
     sticker_trace_id = f"{safe_trace[:118]}_sticker"

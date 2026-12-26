@@ -858,13 +858,25 @@ def handle_wechaty_casual_chat(
                 str(message.text or ""),
                 top_k=3,
             )
-            if sticker_candidates:
-                context_payload["sticker_candidates"] = sticker_candidates
         prompt = owner_system_prompt(
             prompt_path,
             runtime.owner_style_profile_path,
             style_mode="casual",
         )
+        # 将跨轮完全不变的静态契约（output_contract / policy）与全量表情候选目录并入 system 前缀，
+        # 避免被 user JSON 开头的动态 conversation_id / message_id 打穿 Prompt Cache。
+        static_blocks: dict[str, Any] = {}
+        for static_key in ("policy", "output_contract"):
+            if static_key in context_payload:
+                static_blocks[static_key] = context_payload.pop(static_key)
+        if sticker_candidates:
+            static_blocks["sticker_candidates"] = sticker_candidates
+        if static_blocks:
+            prompt = (
+                f"{prompt}\n\n"
+                "【固定规则与可用表情候选（静态缓存段）】\n"
+                f"{json.dumps(static_blocks, ensure_ascii=False, sort_keys=True)}"
+            )
         messages = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps(context_payload, ensure_ascii=False, sort_keys=True)},
